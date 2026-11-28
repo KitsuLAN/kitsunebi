@@ -155,6 +155,9 @@ defmodule Kitsunebi.HTTPTest do
     assert get_resp_header(conn, "access-control-allow-origin") == ["https://chat.example"]
     conn = call(:options, "/v1/ns/#{ctx.ns}/blob", "", [{"origin", "https://evil.example"}])
     assert get_resp_header(conn, "access-control-allow-origin") == []
+
+    # Ответ `<img>` без Origin тоже зависит от него: кеш браузера не отдаст его `fetch`.
+    assert get_resp_header(call(:get, "/health"), "vary") == ["origin"]
   end
 
   test "the real server sends Content-Length for a streamed file", ctx do
