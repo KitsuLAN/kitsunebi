@@ -1,6 +1,6 @@
 # Пир узла Kitsunebi (Ш6д): libtorrent из Debian, без сборки C++.
 #
-#   docker build -t kitsunebi-peer peer
+#   docker build -t kitsunebi-peer -f peer/Dockerfile .
 #   docker run -p 6881:6881 -p 6881:6881/udp -e KITSUNEBI_PEER_TOKEN=… -v kitsunebi-recall:/recall kitsunebi-peer
 
 FROM docker.io/debian:trixie-slim
@@ -9,7 +9,7 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends python3 python3-libtorrent \
   && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --home /recall peer && mkdir -p /recall && chown peer /recall
-COPY peer.py /app/peer.py
+COPY peer/peer.py /app/peer.py
 USER peer
 ENV KITSUNEBI_PEER_DIR=/recall
 # API для узла — только во внутренней сети; наружу — порт пира (Р244).

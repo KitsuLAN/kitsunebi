@@ -59,7 +59,7 @@ docker run -p 4200:4200 -v kitsunebi:/data \
 нужен открытый порт 6881 TCP и UDP — через него к узлу подключаются раздающие за NAT:
 
 ```sh
-docker build -t kitsunebi-peer peer
+docker build -t kitsunebi-peer -f peer/Dockerfile .
 docker run -p 6881:6881 -p 6881:6881/udp -e KITSUNEBI_PEER_TOKEN=<секрет> -v kitsunebi-recall:/recall kitsunebi-peer
 ```
 
