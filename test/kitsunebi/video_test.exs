@@ -76,6 +76,15 @@ defmodule Kitsunebi.VideoTest do
              put(ctx, flat)
   end
 
+  test "an MP4 with sound and no picture is audio", ctx do
+    sound =
+      box("ftyp", "isom" <> <<0::32>>) <>
+        box("moov", track("soun", tkhd(0, 0, false))) <> box("mdat", "aac")
+
+    assert %{"mime" => "audio/mp4", "meta" => %{}} = put(ctx, sound)
+    assert Mime.sniff(<<0, 0, 0, 20, "ftypM4A ", 0::32, "M4A ">>) == "audio/mp4"
+  end
+
   test "a video without a readable moov is stored without a size", ctx do
     assert %{"mime" => "video/mp4", "meta" => %{}} =
              put(ctx, box("ftyp", "isom" <> <<0::32>>) <> box("mdat", "x"))

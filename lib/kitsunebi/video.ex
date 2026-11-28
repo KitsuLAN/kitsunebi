@@ -3,7 +3,8 @@ defmodule Kitsunebi.Video do
   @moduledoc """
   Видео MP4 и MOV: размеры кадра — без них клиент покажет видео карточкой файла, а не плеером.
   Берутся из `tkhd` видеодорожки (`hdlr` — `vide`), как его покажут: поворот на четверть оборота в
-  матрице дорожки меняет местами ширину и высоту. Читается только `moov`: `mdat` с кадрами
+  матрице дорожки меняет местами ширину и высоту. MP4 без видеодорожки, но со звуковой (`soun`) —
+  звук: тип становится `audio/mp4`. Читается только `moov`: `mdat` с кадрами
   пропускается по размеру бокса, где бы `moov` ни лежал — в начале или в конце файла.
   """
 
@@ -12,14 +13,23 @@ defmodule Kitsunebi.Video do
   # `moov` больше — не читаем: у обычного ролика он — килобайты.
   @max_moov 16 * 1024 * 1024
 
-  @doc "Сохранить размеры кадра видео `hash` в индексе; не видео или не читается — `:skip`."
+  @doc """
+  Сохранить размеры кадра видео `hash` в индексе (или тип `audio/mp4`, если видео в нём нет); не
+  MP4 или не читается — `:skip`.
+  """
   def process(ns, hash, mime) when mime in ["video/mp4", "video/quicktime"] do
     with {:ok, %{meta: meta, size: size}} when meta == %{} <- Store.stat(ns, hash),
-         {:ok, moov} <- find_moov(ns, hash, 0, size),
-         {:ok, {width, height}} <- dimensions(moov) do
-      meta = %{"width" => width, "height" => height}
-      :ok = Store.put_meta(ns, hash, meta)
-      {:ok, meta}
+         {:ok, moov} <- find_moov(ns, hash, 0, size) do
+      case dimensions(moov) do
+        {:ok, {width, height}} ->
+          meta = %{"width" => width, "height" => height}
+          :ok = Store.put_meta(ns, hash, meta)
+          {:ok, meta}
+
+        :error ->
+          if sound_only?(moov), do: Store.put_mime(ns, hash, "audio/mp4")
+          :skip
+      end
     else
       _ -> :skip
     end
@@ -33,6 +43,16 @@ defmodule Kitsunebi.Video do
     |> boxes()
     |> Enum.filter(&match?({"trak", _}, &1))
     |> Enum.find_value(:error, fn {"trak", trak} -> video_track(boxes(trak)) end)
+  end
+
+  defp sound_only?(moov) do
+    handlers =
+      for {"trak", trak} <- boxes(moov),
+          {"mdia", mdia} <- boxes(trak),
+          {"hdlr", <<_::binary-size(8), handler::binary-size(4), _::binary>>} <- boxes(mdia),
+          do: handler
+
+    "soun" in handlers and "vide" not in handlers
   end
 
   defp video_track(children) do

@@ -199,6 +199,17 @@ defmodule Kitsunebi.Store do
     end
   end
 
+  @doc "Уточнить тип файла по его содержимому (MP4 без видео — звук)."
+  def put_mime(ns, hash, mime) do
+    Index.query("UPDATE objects SET mime = ?3 WHERE ns = ?1 AND hash = ?2", [
+      ns,
+      {:blob, hash},
+      mime
+    ])
+
+    :ok
+  end
+
   @doc "Сохранить сведения о файле (размеры картинки, заглушку, превью)."
   def put_meta(ns, hash, meta) do
     Index.query("UPDATE objects SET meta = ?3 WHERE ns = ?1 AND hash = ?2", [
