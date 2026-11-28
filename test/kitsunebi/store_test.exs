@@ -49,12 +49,10 @@ defmodule Kitsunebi.StoreTest do
     ns = ns()
     data = :crypto.strong_rand_bytes(700_000)
 
-    {:ok, %{hash: a}} =
-      put(ns, data, 1)
-      |> then(fn _ -> put(ns, data, 4096) end)
-
+    {:ok, %{hash: a}} = put(ns, data, 4096)
     {:ok, %{hash: b}} = put(ns, data, 333_333)
-    assert a == b
+    {:ok, %{hash: c}} = put(ns(), data, 700_000)
+    assert a == b and b == c
   end
 
   test "chunks are deduplicated inside a namespace and not across namespaces" do

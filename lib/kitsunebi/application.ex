@@ -8,11 +8,30 @@ defmodule Kitsunebi.Application do
   def start(_type, _args) do
     data_dir = Application.fetch_env!(:kitsunebi, :data_dir)
 
-    children = [
-      {Kitsunebi.Index, path: Path.join(data_dir, "index.sqlite3")},
-      Kitsunebi.Shards
-    ]
+    children =
+      [
+        {Kitsunebi.Index, path: Path.join(data_dir, "index.sqlite3")},
+        Kitsunebi.Shards,
+        Kitsunebi.Collector
+      ] ++ http()
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: Kitsunebi.Supervisor)
+  end
+
+  # Сервер HTTP; в тестах его нет — роутер зовут напрямую.
+  defp http do
+    case Application.get_env(:kitsunebi, :port) do
+      nil ->
+        []
+
+      port ->
+        [
+          {Bandit,
+           plug: Kitsunebi.HTTP.Router,
+           port: port,
+           thousand_island_options: [read_timeout: 60_000],
+           http_1_options: [max_header_count: 50, max_request_line_length: 8_192]}
+        ]
+    end
   end
 end

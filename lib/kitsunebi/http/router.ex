@@ -1,0 +1,292 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.HTTP.Router do
+  @moduledoc """
+  HTTP узла. Всё — по паспорту (`Kitsunebi.Passport`), неймспейс — именем в адресе:
+
+  - `PUT /v1/ns/{неймспейс}/blob` — загрузка (`cas:upload`, предел `max_bytes`) → `201` и JSON
+    `{blake3, size, mime}`.
+  - `GET|HEAD /v1/ns/{неймспейс}/blob/{blake3}` — отдача (`cas:download`) с Range. Паспорт — в
+    `?passport=`, заголовке `Kitsunebi-Passport` или `Authorization: Bearer`: `<img>` и `<video>`
+    заголовков не шлют.
+  - `POST …/blob/{blake3}/ref` и `…/unref` — ссылки ядра (`cas:ref`, `cas:unref`, Р205) → JSON
+    `{size, mime, refs, meta}`.
+  - `GET /health` — жив ли узел, без подробностей.
+
+  Отдача безопасна для браузера (Р129): `nosniff`, `CSP: default-src 'none'; sandbox`, `no-referrer`;
+  на месте показываются только «пассивные» типы, остальное — скачиванием. Кеш — только частный:
+  вложения закрыты паспортом. Паспорт истёк — `401` и `Kitsunebi-Error: passport_expired`: клиент
+  продлевает его у ядра и повторяет запрос.
+  """
+
+  use Plug.Router
+
+  alias Kitsunebi.{Index, Mime, Passport, Store}
+
+  @read_length 1_000_000
+
+  plug(:cors)
+  plug(:match)
+  plug(:dispatch)
+
+  options _ do
+    send_resp(conn, 204, "")
+  end
+
+  get "/health" do
+    send_resp(conn, 200, "ok")
+  end
+
+  put "/v1/ns/:ns/blob" do
+    with {:ok, claims} <- authorize(conn, "cas:upload", ns, nil),
+         max when is_integer(max) and max > 0 <- claims["max_bytes"] || :no_limit do
+      upload(conn, Index.ns_key(ns), max)
+    else
+      :no_limit -> error(conn, 403, "passport_forbidden")
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  get "/v1/ns/:ns/blob/:hex" do
+    serve(conn, ns, hex)
+  end
+
+  head "/v1/ns/:ns/blob/:hex" do
+    serve(conn, ns, hex)
+  end
+
+  post "/v1/ns/:ns/blob/:hex/ref" do
+    reference(conn, ns, hex, "cas:ref", &Store.ref/2)
+  end
+
+  post "/v1/ns/:ns/blob/:hex/unref" do
+    reference(conn, ns, hex, "cas:unref", &Store.unref/2)
+  end
+
+  match _ do
+    send_resp(conn, 404, "")
+  end
+
+  defp upload(conn, ns, max) do
+    case read_into(conn, Store.upload(ns, max)) do
+      {:ok, conn, up} ->
+        case Store.finish(up) do
+          {:ok, info} ->
+            json(conn, 201, %{blake3: hex(info.hash), size: info.size, mime: info.mime})
+
+          {:error, _} ->
+            error(conn, 500, "store_failed")
+        end
+
+      {:error, conn, :too_large} ->
+        conn |> put_resp_header("connection", "close") |> error(413, "too_large")
+
+      {:error, conn, _} ->
+        error(conn, 400, "upload_failed")
+    end
+  end
+
+  defp read_into(conn, up) do
+    case Plug.Conn.read_body(conn,
+           length: @read_length,
+           read_length: @read_length,
+           read_timeout: 60_000
+         ) do
+      {:more, data, conn} ->
+        case Store.feed(up, data) do
+          {:ok, up} -> read_into(conn, up)
+          {:error, reason} -> {:error, conn, reason}
+        end
+
+      {:ok, data, conn} ->
+        case Store.feed(up, data) do
+          {:ok, up} -> {:ok, conn, up}
+          {:error, reason} -> {:error, conn, reason}
+        end
+
+      {:error, reason} ->
+        {:error, conn, reason}
+    end
+  end
+
+  defp serve(conn, ns, hex) do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, _claims} <- authorize(conn, "cas:download", ns, hash) do
+      ns_key = Index.ns_key(ns)
+
+      case Store.stat(ns_key, hash) do
+        {:ok, info} -> send_file_range(conn, ns_key, hash, hex, info)
+        :not_found -> conn |> secure_headers() |> send_resp(404, "")
+      end
+    else
+      :bad_hash -> send_resp(conn, 404, "")
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  defp send_file_range(conn, ns, hash, hex, info) do
+    etag = ~s("#{hex}")
+
+    conn =
+      conn
+      |> secure_headers()
+      |> put_resp_header("etag", etag)
+      |> put_resp_header("accept-ranges", "bytes")
+      |> put_resp_header("cache-control", "private, max-age=31536000, immutable")
+      |> put_resp_content_type(info.mime, nil)
+      |> put_resp_header(
+        "content-disposition",
+        if(Mime.inline?(info.mime), do: "inline", else: "attachment")
+      )
+
+    cond do
+      etag in get_req_header(conn, "if-none-match") ->
+        send_resp(conn, 304, "")
+
+      true ->
+        case range(get_req_header(conn, "range"), info.size) do
+          :all ->
+            stream_body(conn, 200, ns, hash, 0, info.size - 1, info.size)
+
+          {first, last} ->
+            conn
+            |> put_resp_header("content-range", "bytes #{first}-#{last}/#{info.size}")
+            |> stream_body(206, ns, hash, first, last, info.size)
+
+          :unsatisfiable ->
+            conn |> put_resp_header("content-range", "bytes */#{info.size}") |> send_resp(416, "")
+        end
+    end
+  end
+
+  defp stream_body(conn, status, _ns, _hash, _first, _last, 0), do: send_resp(conn, status, "")
+
+  defp stream_body(conn, status, ns, hash, first, last, _size) do
+    conn = put_resp_header(conn, "content-length", Integer.to_string(last - first + 1))
+
+    if conn.method == "HEAD" do
+      send_resp(conn, status, "")
+    else
+      conn = send_chunked(conn, status)
+
+      Enum.reduce_while(Store.stream(ns, hash, first, last), conn, fn data, conn ->
+        case chunk(conn, data) do
+          {:ok, conn} -> {:cont, conn}
+          {:error, _closed} -> {:halt, conn}
+        end
+      end)
+    end
+  end
+
+  # Один диапазон: `bytes=a-b`, `bytes=a-`, `bytes=-n`.
+  defp range([], _size), do: :all
+
+  defp range(["bytes=" <> spec], size) do
+    case String.split(spec, "-", parts: 2) do
+      ["", suffix] ->
+        with {n, ""} when n > 0 <- Integer.parse(suffix),
+             do: {max(size - n, 0), size - 1},
+             else: (_ -> :unsatisfiable)
+
+      [from, ""] ->
+        with {a, ""} when a < size <- Integer.parse(from),
+             do: {a, size - 1},
+             else: (_ -> :unsatisfiable)
+
+      [from, to] ->
+        with {a, ""} <- Integer.parse(from),
+             {b, ""} <- Integer.parse(to),
+             true <- a <= b and a < size do
+          {a, min(b, size - 1)}
+        else
+          _ -> :unsatisfiable
+        end
+
+      _ ->
+        :unsatisfiable
+    end
+  end
+
+  defp range(_, _size), do: :all
+
+  defp reference(conn, ns, hex, action, fun) do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, _claims} <- authorize(conn, action, ns, hash) do
+      case fun.(Index.ns_key(ns), hash) do
+        {:ok, info} ->
+          json(conn, 200, %{size: info.size, mime: info.mime, refs: info.refs, meta: info.meta})
+
+        :not_found ->
+          error(conn, 404, "not_found")
+      end
+    else
+      :bad_hash -> error(conn, 404, "not_found")
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  defp authorize(conn, action, ns, hash) do
+    conn = fetch_query_params(conn)
+
+    token =
+      conn.query_params["passport"] ||
+        List.first(get_req_header(conn, "kitsunebi-passport")) ||
+        case get_req_header(conn, "authorization") do
+          ["Bearer " <> token] -> token
+          _ -> nil
+        end
+
+    if token, do: Passport.verify(token, action, ns, hash), else: {:error, :invalid}
+  end
+
+  defp deny(conn, :expired), do: error(conn, 401, "passport_expired")
+  defp deny(conn, :forbidden), do: error(conn, 403, "passport_forbidden")
+  defp deny(conn, _), do: error(conn, 401, "passport_invalid")
+
+  defp parse_hash(hex) do
+    case Base.decode16(hex, case: :lower) do
+      {:ok, hash} when byte_size(hash) == 32 -> {:ok, hash}
+      _ -> :bad_hash
+    end
+  end
+
+  defp secure_headers(conn) do
+    conn
+    |> put_resp_header("x-content-type-options", "nosniff")
+    |> put_resp_header("content-security-policy", "default-src 'none'; sandbox")
+    |> put_resp_header("referrer-policy", "no-referrer")
+    |> put_resp_header("cross-origin-resource-policy", "cross-origin")
+  end
+
+  defp error(conn, status, code) do
+    conn |> put_resp_header("kitsunebi-error", code) |> json(status, %{error: code})
+  end
+
+  defp json(conn, status, body) do
+    conn |> put_resp_content_type("application/json") |> send_resp(status, Jason.encode!(body))
+  end
+
+  # Браузерный клиент KitsuLAN грузит и читает с другого источника: только разрешённые инстансы.
+  defp cors(conn, _opts) do
+    origin = List.first(get_req_header(conn, "origin"))
+
+    if origin && origin in Application.get_env(:kitsunebi, :cors_origins, []) do
+      conn
+      |> put_resp_header("access-control-allow-origin", origin)
+      |> put_resp_header("vary", "origin")
+      |> put_resp_header("access-control-allow-methods", "GET, HEAD, PUT, POST, OPTIONS")
+      |> put_resp_header(
+        "access-control-allow-headers",
+        "authorization, content-type, kitsunebi-passport, range"
+      )
+      |> put_resp_header(
+        "access-control-expose-headers",
+        "content-length, content-range, kitsunebi-error, etag"
+      )
+      |> put_resp_header("access-control-max-age", "600")
+    else
+      conn
+    end
+  end
+
+  defp hex(hash), do: Base.encode16(hash, case: :lower)
+end
