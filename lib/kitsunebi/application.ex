@@ -13,6 +13,8 @@ defmodule Kitsunebi.Application do
         {Kitsunebi.Index, path: Path.join(data_dir, "index.sqlite3")},
         Kitsunebi.Shards,
         Kitsunebi.Collector,
+        # Доверенные прокси (край KitsuLAN, Ш7б): их имена перерешиваются.
+        Kitsunebi.HTTP.ClientAddress.Proxies,
         Kitsunebi.Tracker,
         # Возврат отпущенных копий из роя через пира узла (Ш6д).
         Kitsunebi.Recall

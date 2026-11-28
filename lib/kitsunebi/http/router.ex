@@ -57,6 +57,8 @@ defmodule Kitsunebi.HTTP.Router do
 
   @read_length 1_000_000
 
+  # Настоящий адрес клиента за краем KitsuLAN (Ш7б) — до трекера и всего, что смотрит на адрес.
+  plug(Kitsunebi.HTTP.ClientAddress)
   plug(:cors)
   plug(:match)
   plug(:dispatch)
