@@ -17,6 +17,9 @@ defmodule Kitsunebi.HTTP.Router do
   - `GET …/blob/{blake3}/torrent?passport=&name=` — `.torrent` файла (Ш6б) по пропуску в рой
     (`cas:swarm`); в нём трекер и веб-сид с тем же пропуском.
   - `GET /v1/ns/{неймспейс}/swarm/{пропуск}/announce` — анонс трекера (BEP 3, 7, 23).
+  - `GET|HEAD /v1/ns/{неймспейс}/swarm/{пропуск}/blob/{blake3}` — веб-сид (BEP 19): пропуск в пути,
+    а не в строке запроса — libtorrent (qBittorrent) не пускает к веб-сиду в локальной сети адреса со
+    строкой запроса (защита от SSRF), а KitsuLAN часто живёт в LAN.
   - `GET /health` — жив ли узел, без подробностей.
 
   Отдача безопасна для браузера (Р129): `nosniff`, `CSP: default-src 'none'; sandbox`, `no-referrer`;
@@ -83,6 +86,14 @@ defmodule Kitsunebi.HTTP.Router do
     announce(conn, ns, passport)
   end
 
+  get "/v1/ns/:ns/swarm/:passport/blob/:hex" do
+    serve(conn, ns, hex, Passport.verify(passport, "cas:swarm", ns, nil))
+  end
+
+  head "/v1/ns/:ns/swarm/:passport/blob/:hex" do
+    serve(conn, ns, hex, Passport.verify(passport, "cas:swarm", ns, nil))
+  end
+
   post "/v1/ns/:ns/blob/:hex/ref" do
     reference(conn, ns, hex, "cas:ref", &Store.ref/2)
   end
@@ -135,8 +146,15 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   defp serve(conn, ns, hex) do
+    case parse_hash(hex) do
+      {:ok, hash} -> serve(conn, ns, hex, authorize(conn, "cas:download", ns, hash))
+      :bad_hash -> send_resp(conn, 404, "")
+    end
+  end
+
+  defp serve(conn, ns, hex, authorized) do
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, _claims} <- authorize(conn, "cas:download", ns, hash) do
+         {:ok, _claims} <- authorized do
       ns_key = Index.ns_key(ns)
 
       case Store.stat(ns_key, hash) do

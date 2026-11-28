@@ -140,9 +140,13 @@ defmodule Kitsunebi.TorrentTest do
 
     # Трекер и веб-сид — по тому же пропуску; веб-сид отдаёт файл.
     assert announce =~ "/v1/ns/#{ctx.ns}/swarm/#{ctx.swarm}/announce"
-    assert seed =~ "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{ctx.swarm}"
-    path = seed |> URI.parse() |> then(&"#{&1.path}?#{&1.query}")
+
+    # Веб-сид — без строки запроса: пропуск в пути (защита от SSRF в libtorrent).
+    assert seed =~ "/v1/ns/#{ctx.ns}/swarm/#{ctx.swarm}/blob/#{hex}"
+    refute seed =~ "?"
+    path = URI.parse(seed).path
     assert call(:get, path, [{"range", "bytes=0-99"}]).resp_body == binary_part(data, 0, 100)
+    assert call(:get, String.replace(path, ctx.swarm, "garbage")).status == 401
   end
 
   test "a file of one piece has no piece layers", ctx do

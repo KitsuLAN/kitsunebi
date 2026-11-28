@@ -143,7 +143,8 @@ defmodule Kitsunebi.Torrent do
       torrent =
         %{
           "announce" => "#{ns_url}/swarm/#{passport}/announce",
-          "url-list" => ["#{ns_url}/blob/#{hex}?passport=#{passport}"],
+          # Пропуск — в пути: веб-сид со строкой запроса libtorrent в локальной сети не пустит.
+          "url-list" => ["#{ns_url}/swarm/#{passport}/blob/#{hex}"],
           "created by" => "Kitsunebi",
           "creation date" => System.system_time(:second),
           "info" => {:raw, info}
