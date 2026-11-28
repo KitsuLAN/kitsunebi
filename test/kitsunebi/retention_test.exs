@@ -149,6 +149,23 @@ defmodule Kitsunebi.RetentionTest do
     assert on_node?(ctx.ns, hash)
   end
 
+  test "the rule's threshold travels with the term: three people needed, two are not enough",
+       ctx do
+    bytes = data(300_000)
+    {hex, hash} = held(ctx, ctx.ns, bytes, ctx.now - 10)
+
+    assert %{"hold_until" => _} =
+             core(ctx, ctx.ns, hex, "hold", %{until: ctx.now - 10, healthy: 3})
+
+    seeders(ctx.ns, hash, 2)
+    Retention.run()
+    assert on_node?(ctx.ns, hash)
+
+    seeders(ctx.ns, hash, 3)
+    Retention.run()
+    refute on_node?(ctx.ns, hash)
+  end
+
   test "two clients of one person are one seeder: the copy stays", ctx do
     {_, hash} = held(ctx, ctx.ns, data(300_000), ctx.now - 10)
     seeders(ctx.ns, hash, 3, "same-person")

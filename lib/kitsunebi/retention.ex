@@ -5,8 +5,9 @@ defmodule Kitsunebi.Retention do
   (`Kitsunebi.Store.hold/3`); узел решает, когда отпустить копию.
 
   - До срока и с закрепом копия держится всегда — это гарантия.
-  - После срока копия отпускается, когда рой здоров: не меньше `healthy_seeders` разных людей прошли
-    пробу куска за последние сутки (Ш6д, Р235, `Kitsunebi.Probe`). Без пира узла проб нет — и рой
+  - После срока копия отпускается, когда рой здоров: столько разных людей, сколько велит правило
+    размещения ядра (Ш6е; у старых файлов — два), прошли пробу куска за последние сутки (Ш6д, Р235,
+    `Kitsunebi.Probe`). Без пира узла проб нет — и рой
     здоровым не считается.
   - Узлу нужно место — бюджет (`max_bytes`) превышен или новая загрузка в него не входит: копии после
     срока отпускаются по очереди — сначала со здоровым роем, потом самые старые.
@@ -41,8 +42,8 @@ defmodule Kitsunebi.Retention do
     end
   end
 
-  @doc "От скольких раздающих рой здоров."
-  def healthy_seeders, do: Application.get_env(:kitsunebi, :healthy_seeders, 2)
+  @doc "От скольких людей рой здоров, если правило ядра порога не дало (файлы до Ш6е)."
+  def healthy_seeders, do: 2
 
   @doc """
   Проход удержания (раз в час, со сборщиком): копии после срока со здоровым роем — прочь; узел выше
@@ -100,10 +101,9 @@ defmodule Kitsunebi.Retention do
 
   # Отпускаемые копии с отметкой о здоровье роя; сроки — по возрастанию.
   defp candidates(now) do
-    healthy = healthy_seeders()
-
     for candidate <- Store.releasable(now) do
-      Map.put(candidate, :healthy, Probe.healthy_people(candidate.hash, now) >= healthy)
+      needed = candidate.healthy_people || healthy_seeders()
+      Map.put(candidate, :healthy, Probe.healthy_people(candidate.hash, now) >= needed)
     end
   end
 

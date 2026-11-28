@@ -244,6 +244,16 @@ defmodule Kitsunebi.Store do
     stat(ns, hash)
   end
 
+  # Порог здоровья роя по правилу ядра (Ш6е): у содержимого берётся самый строгий из неймспейсов.
+  def hold(ns, hash, {:healthy, people}) when is_integer(people) do
+    Index.query(
+      "UPDATE objects SET healthy_people = MAX(COALESCE(healthy_people, 0), ?3) WHERE ns = ?1 AND hash = ?2",
+      [ns, {:blob, hash}, people]
+    )
+
+    stat(ns, hash)
+  end
+
   def hold(ns, hash, {:pin, pin?}) when is_boolean(pin?) do
     change = if pin?, do: "pins + 1", else: "MAX(pins - 1, 0)"
 
@@ -329,12 +339,13 @@ defmodule Kitsunebi.Store do
 
   @doc """
   Содержимое, копию которого узел может отпустить (Ш6г): во всех неймспейсах срок вышел, закрепов
-  нет, копия есть и торрент посчитан. `[%{hash, size, until}]`, самые старые сроки первыми.
+  нет, копия есть и торрент посчитан. `[%{hash, size, until, healthy_people}]`, самые старые сроки
+  первыми; `healthy_people` — самый строгий порог здоровья роя из неймспейсов или `nil`.
   """
   def releasable(now) do
     Index.query(
       """
-      SELECT o.hash, MAX(o.size), MAX(o.hold_until) FROM objects o
+      SELECT o.hash, MAX(o.size), MAX(o.hold_until), MAX(o.healthy_people) FROM objects o
       WHERE o.hash IN (SELECT hash FROM torrents)
       GROUP BY o.hash
       HAVING MIN(o.on_node) = 1 AND SUM(o.pins) = 0 AND SUM(o.hold_until IS NULL) = 0
@@ -343,7 +354,9 @@ defmodule Kitsunebi.Store do
       """,
       [now]
     )
-    |> Enum.map(fn [hash, size, until] -> %{hash: hash, size: size, until: until} end)
+    |> Enum.map(fn [hash, size, until, healthy] ->
+      %{hash: hash, size: size, until: until, healthy_people: healthy}
+    end)
   end
 
   @doc """
