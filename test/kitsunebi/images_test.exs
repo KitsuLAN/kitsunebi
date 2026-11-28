@@ -107,6 +107,23 @@ defmodule Kitsunebi.ImagesTest do
     assert {meta["preview_width"], meta["preview_height"]} == {120, 90}
   end
 
+  test "an animation keeps its size and placeholder but gets no still preview", ctx do
+    # Кадры разные: одинаковые GIF склеивает в один.
+    {:ok, xyz} = Operation.xyz(64, 3 * 48)
+    {:ok, frames} = Operation.extract_band(xyz, 1)
+    {:ok, frames} = Operation.cast(frames, :VIPS_FORMAT_UCHAR)
+
+    {:ok, frames} =
+      Image.mutate(frames, fn mut ->
+        :ok = Vix.Vips.MutableImage.set(mut, "page-height", :gint, 48)
+      end)
+
+    {:ok, gif} = Image.write_to_buffer(frames, ".gif")
+    %{"mime" => "image/gif", "meta" => meta} = put(ctx, gif)
+    assert %{"width" => 64, "thumbhash" => _} = meta
+    refute Map.has_key?(meta, "preview")
+  end
+
   test "a broken picture is stored without a preview", ctx do
     data = <<0x89, "PNG", 0x0D, 0x0A, 0x1A, 0x0A>> <> :crypto.strong_rand_bytes(500)
     assert %{"mime" => "image/png", "meta" => %{}} = put(ctx, data)
