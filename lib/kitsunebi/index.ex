@@ -6,8 +6,9 @@ defmodule Kitsunebi.Index do
   - `objects` — файл неймспейса: BLAKE3 всего содержимого, размер, тип, число ссылок ядра (Р205),
     когда загружен и когда снята последняя ссылка (для сборщика).
   - `object_chunks` — манифест: куски файла по порядку.
-  - `chunks` — кусок неймспейса (дедупликация только внутри неймспейса): где лежит в шардах и
-    сколько манифестов на него ссылается.
+  - `chunks` — кусок, один на весь узел (Р214): где лежит в шардах и сколько манифестов любых
+    неймспейсов на него ссылается. Неймспейсы делят байты, но не файлы: файл и доступ к нему — по
+    неймспейсу, загружают его всегда целиком.
   - `shards` — длина шарда, подтверждённая `fsync`: всё дальше неё после сбоя — мусор.
 
   Ключ неймспейса — rapidhash v3 имени (Р17), в SQLite — знаковое 64-битное. Доступ к индексу —
@@ -17,6 +18,10 @@ defmodule Kitsunebi.Index do
   use GenServer
 
   alias Exqlite.Sqlite3
+
+  # Версия 1 — куски по неймспейсам. Версия 2 (Р214): куски общие; из копий одного куска остаётся
+  # одна, остальные байты — мусор для компакции; ссылки пересчитываются по манифестам.
+  @version 2
 
   @schema [
     """
@@ -32,8 +37,8 @@ defmodule Kitsunebi.Index do
     """,
     """
     CREATE TABLE IF NOT EXISTS chunks (
-      ns INTEGER NOT NULL, hash BLOB NOT NULL, shard INTEGER NOT NULL, offset INTEGER NOT NULL,
-      size INTEGER NOT NULL, refs INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (ns, hash))
+      hash BLOB NOT NULL PRIMARY KEY, shard INTEGER NOT NULL, offset INTEGER NOT NULL,
+      size INTEGER NOT NULL, refs INTEGER NOT NULL DEFAULT 0)
     """,
     "CREATE INDEX IF NOT EXISTS chunks_by_shard ON chunks (shard)",
     """
@@ -65,8 +70,34 @@ defmodule Kitsunebi.Index do
     :ok = Sqlite3.execute(conn, "PRAGMA journal_mode = WAL")
     :ok = Sqlite3.execute(conn, "PRAGMA synchronous = FULL")
     :ok = Sqlite3.execute(conn, "PRAGMA foreign_keys = OFF")
+    :ok = upgrade(conn)
     for statement <- @schema, do: :ok = Sqlite3.execute(conn, statement)
+    :ok = Sqlite3.execute(conn, "PRAGMA user_version = #{@version}")
     {:ok, conn}
+  end
+
+  defp upgrade(conn) do
+    with [[version]] when version < @version <- run(conn, "PRAGMA user_version", []),
+         [_ | _] <- run(conn, "SELECT 1 FROM pragma_table_info('chunks') WHERE name = 'ns'", []) do
+      for statement <- [
+            "BEGIN IMMEDIATE",
+            """
+            CREATE TABLE chunks_v2 (
+              hash BLOB NOT NULL PRIMARY KEY, shard INTEGER NOT NULL, offset INTEGER NOT NULL,
+              size INTEGER NOT NULL, refs INTEGER NOT NULL DEFAULT 0)
+            """,
+            "INSERT OR IGNORE INTO chunks_v2 (hash, shard, offset, size) SELECT hash, shard, offset, size FROM chunks",
+            "UPDATE chunks_v2 SET refs = (SELECT COUNT(*) FROM object_chunks m WHERE m.chunk = chunks_v2.hash)",
+            "DROP TABLE chunks",
+            "ALTER TABLE chunks_v2 RENAME TO chunks",
+            "COMMIT"
+          ],
+          do: :ok = Sqlite3.execute(conn, statement)
+
+      :ok
+    else
+      _ -> :ok
+    end
   end
 
   @impl true
