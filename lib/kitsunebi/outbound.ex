@@ -46,6 +46,7 @@ defmodule Kitsunebi.Outbound do
 
   defp follow(url, max, accept, deadline, redirects, seen) do
     with {:ok, uri} <- check_url(url),
+         url = URI.to_string(uri),
          :ok <- if(MapSet.member?(seen, url), do: {:error, :too_many_redirects}, else: :ok),
          {:ok, addresses} <- resolve(uri.host),
          {:ok, response} <- request(uri, addresses, max, accept, deadline) do
@@ -67,8 +68,10 @@ defmodule Kitsunebi.Outbound do
   # --- Адрес ---
 
   @doc false
+  # Ссылка из текста бывает IRI — с кириллицей в пути: байты не из ASCII кодируются, как это делает
+  # браузер. Имя хоста не из ASCII (IDN) не поддерживается: его не разрешить без Punycode.
   def check_url(url) when is_binary(url) and byte_size(url) <= @max_url do
-    case URI.new(url) do
+    case url |> URI.encode(&(&1 < 128)) |> URI.new() do
       {:ok, %URI{scheme: scheme, host: host, userinfo: nil} = uri}
       when scheme in ["http", "https"] and is_binary(host) and host != "" ->
         {:ok, %{uri | fragment: nil}}
