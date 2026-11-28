@@ -100,6 +100,21 @@ defmodule Kitsunebi.ImagesTest do
     assert Router.call(conn(:get, path), Router.init([])).resp_body == data
   end
 
+  test "a photo turned a quarter by EXIF reports its shown size", ctx do
+    {:ok, image} = Image.new_from_buffer(picture(".png"))
+
+    {:ok, turned} =
+      Image.mutate(image, fn mut ->
+        :ok = Vix.Vips.MutableImage.set(mut, "orientation", :gint, 6)
+      end)
+
+    {:ok, jpeg} = Image.write_to_buffer(turned, ".jpg")
+    %{"meta" => meta} = put(ctx, jpeg)
+
+    assert %{"width" => 800, "height" => 1200, "preview_width" => 533, "preview_height" => 800} =
+             meta
+  end
+
   test "a small picture is not enlarged; JPEG works too", ctx do
     {:ok, small} = Operation.black(120, 90)
     {:ok, data} = Image.write_to_buffer(small, ".jpg")

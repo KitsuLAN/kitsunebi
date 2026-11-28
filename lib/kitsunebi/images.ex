@@ -10,6 +10,8 @@ defmodule Kitsunebi.Images do
   Размеры читаются из заголовка без распаковки; картинки больше 100 мегапикселей не обрабатываются —
   защита от «бомб». Копия — без метаданных (EXIF снимает и клиент, Р200), с учётом поворота из EXIF.
   У анимации (GIF, анимированный WebP) копии нет: неподвижный первый кадр подменил бы её в ленте.
+  Размеры — как картинку покажут: при повороте из EXIF на четверть оборота ширина и высота меняются
+  местами, как и у копии.
   """
 
   alias Kitsunebi.{Native, Store}
@@ -47,7 +49,7 @@ defmodule Kitsunebi.Images do
   @doc "Размеры, ThumbHash и WebP-копия картинки из байтов; у анимации копия — `nil`."
   def describe(data) do
     with {:ok, image} <- Image.new_from_buffer(data),
-         {width, height} = {Image.width(image), Image.height(image)},
+         {width, height} = shown_size(image),
          true <- width * height <= @max_pixels or {:error, :too_many_pixels},
          {:ok, preview} <- preview(data, image),
          {:ok, tiny} <- Operation.thumbnail_buffer(data, @hash_side, height: @hash_side),
@@ -71,6 +73,14 @@ defmodule Kitsunebi.Images do
            {:ok, webp} <- Image.write_to_buffer(preview, ".webp[Q=80,strip]") do
         {:ok, %{data: webp, width: Image.width(preview), height: Image.height(preview)}}
       end
+    end
+  end
+
+  # Поворот EXIF 5–8 — на четверть оборота.
+  defp shown_size(image) do
+    case Image.header_value(image, "orientation") do
+      {:ok, orientation} when orientation in 5..8 -> {Image.height(image), Image.width(image)}
+      _ -> {Image.width(image), Image.height(image)}
     end
   end
 
