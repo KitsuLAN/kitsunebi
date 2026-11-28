@@ -167,7 +167,7 @@ defmodule Kitsunebi.Store do
       ])
     end)
 
-    stat(ns, hash)
+    with_derived(ns, hash, &ref/2)
   end
 
   @doc "Ядро сняло ссылку (сообщение удалено). Последняя снята — файл ждёт сборщика."
@@ -185,7 +185,20 @@ defmodule Kitsunebi.Store do
       )
     end)
 
-    stat(ns, hash)
+    with_derived(ns, hash, &unref/2)
+  end
+
+  # Уменьшенная копия картинки живёт, пока жив оригинал: ссылки на неё — вместе с его ссылками.
+  defp with_derived(ns, hash, fun) do
+    case stat(ns, hash) do
+      {:ok, %{meta: %{"preview" => hex}}} = info ->
+        {:ok, preview} = Base.decode16(hex, case: :lower)
+        fun.(ns, preview)
+        info
+
+      other ->
+        other
+    end
   end
 
   @doc "Сохранить сведения о файле (размеры картинки, заглушку, превью)."

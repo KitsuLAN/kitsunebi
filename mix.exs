@@ -24,7 +24,8 @@ defmodule Kitsunebi.MixProject do
       {:bandit, "~> 1.15"},
       {:plug, "~> 1.20"},
       {:jason, "~> 1.4"},
-      {:exqlite, "~> 0.43.0"}
+      {:exqlite, "~> 0.43.0"},
+      {:vix, "~> 0.44.0"}
     ]
   end
 end
