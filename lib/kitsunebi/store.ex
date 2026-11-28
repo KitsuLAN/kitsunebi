@@ -2,8 +2,9 @@
 defmodule Kitsunebi.Store do
   @moduledoc """
   Хранилище по содержимому (Р206, Р208). Файл режется FastCDC на куски, кусок с BLAKE3 ложится в
-  шард один раз на неймспейс (дедупликация только внутри неймспейса), файл — манифест кусков, его
-  адрес — BLAKE3 всего содержимого.
+  шард один раз на весь узел (Р214: мем в десяти беседах — одна копия байтов), файл неймспейса —
+  манифест кусков, его адрес — BLAKE3 всего содержимого. Файл загружают всегда целиком: по ответу
+  узла нельзя узнать, есть ли у него чужой файл.
 
   Загрузка идёт потоком (`upload/2` → `feed/2` → `finish/1`): в памяти — только буфер чуть больше
   самого крупного куска. Порядок надёжности: куски → `fsync` шарда → одна транзакция индекса. Индекс
@@ -81,8 +82,8 @@ defmodule Kitsunebi.Store do
           [] ->
             for {chunk, shard, offset, size} <- up.fresh do
               q.(
-                "INSERT OR IGNORE INTO chunks (ns, hash, shard, offset, size) VALUES (?1, ?2, ?3, ?4, ?5)",
-                [up.ns, {:blob, chunk}, shard, offset, size]
+                "INSERT OR IGNORE INTO chunks (hash, shard, offset, size) VALUES (?1, ?2, ?3, ?4)",
+                [{:blob, chunk}, shard, offset, size]
               )
             end
 
@@ -99,10 +100,7 @@ defmodule Kitsunebi.Store do
                 [up.ns, {:blob, hash}, idx, {:blob, chunk}]
               )
 
-              q.("UPDATE chunks SET refs = refs + 1 WHERE ns = ?1 AND hash = ?2", [
-                up.ns,
-                {:blob, chunk}
-              ])
+              q.("UPDATE chunks SET refs = refs + 1 WHERE hash = ?1", [{:blob, chunk}])
             end)
 
             %{hash: hash, size: up.total, mime: mime}
@@ -138,7 +136,7 @@ defmodule Kitsunebi.Store do
       Index.query(
         """
         SELECT c.shard, c.offset, c.size FROM object_chunks m
-        JOIN chunks c ON c.ns = m.ns AND c.hash = m.chunk
+        JOIN chunks c ON c.hash = m.chunk
         WHERE m.ns = ?1 AND m.object = ?2 ORDER BY m.idx
         """,
         [ns, {:blob, hash}]
@@ -231,8 +229,8 @@ defmodule Kitsunebi.Store do
         q.(
           """
           UPDATE chunks SET refs = refs - (
-            SELECT COUNT(*) FROM object_chunks m WHERE m.ns = chunks.ns AND m.chunk = chunks.hash AND m.object = ?2)
-          WHERE ns = ?1 AND hash IN (SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?2)
+            SELECT COUNT(*) FROM object_chunks m WHERE m.ns = ?1 AND m.object = ?2 AND m.chunk = chunks.hash)
+          WHERE hash IN (SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?2)
           """,
           [ns, {:blob, hash}]
         )
@@ -263,19 +261,18 @@ defmodule Kitsunebi.Store do
 
     moved =
       for [shard, length, live] <- candidates, length > 0, live < threshold * length do
-        for [ns, hash, offset, size] <-
-              Index.query("SELECT ns, hash, offset, size FROM chunks WHERE shard = ?1", [shard]) do
+        for [hash, offset, size] <-
+              Index.query("SELECT hash, offset, size FROM chunks WHERE shard = ?1", [shard]) do
           {:ok, data} = Shards.read(shard, offset, size)
           {new_shard, new_offset} = Shards.append(data)
-          {ns, hash, new_shard, new_offset}
+          {hash, new_shard, new_offset}
         end
         |> then(fn relocations ->
           :ok = Shards.sync()
 
           Index.transaction(fn q ->
-            for {ns, hash, new_shard, new_offset} <- relocations do
-              q.("UPDATE chunks SET shard = ?3, offset = ?4 WHERE ns = ?1 AND hash = ?2", [
-                ns,
+            for {hash, new_shard, new_offset} <- relocations do
+              q.("UPDATE chunks SET shard = ?2, offset = ?3 WHERE hash = ?1", [
                 {:blob, hash},
                 new_shard,
                 new_offset
@@ -316,7 +313,7 @@ defmodule Kitsunebi.Store do
 
     fresh? =
       not MapSet.member?(up.seen, hash) and
-        Index.query("SELECT 1 FROM chunks WHERE ns = ?1 AND hash = ?2", [up.ns, {:blob, hash}]) ==
+        Index.query("SELECT 1 FROM chunks WHERE hash = ?1", [{:blob, hash}]) ==
           []
 
     up = %{up | manifest: [hash | up.manifest]}

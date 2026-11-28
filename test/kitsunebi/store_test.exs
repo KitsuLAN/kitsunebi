@@ -55,18 +55,43 @@ defmodule Kitsunebi.StoreTest do
     assert a == b and b == c
   end
 
-  test "chunks are deduplicated inside a namespace and not across namespaces" do
+  defp chunks_of(ns, hash) do
+    for [chunk] <-
+          Index.query("SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?2", [
+            ns,
+            {:blob, hash}
+          ]),
+        do: chunk
+  end
+
+  defp stored?(chunk),
+    do: Index.query("SELECT 1 FROM chunks WHERE hash = ?1", [{:blob, chunk}]) != []
+
+  test "chunks are shared by all namespaces, files are not" do
     {ns1, ns2} = {ns(), ns()}
     common = :crypto.strong_rand_bytes(1_000_000)
-    {:ok, _} = put(ns1, common)
+    {:ok, %{hash: hash}} = put(ns1, common)
     [[before]] = Index.query("SELECT COUNT(*) FROM chunks")
     {:ok, _} = put(ns1, common <> "tail")
     [[same_ns]] = Index.query("SELECT COUNT(*) FROM chunks")
-    {:ok, _} = put(ns2, common)
+    {:ok, %{hash: ^hash}} = put(ns2, common)
     [[other_ns]] = Index.query("SELECT COUNT(*) FROM chunks")
 
     assert same_ns - before <= 2
-    assert other_ns - same_ns >= 10
+    assert other_ns == same_ns
+
+    # Файл — у каждого неймспейса свой: ссылки, сборщик и доступ — по отдельности.
+    assert {:ok, %{refs: 1}} = Store.ref(ns2, hash)
+    assert {:ok, %{refs: 0}} = Store.stat(ns1, hash)
+    Store.collect(-1)
+    assert :not_found = Store.stat(ns1, hash)
+    assert read(ns2, hash, 0, 999_999) == common
+    assert Enum.all?(chunks_of(ns2, hash), &stored?/1)
+
+    {:ok, _} = Store.unref(ns2, hash)
+    shared = chunks_of(ns2, hash)
+    Store.collect(-1)
+    refute Enum.any?(shared, &stored?/1)
   end
 
   test "an upload over the limit is cut off" do
@@ -75,8 +100,14 @@ defmodule Kitsunebi.StoreTest do
 
   test "chunks start on 4 KiB boundaries" do
     ns = ns()
-    {:ok, _} = put(ns, :crypto.strong_rand_bytes(500_000))
-    offsets = Index.query("SELECT offset FROM chunks WHERE ns = ?1", [ns])
+    {:ok, %{hash: hash}} = put(ns, :crypto.strong_rand_bytes(500_000))
+
+    offsets =
+      Index.query(
+        "SELECT c.offset FROM object_chunks m JOIN chunks c ON c.hash = m.chunk WHERE m.ns = ?1 AND m.object = ?2",
+        [ns, {:blob, hash}]
+      )
+
     assert offsets != []
     assert Enum.all?(offsets, fn [offset] -> rem(offset, 4096) == 0 end)
   end
@@ -112,9 +143,10 @@ defmodule Kitsunebi.StoreTest do
            ]) == []
 
     {:ok, %{refs: 0}} = Store.unref(ns, kept)
+    chunks = chunks_of(ns, kept)
     Store.collect(-1)
     assert :not_found = Store.stat(ns, kept)
-    assert Index.query("SELECT 1 FROM chunks WHERE ns = ?1", [ns]) == []
+    refute Enum.any?(chunks, &stored?/1)
   end
 
   test "a chunk shared by two files outlives the first of them" do
