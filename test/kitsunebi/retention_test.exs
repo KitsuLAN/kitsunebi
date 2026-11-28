@@ -62,11 +62,14 @@ defmodule Kitsunebi.RetentionTest do
 
   defp swarm_pass(ctx, ns), do: ctx.sign.(ns, %{"action" => "cas:swarm", "resource" => "*"})
 
-  # Люди, которые раздают файл под его именем в неймспейсе `ns`, — по клиенту на человека.
+  # Люди, которые раздают файл под его именем в неймспейсе `ns`, — по клиенту на человека; пробу
+  # куска они прошли (Ш6д: здоровье — по пробам, а не по словам анонса).
   defp seeders(ns, hash, count, person \\ nil) do
     {:ok, %{v1: swarm}} = Torrent.info(ns, hash, "file.bin")
 
     for n <- 1..count//1 do
+      Kitsunebi.Probe.record(hash, person || "person-#{n}", true)
+
       Tracker.announce({ns, swarm}, %{
         peer_id: String.pad_leading("#{n}", 20, "p"),
         person: person || "person-#{n}",
@@ -114,7 +117,8 @@ defmodule Kitsunebi.RetentionTest do
     assert Jason.decode!(status.resp_body) == %{
              "on_node" => false,
              "seeders" => 2,
-             "leechers" => 0
+             "leechers" => 0,
+             "recall" => nil
            }
 
     # Загрузили снова — копия вернулась, байты те же.
@@ -122,6 +126,27 @@ defmodule Kitsunebi.RetentionTest do
     assert on_node?(ctx.ns, hash)
     back = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}")
     assert {back.status, back.resp_body} == {200, bytes}
+  end
+
+  test "seeders who did not pass a probe do not make a swarm healthy", ctx do
+    {_, hash} = held(ctx, ctx.ns, data(300_000), ctx.now - 10)
+    {:ok, %{v1: swarm}} = Torrent.info(ctx.ns, hash, "file.bin")
+
+    for n <- 1..3 do
+      Tracker.announce({ctx.ns, swarm}, %{
+        peer_id: String.pad_leading("u#{n}", 20, "p"),
+        person: "unprobed-#{n}",
+        ip: {127, 0, 0, n},
+        port: 6881,
+        left: 0,
+        event: nil,
+        numwant: nil
+      })
+    end
+
+    Kitsunebi.Probe.record(hash, "unprobed-1", false)
+    Retention.run()
+    assert on_node?(ctx.ns, hash)
   end
 
   test "two clients of one person are one seeder: the copy stays", ctx do

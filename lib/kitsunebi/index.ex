@@ -15,6 +15,7 @@ defmodule Kitsunebi.Index do
   - `torrents` и `torrent_infos` — хеши кусков торрента файла и его словари `info` по именам (Ш6б):
     по содержимому, не по неймспейсу; уходят вместе с последним объектом с таким содержимым.
   - `previews` — превью ссылок по адресу (Ш6в): карточка или «превью нет», со сроком.
+  - `probes` — пробы раздающих (Ш6д): файл, человек, когда, прошла ли.
 
   Ключ неймспейса — rapidhash v3 имени (Р17), в SQLite — знаковое 64-битное. Доступ к индексу —
   через один процесс: записи упорядочены, транзакции короткие.
@@ -27,8 +28,8 @@ defmodule Kitsunebi.Index do
   # Версия 1 — куски по неймспейсам. Версия 2 (Р214): куски общие; из копий одного куска остаётся
   # одна, остальные байты — мусор для компакции; ссылки пересчитываются по манифестам. Версия 3 —
   # торренты (Ш6б), 4 — превью ссылок (Ш6в): новые таблицы, старые не меняются. 5 — удержание
-  # копий (Ш6г): у `objects` — срок, закрепы и есть ли копия.
-  @version 5
+  # копий (Ш6г): у `objects` — срок, закрепы и есть ли копия. 6 — пробы раздающих (Ш6д).
+  @version 6
 
   @schema [
     """
@@ -61,6 +62,11 @@ defmodule Kitsunebi.Index do
     """,
     "CREATE INDEX IF NOT EXISTS torrent_infos_v1 ON torrent_infos (v1)",
     "CREATE INDEX IF NOT EXISTS torrent_infos_v2 ON torrent_infos (v2_short)",
+    """
+    CREATE TABLE IF NOT EXISTS probes (
+      hash BLOB NOT NULL, person TEXT NOT NULL, at INTEGER NOT NULL, ok INTEGER NOT NULL,
+      PRIMARY KEY (hash, person))
+    """,
     """
     CREATE TABLE IF NOT EXISTS previews (
       url TEXT NOT NULL PRIMARY KEY, result TEXT NOT NULL, expires_at INTEGER NOT NULL)

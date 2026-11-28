@@ -38,12 +38,19 @@ defmodule Kitsunebi.HTTP.Router do
     Ingest,
     Mime,
     Passport,
+    Peer,
     Previews,
+    Recall,
     Retention,
     Store,
     Torrent,
     Tracker
   }
+
+  # Интервал анонса роя, копию которого узел отпустил (Ш6д): раздающие приходят к пиру узла быстрее.
+  @released_interval 600
+  # Собранную из роя или скачиваемую после срока копию держать сутки с последнего скачивания (Р243).
+  @keep_after_download 86_400
 
   alias Kitsunebi.HTTP.Address
   alias Kitsunebi.Resumable.HTTP, as: Resumable
@@ -215,11 +222,13 @@ defmodule Kitsunebi.HTTP.Router do
       ns_key = Index.ns_key(ns)
 
       case Store.stat(ns_key, hash) do
-        # Копию узел отпустил (Ш6г): файл — только торрентом.
-        {:ok, %{on_node: false}} ->
-          conn |> secure_headers() |> error(410, "swarm_only")
+        # Копию узел отпустил (Ш6г): собрать её из роя (Ш6д, Р233).
+        {:ok, %{on_node: false} = info} ->
+          from_swarm(conn, hash, info)
 
         {:ok, info} ->
+          keep_downloaded(hash, info)
+
           case preview_for(conn, ns_key, info) do
             {preview, preview_hex, preview_info} ->
               send_file_range(conn, ns_key, preview, preview_hex, preview_info)
@@ -257,6 +266,90 @@ defmodule Kitsunebi.HTTP.Router do
     case Integer.parse(conn.query_params[key] || "") do
       {n, ""} when n > 0 -> n
       _ -> nil
+    end
+  end
+
+  # Большой файл скачивают после срока — держать ещё сутки (Р243): популярный файл не уходит и не
+  # возвращается по кругу. Пишется не чаще раза в час.
+  defp keep_downloaded(hash, %{hold_until: until}) when is_integer(until) do
+    now = System.system_time(:second)
+
+    if until < now + @keep_after_download - 3600,
+      do: Store.hold_all(hash, now + @keep_after_download)
+  end
+
+  defp keep_downloaded(_hash, _info), do: :ok
+
+  # Копии нет (Ш6д): раздающий на связи — поток из роя через пира узла, по мере сборки; раздающих
+  # нет — `503` и `Retry-After`, сбор ждёт их; пира узла нет или собирать не у кого — `410`.
+  defp from_swarm(conn, hash, info) do
+    case Recall.serve(hash) do
+      {:stream, _size} ->
+        case range(get_req_header(conn, "range"), info.size) do
+          :unsatisfiable ->
+            conn |> put_resp_header("content-range", "bytes */#{info.size}") |> send_resp(416, "")
+
+          range ->
+            stream_from_swarm(conn, hash, info, range)
+        end
+
+      :waiting ->
+        conn
+        |> secure_headers()
+        |> put_resp_header("retry-after", "#{@released_interval}")
+        |> error(503, "waiting_for_seeders")
+
+      :unavailable ->
+        conn |> secure_headers() |> error(410, "swarm_only")
+    end
+  end
+
+  defp stream_from_swarm(conn, hash, info, range) do
+    {first, last, status} =
+      case range do
+        :all -> {0, info.size - 1, 200}
+        {first, last} -> {first, last, 206}
+      end
+
+    conn =
+      conn
+      |> secure_headers()
+      |> put_resp_header("accept-ranges", "bytes")
+      |> put_resp_header("cache-control", "private, no-store")
+      |> put_resp_content_type(info.mime, nil)
+      |> put_resp_header(
+        "content-disposition",
+        if(Mime.inline?(info.mime), do: "inline", else: "attachment")
+      )
+      |> then(
+        &if(status == 206,
+          do: put_resp_header(&1, "content-range", "bytes #{first}-#{last}/#{info.size}"),
+          else: &1
+        )
+      )
+
+    if conn.method == "HEAD" do
+      conn |> put_resp_header("content-length", "#{last - first + 1}") |> send_resp(status, "")
+    else
+      # Поток идёт в этом же процессе: остаток и соединение — в словаре процесса.
+      Process.put(:kitsunebi_swarm, {send_chunked(conn, status), last - first + 1})
+
+      Recall.stream(hash, first, fn data ->
+        {conn, left} = Process.get(:kitsunebi_swarm)
+        piece = binary_part(data, 0, min(left, byte_size(data)))
+
+        case chunk(conn, piece) do
+          {:ok, conn} ->
+            Process.put(:kitsunebi_swarm, {conn, left - byte_size(piece)})
+            if left - byte_size(piece) > 0, do: :cont, else: :halt
+
+          {:error, _} ->
+            :halt
+        end
+      end)
+
+      {conn, _left} = Process.delete(:kitsunebi_swarm)
+      conn
     end
   end
 
@@ -423,15 +516,24 @@ defmodule Kitsunebi.HTTP.Router do
 
     with {:ok, claims} <- Passport.verify(token, "cas:swarm", ns, nil),
          {:ok, peer} <- announced_peer(conn, query),
-         {:ok, swarm} <- swarm_of(ns, query["info_hash"]) do
+         {:ok, hash, swarm} <- swarm_of(ns, query["info_hash"]) do
       # Чей пропуск — тот человек; без `sub` — каждый клиент сам по себе.
       result =
         Tracker.announce({ns, swarm}, Map.put(peer, :person, claims["sub"] || peer.peer_id))
 
-      {v4, v6} = Enum.split_with(result.peers, fn {ip, _port} -> tuple_size(ip) == 4 end)
+      {v4, v6} =
+        result.peers
+        |> with_node_peer(swarm)
+        |> Enum.split_with(fn {ip, _port} -> tuple_size(ip) == 4 end)
+
+      # Копия отпущена (Ш6д) — анонсы чаще: раздающие приходят к пиру узла быстрее.
+      interval =
+        if Store.on_node?(hash),
+          do: Tracker.interval(),
+          else: min(@released_interval, Tracker.interval())
 
       bencoded(conn, %{
-        "interval" => Tracker.interval(),
+        "interval" => interval,
         "min interval" => 60,
         "complete" => result.complete,
         "incomplete" => result.incomplete,
@@ -487,11 +589,22 @@ defmodule Kitsunebi.HTTP.Router do
     info_hash
     |> Torrent.by_info_hash()
     |> Enum.find_value({:error, :unknown_torrent}, fn {hash, swarm} ->
-      match?({:ok, _}, Store.stat(ns_key, hash)) && {:ok, swarm}
+      match?({:ok, _}, Store.stat(ns_key, hash)) && {:ok, hash, swarm}
     end)
   end
 
   defp swarm_of(_ns, _info_hash), do: {:error, :bad_request}
+
+  # Пока узел собирает файл роя (Ш6д), раздающие получают и адрес его пира: за NAT они подключаются к
+  # нему сами (Р244).
+  defp with_node_peer(peers, swarm) do
+    with true <- Recall.active_swarm?(swarm),
+         {_ip, _port} = address <- Peer.address() do
+      [address | List.delete(peers, address)]
+    else
+      _ -> peers
+    end
+  end
 
   defp compact(peers), do: for({ip, port} <- peers, into: <<>>, do: address(ip) <> <<port::16>>)
 

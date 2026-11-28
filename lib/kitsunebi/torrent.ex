@@ -180,6 +180,34 @@ defmodule Kitsunebi.Torrent do
 
   def by_info_hash(_), do: []
 
+  @doc """
+  `.torrent` без трекера и веб-сида — для пира узла (Ш6д): словарь `info` под именем `name` и слой
+  кусков v2, только из индекса. Рой узнаётся по тому же `info`, что у раздающих.
+  """
+  def bare(hash, name) do
+    with [[info]] <-
+           Index.query("SELECT info FROM torrent_infos WHERE hash = ?1 AND name = ?2", [
+             {:blob, hash},
+             name
+           ]),
+         [[layer, root]] <-
+           Index.query("SELECT layer, root FROM torrents WHERE hash = ?1", [{:blob, hash}]) do
+      %{"info" => {:raw, info}}
+      |> then(&if(layer == "", do: &1, else: Map.put(&1, "piece layers", %{root => layer})))
+      |> Bencode.encode()
+      |> then(&{:ok, &1})
+    else
+      _ -> :not_found
+    end
+  end
+
+  @doc "Имена, под которыми файл `hash` скачивали, с роем каждого: `[{имя, рой}]`."
+  def named_swarms(hash) do
+    for [name, v1] <-
+          Index.query("SELECT name, v1 FROM torrent_infos WHERE hash = ?1", [{:blob, hash}]),
+        do: {name, v1}
+  end
+
   @doc "Рои файла `hash` — по одному на имя, под которым его скачивали (Ш6г: кто раздаёт)."
   def swarms(hash) do
     for [v1] <- Index.query("SELECT v1 FROM torrent_infos WHERE hash = ?1", [{:blob, hash}]),

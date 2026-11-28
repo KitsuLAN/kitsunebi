@@ -66,10 +66,18 @@ defmodule Kitsunebi.Store do
   Конец загрузки: `{:ok, %{hash, size, mime}}`. Такой файл в неймспейсе уже есть — возвращается он,
   свежие куски этой загрузки остаются мусором для компакции.
   """
-  def finish(%Upload{} = up) do
+  def finish(%Upload{} = up, opts \\ []) do
     up = cut(up, true)
     :ok = Shards.sync()
     hash = Native.blake3_finalize(up.hasher)
+
+    case Keyword.get(opts, :expect) do
+      expected when is_binary(expected) and expected != hash -> {:error, :mismatch}
+      _ -> commit(up, hash)
+    end
+  end
+
+  defp commit(up, hash) do
     mime = Mime.sniff(up.head)
     manifest = Enum.reverse(up.manifest)
     now = System.system_time(:second)
@@ -247,6 +255,24 @@ defmodule Kitsunebi.Store do
     stat(ns, hash)
   end
 
+  @doc "Есть ли копия содержимого `hash` на узле (Ш6д): нет объекта — тоже «есть», отпускать нечего."
+  def on_node?(hash) do
+    case Index.query("SELECT MIN(on_node) FROM objects WHERE hash = ?1", [{:blob, hash}]) do
+      [[0]] -> false
+      _ -> true
+    end
+  end
+
+  @doc "Держать копию содержимого `hash` во всех неймспейсах не меньше чем до `until` (Ш6д, Р243)."
+  def hold_all(hash, until) do
+    Index.query(
+      "UPDATE objects SET hold_until = MAX(COALESCE(hold_until, 0), ?2) WHERE hash = ?1",
+      [{:blob, hash}, until]
+    )
+
+    :ok
+  end
+
   @doc """
   Отпустить копию содержимого `hash` во всех неймспейсах (Ш6г): манифесты и ссылки на куски
   снимаются, объекты остаются без копии (`on_node` 0) — со ссылками ядра, сроком и торрентом. Байты
@@ -262,6 +288,37 @@ defmodule Kitsunebi.Store do
       q.("DELETE FROM chunks WHERE refs <= 0", [])
       :ok
     end)
+  end
+
+  @doc """
+  Вернуть отпущенную копию содержимого `hash` из файла `path` (Ш6д: пир узла собрал его из роя).
+  Содержимое сверяется по BLAKE3: не то — `{:error, :mismatch}`, в индекс ничего не попадает.
+  `:ok` — манифесты вернулись во все неймспейсы, где этот файл есть; копия и так есть — тоже `:ok`.
+  """
+  def restore(hash, path) do
+    case Index.query("SELECT ns, size FROM objects WHERE hash = ?1 AND on_node = 0 LIMIT 1", [
+           {:blob, hash}
+         ]) do
+      [] ->
+        :ok
+
+      [[ns, size]] ->
+        path
+        |> File.stream!(1024 * 1024)
+        |> Enum.reduce_while({:ok, upload(ns, size)}, fn data, {:ok, up} ->
+          case feed(up, data) do
+            {:ok, up} -> {:cont, {:ok, up}}
+            error -> {:halt, error}
+          end
+        end)
+        |> case do
+          {:ok, up} ->
+            with {:ok, _} <- finish(up, expect: hash), do: :ok
+
+          error ->
+            error
+        end
+    end
   end
 
   @doc "Сколько байтов кусков лежит на узле — то, что останется после компакции."
@@ -447,6 +504,12 @@ defmodule Kitsunebi.Store do
       q.("DELETE FROM torrents WHERE hash NOT IN (SELECT hash FROM objects)", [])
       q.("DELETE FROM torrent_infos WHERE hash NOT IN (SELECT hash FROM objects)", [])
       q.("DELETE FROM previews WHERE expires_at <= ?1", [System.system_time(:second)])
+
+      # Пробы живут сутки; неделя — с запасом для журнала.
+      q.("DELETE FROM probes WHERE at <= ?1 OR hash NOT IN (SELECT hash FROM objects)", [
+        System.system_time(:second) - 7 * 86_400
+      ])
+
       length(dead)
     end)
   end

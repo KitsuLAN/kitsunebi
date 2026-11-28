@@ -13,7 +13,9 @@ defmodule Kitsunebi.Application do
         {Kitsunebi.Index, path: Path.join(data_dir, "index.sqlite3")},
         Kitsunebi.Shards,
         Kitsunebi.Collector,
-        Kitsunebi.Tracker
+        Kitsunebi.Tracker,
+        # Возврат отпущенных копий из роя через пира узла (Ш6д).
+        Kitsunebi.Recall
       ] ++ Kitsunebi.Resumable.child_specs() ++ http()
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: Kitsunebi.Supervisor)
