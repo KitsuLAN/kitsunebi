@@ -32,7 +32,19 @@ defmodule Kitsunebi.HTTP.Router do
 
   use Plug.Router
 
-  alias Kitsunebi.{Bencode, Index, Ingest, Mime, Passport, Previews, Store, Torrent, Tracker}
+  alias Kitsunebi.{
+    Bencode,
+    Index,
+    Ingest,
+    Mime,
+    Passport,
+    Previews,
+    Retention,
+    Store,
+    Torrent,
+    Tracker
+  }
+
   alias Kitsunebi.HTTP.Address
   alias Kitsunebi.Resumable.HTTP, as: Resumable
 
@@ -51,15 +63,18 @@ defmodule Kitsunebi.HTTP.Router do
     send_resp(conn, 200, "ok")
   end
 
+  # Места нет и после отпуска копий (Ш6г) — `507`: загрузка не начинается.
   put "/v1/ns/:ns/blob" do
     with {:ok, claims} <- authorize(conn, "cas:upload", ns, nil),
-         max when is_integer(max) and max > 0 <- claims["max_bytes"] || :no_limit do
+         max when is_integer(max) and max > 0 <- claims["max_bytes"] || :no_limit,
+         :ok <- Retention.make_room(max) do
       case Resumable.create(conn, ns, max) do
         :plain -> upload(conn, Index.ns_key(ns), max)
         conn -> conn
       end
     else
       :no_limit -> error(conn, 403, "passport_forbidden")
+      {:error, :no_space} -> error(conn, 507, "insufficient_storage")
       {:error, reason} -> deny(conn, reason)
     end
   end
@@ -71,7 +86,10 @@ defmodule Kitsunebi.HTTP.Router do
   head "/v1/ns/:ns/blob/:hex" do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, _} <- authorize(conn, "cas:upload", ns, nil) do
-      status = if match?({:ok, _}, Store.stat(Index.ns_key(ns), hash)), do: 204, else: 404
+      # Без копии на узле (Ш6г) — «нет»: файл загрузят заново, копия вернётся.
+      status =
+        if match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ns), hash)), do: 204, else: 404
+
       send_resp(conn, status, "")
     else
       _ -> serve(conn, ns, hex)
@@ -82,6 +100,19 @@ defmodule Kitsunebi.HTTP.Router do
 
   get "/v1/ns/:ns/blob/:hex/torrent" do
     torrent_file(conn, ns, hex)
+  end
+
+  # Состояние роя (Ш6г, Р230): есть ли копия на узле, сколько раздают и качают.
+  get "/v1/ns/:ns/blob/:hex/swarm" do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, _claims} <- authorize(conn, "cas:swarm", ns, hash),
+         {:ok, info} <- Store.stat(Index.ns_key(ns), hash) do
+      json(conn, 200, Retention.swarm_status(hash, info))
+    else
+      :bad_hash -> send_resp(conn, 404, "")
+      :not_found -> error(conn, 404, "not_found")
+      {:error, reason} -> deny(conn, reason)
+    end
   end
 
   get "/v1/ns/:ns/swarm/:passport/announce" do
@@ -116,6 +147,16 @@ defmodule Kitsunebi.HTTP.Router do
 
   post "/v1/ns/:ns/blob/:hex/unref" do
     reference(conn, ns, hex, "cas:unref", &Store.unref/2)
+  end
+
+  # Удержание копии (Ш6г): тело `{"until": unix}` — срок, `{"pin": true | false}` — закреп.
+  post "/v1/ns/:ns/blob/:hex/hold" do
+    with {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 1024),
+         {:ok, change} <- hold_change(Jason.decode(body)) do
+      reference(conn, ns, hex, "cas:hold", &Store.hold(&1, &2, change))
+    else
+      _ -> error(conn, 400, "bad_request")
+    end
   end
 
   match _ do
@@ -174,6 +215,10 @@ defmodule Kitsunebi.HTTP.Router do
       ns_key = Index.ns_key(ns)
 
       case Store.stat(ns_key, hash) do
+        # Копию узел отпустил (Ш6г): файл — только торрентом.
+        {:ok, %{on_node: false}} ->
+          conn |> secure_headers() |> error(410, "swarm_only")
+
         {:ok, info} ->
           case preview_for(conn, ns_key, info) do
             {preview, preview_hex, preview_info} ->
@@ -305,7 +350,15 @@ defmodule Kitsunebi.HTTP.Router do
          {:ok, _claims} <- authorize(conn, action, ns, hash) do
       case fun.(Index.ns_key(ns), hash) do
         {:ok, info} ->
-          json(conn, 200, %{size: info.size, mime: info.mime, refs: info.refs, meta: info.meta})
+          json(conn, 200, %{
+            size: info.size,
+            mime: info.mime,
+            refs: info.refs,
+            meta: info.meta,
+            on_node: info.on_node,
+            hold_until: info.hold_until,
+            pins: info.pins
+          })
 
         :not_found ->
           error(conn, 404, "not_found")
@@ -315,6 +368,10 @@ defmodule Kitsunebi.HTTP.Router do
       {:error, reason} -> deny(conn, reason)
     end
   end
+
+  defp hold_change({:ok, %{"until" => until}}) when is_integer(until), do: {:ok, {:until, until}}
+  defp hold_change({:ok, %{"pin" => pin}}) when is_boolean(pin), do: {:ok, {:pin, pin}}
+  defp hold_change(_), do: :error
 
   defp authorize(conn, action, ns, hash) do
     case passport(conn) do
@@ -341,9 +398,10 @@ defmodule Kitsunebi.HTTP.Router do
 
     with {:ok, hash} <- parse_hash(hex),
          {:ok, _claims} <- authorize(conn, "cas:swarm", ns, hash),
-         {:ok, _} <- Store.stat(Index.ns_key(ns), hash),
+         {:ok, info} <- Store.stat(Index.ns_key(ns), hash),
          name = Torrent.clean_name(conn.query_params["name"] || hex),
-         {:ok, torrent} <- Torrent.file(ns, hash, name, passport(conn), Address.base_url(conn)) do
+         {:ok, torrent} <-
+           Torrent.file(ns, hash, name, passport(conn), Address.base_url(conn), info.on_node) do
       conn
       |> secure_headers()
       |> put_resp_content_type("application/x-bittorrent", nil)

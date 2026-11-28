@@ -13,6 +13,10 @@ defmodule Kitsunebi.Store do
   Ссылки на файл ставит и снимает ядро (Р205). Файл без ссылок старше `grace` убирает сборщик
   (`collect/1`), вместе со своими кусками, если на них больше никто не ссылается; шарды, где живого
   меньше половины, переписываются (`compact/1`).
+
+  Большой файл (Ш6г) держится до срока и по закрепам (`hold/3`); копию, которую узел отпускает
+  (`release_copy/1`, решает `Kitsunebi.Retention`), он снимает: куски уходят, объект, ссылки и
+  торрент остаются. Тот же файл, загруженный снова, возвращает копию.
   """
 
   alias Kitsunebi.{Index, Mime, Native, Shards}
@@ -72,37 +76,35 @@ defmodule Kitsunebi.Store do
 
     result =
       Index.transaction(fn q ->
-        case q.("SELECT size, mime FROM objects WHERE ns = ?1 AND hash = ?2", [
+        case q.("SELECT size, mime, on_node FROM objects WHERE ns = ?1 AND hash = ?2", [
                up.ns,
                {:blob, hash}
              ]) do
-          [[size, existing]] ->
+          [[size, existing, 1]] ->
+            %{hash: hash, size: size, mime: existing}
+
+          [[size, existing, 0]] ->
+            # Копию узел отпускал (Ш6г): байты вернулись — манифест каждому отпущенному объекту.
+            insert_chunks(q, up.fresh)
+
+            for [ns] <-
+                  q.("SELECT ns FROM objects WHERE hash = ?1 AND on_node = 0", [{:blob, hash}]) do
+              insert_manifest(q, ns, hash, manifest)
+
+              q.("UPDATE objects SET on_node = 1 WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
+            end
+
             %{hash: hash, size: size, mime: existing}
 
           [] ->
-            for {chunk, shard, offset, size} <- up.fresh do
-              q.(
-                "INSERT OR IGNORE INTO chunks (hash, shard, offset, size) VALUES (?1, ?2, ?3, ?4)",
-                [{:blob, chunk}, shard, offset, size]
-              )
-            end
+            insert_chunks(q, up.fresh)
 
             q.(
               "INSERT INTO objects (ns, hash, size, mime, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
               [up.ns, {:blob, hash}, up.total, mime, now]
             )
 
-            manifest
-            |> Enum.with_index()
-            |> Enum.each(fn {chunk, idx} ->
-              q.(
-                "INSERT INTO object_chunks (ns, object, idx, chunk) VALUES (?1, ?2, ?3, ?4)",
-                [up.ns, {:blob, hash}, idx, {:blob, chunk}]
-              )
-
-              q.("UPDATE chunks SET refs = refs + 1 WHERE hash = ?1", [{:blob, chunk}])
-            end)
-
+            insert_manifest(q, up.ns, hash, manifest)
             %{hash: hash, size: up.total, mime: mime}
         end
       end)
@@ -113,14 +115,48 @@ defmodule Kitsunebi.Store do
     end
   end
 
-  @doc "Сведения о файле: `{:ok, %{size, mime, refs, meta}}` или `:not_found`."
+  defp insert_chunks(q, fresh) do
+    for {chunk, shard, offset, size} <- fresh do
+      q.(
+        "INSERT OR IGNORE INTO chunks (hash, shard, offset, size) VALUES (?1, ?2, ?3, ?4)",
+        [{:blob, chunk}, shard, offset, size]
+      )
+    end
+  end
+
+  defp insert_manifest(q, ns, hash, manifest) do
+    manifest
+    |> Enum.with_index()
+    |> Enum.each(fn {chunk, idx} ->
+      q.(
+        "INSERT INTO object_chunks (ns, object, idx, chunk) VALUES (?1, ?2, ?3, ?4)",
+        [ns, {:blob, hash}, idx, {:blob, chunk}]
+      )
+
+      q.("UPDATE chunks SET refs = refs + 1 WHERE hash = ?1", [{:blob, chunk}])
+    end)
+  end
+
+  @doc """
+  Сведения о файле: `{:ok, %{size, mime, refs, meta, on_node, hold_until, pins}}` или
+  `:not_found`. `on_node` — есть ли копия: без неё файл живёт только торрентом (Ш6г).
+  """
   def stat(ns, hash) do
-    case Index.query("SELECT size, mime, refs, meta FROM objects WHERE ns = ?1 AND hash = ?2", [
-           ns,
-           {:blob, hash}
-         ]) do
-      [[size, mime, refs, meta]] ->
-        {:ok, %{size: size, mime: mime, refs: refs, meta: decode_meta(meta)}}
+    case Index.query(
+           "SELECT size, mime, refs, meta, on_node, hold_until, pins FROM objects WHERE ns = ?1 AND hash = ?2",
+           [ns, {:blob, hash}]
+         ) do
+      [[size, mime, refs, meta, on_node, hold_until, pins]] ->
+        {:ok,
+         %{
+           size: size,
+           mime: mime,
+           refs: refs,
+           meta: decode_meta(meta),
+           on_node: on_node == 1,
+           hold_until: hold_until,
+           pins: pins
+         }}
 
       [] ->
         :not_found
@@ -186,6 +222,106 @@ defmodule Kitsunebi.Store do
     with_derived(ns, hash, &unref/2)
   end
 
+  @doc """
+  Удержание копии на узле (Ш6г, Р227, Р229): `{:until, unix}` — держать не меньше чем до срока (срок
+  только растёт), `{:pin, true}` и `{:pin, false}` — закреп и его снятие. Сведения о файле или
+  `:not_found`.
+  """
+  def hold(ns, hash, {:until, until}) when is_integer(until) do
+    Index.query(
+      "UPDATE objects SET hold_until = MAX(COALESCE(hold_until, 0), ?3) WHERE ns = ?1 AND hash = ?2",
+      [ns, {:blob, hash}, until]
+    )
+
+    stat(ns, hash)
+  end
+
+  def hold(ns, hash, {:pin, pin?}) when is_boolean(pin?) do
+    change = if pin?, do: "pins + 1", else: "MAX(pins - 1, 0)"
+
+    Index.query("UPDATE objects SET pins = #{change} WHERE ns = ?1 AND hash = ?2", [
+      ns,
+      {:blob, hash}
+    ])
+
+    stat(ns, hash)
+  end
+
+  @doc """
+  Отпустить копию содержимого `hash` во всех неймспейсах (Ш6г): манифесты и ссылки на куски
+  снимаются, объекты остаются без копии (`on_node` 0) — со ссылками ядра, сроком и торрентом. Байты
+  кусков, на которые больше никто не ссылается, — мусор для компакции.
+  """
+  def release_copy(hash) do
+    Index.transaction(fn q ->
+      for [ns] <- q.("SELECT ns FROM objects WHERE hash = ?1 AND on_node = 1", [{:blob, hash}]) do
+        drop_manifest(q, ns, hash)
+        q.("UPDATE objects SET on_node = 0 WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
+      end
+
+      q.("DELETE FROM chunks WHERE refs <= 0", [])
+      :ok
+    end)
+  end
+
+  @doc "Сколько байтов кусков лежит на узле — то, что останется после компакции."
+  def live_bytes do
+    [[bytes]] = Index.query("SELECT COALESCE(SUM(size), 0) FROM chunks")
+    bytes
+  end
+
+  @doc """
+  Содержимое, копию которого узел может отпустить (Ш6г): во всех неймспейсах срок вышел, закрепов
+  нет, копия есть и торрент посчитан. `[%{hash, size, until}]`, самые старые сроки первыми.
+  """
+  def releasable(now) do
+    Index.query(
+      """
+      SELECT o.hash, MAX(o.size), MAX(o.hold_until) FROM objects o
+      WHERE o.hash IN (SELECT hash FROM torrents)
+      GROUP BY o.hash
+      HAVING MIN(o.on_node) = 1 AND SUM(o.pins) = 0 AND SUM(o.hold_until IS NULL) = 0
+        AND MAX(o.hold_until) <= ?1
+      ORDER BY MAX(o.hold_until), MIN(o.created_at)
+      """,
+      [now]
+    )
+    |> Enum.map(fn [hash, size, until] -> %{hash: hash, size: size, until: until} end)
+  end
+
+  @doc """
+  Содержимое со сроком, вышедшим к `now`, у которого ещё нет торрента: его хеши надо посчитать до
+  того, как узел отпустит копию. `[{ns, hash}]` — неймспейс, где копия есть.
+  """
+  def without_torrent(now) do
+    for [ns, hash] <-
+          Index.query(
+            """
+            SELECT MIN(o.ns), o.hash FROM objects o
+            WHERE o.hash NOT IN (SELECT hash FROM torrents)
+            GROUP BY o.hash
+            HAVING MIN(o.on_node) = 1 AND SUM(o.pins) = 0 AND SUM(o.hold_until IS NULL) = 0
+              AND MAX(o.hold_until) <= ?1
+            """,
+            [now]
+          ),
+        do: {ns, hash}
+  end
+
+  # Манифест объекта — прочь, ссылки на куски — вниз.
+  defp drop_manifest(q, ns, hash) do
+    q.(
+      """
+      UPDATE chunks SET refs = refs - (
+        SELECT COUNT(*) FROM object_chunks m WHERE m.ns = ?1 AND m.object = ?2 AND m.chunk = chunks.hash)
+      WHERE hash IN (SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?2)
+      """,
+      [ns, {:blob, hash}]
+    )
+
+    q.("DELETE FROM object_chunks WHERE ns = ?1 AND object = ?2", [ns, {:blob, hash}])
+  end
+
   # Уменьшенная копия картинки живёт, пока жив оригинал: ссылки на неё — вместе с его ссылками.
   @doc """
   Файл `hash` из неймспейса `from` — в неймспейс `to` без чтения байтов: новый объект ссылается на те
@@ -214,10 +350,14 @@ defmodule Kitsunebi.Store do
         :ok
 
       true ->
-        case q.("SELECT size, mime, meta FROM objects WHERE ns = ?1 AND hash = ?2", [
-               from,
-               {:blob, hash}
-             ]) do
+        # Только с копией: у отпущенного объекта манифест пуст (Ш6г).
+        case q.(
+               "SELECT size, mime, meta FROM objects WHERE ns = ?1 AND hash = ?2 AND on_node = 1",
+               [
+                 from,
+                 {:blob, hash}
+               ]
+             ) do
           [[size, mime, meta]] ->
             q.(
               "INSERT INTO objects (ns, hash, size, mime, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -297,16 +437,7 @@ defmodule Kitsunebi.Store do
         )
 
       for [ns, hash] <- dead do
-        q.(
-          """
-          UPDATE chunks SET refs = refs - (
-            SELECT COUNT(*) FROM object_chunks m WHERE m.ns = ?1 AND m.object = ?2 AND m.chunk = chunks.hash)
-          WHERE hash IN (SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?2)
-          """,
-          [ns, {:blob, hash}]
-        )
-
-        q.("DELETE FROM object_chunks WHERE ns = ?1 AND object = ?2", [ns, {:blob, hash}])
+        drop_manifest(q, ns, hash)
         q.("DELETE FROM objects WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
       end
 

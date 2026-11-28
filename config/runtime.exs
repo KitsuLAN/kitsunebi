@@ -18,6 +18,20 @@ if System.get_env("KITSUNEBI_CORS_ORIGINS"),
 if port = System.get_env("KITSUNEBI_PORT"), do: config(:kitsunebi, port: String.to_integer(port))
 if dir = System.get_env("KITSUNEBI_DATA_DIR"), do: config(:kitsunebi, data_dir: dir)
 
+# Удержание больших файлов (Ш6г): бюджет узла в байтах (по умолчанию 90 % диска с данными) и от
+# скольких раздающих рой здоров (2).
+for {env, key} <- [
+      {"KITSUNEBI_MAX_BYTES", :max_bytes},
+      {"KITSUNEBI_HEALTHY_SEEDERS", :healthy_seeders}
+    ],
+    value = System.get_env(env),
+    value not in [nil, ""] do
+  case Integer.parse(value) do
+    {number, ""} when number > 0 -> config :kitsunebi, [{key, number}]
+    _ -> raise "#{env} — целое больше нуля, получено: #{value}"
+  end
+end
+
 # Внешний адрес узла для `.torrent` (трекер и веб-сид); без него — адрес из запроса.
 if url = System.get_env("KITSUNEBI_PUBLIC_URL"), do: config(:kitsunebi, public_url: url)
 

@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.RetentionTest do
+  use ExUnit.Case, async: false
+  import Plug.Test
+  import Plug.Conn
+
+  alias Kitsunebi.{Bencode, Index, Passport, Retention, Store, Torrent, Tracker}
+  alias Kitsunebi.HTTP.Router
+
+  setup do
+    {public, private} = :crypto.generate_key(:eddsa, :ed25519)
+    issuer = Passport.issuer(public)
+    Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
+    on_exit(fn -> Application.delete_env(:kitsunebi, :max_bytes) end)
+    tag = System.unique_integer([:positive])
+    now = System.system_time(:second)
+
+    sign = fn ns, claims ->
+      %{"iss" => issuer, "sub" => "core", "namespace" => ns, "iat" => now, "exp" => now + 3600}
+      |> Map.merge(claims)
+      |> Passport.sign(private)
+    end
+
+    %{ns: "kitsulan:guild:#{tag}", other: "kitsulan:direct:#{tag}", sign: sign, now: now}
+  end
+
+  defp call(method, path, headers \\ [], body \\ "") do
+    Enum.reduce(headers, conn(method, path, body), fn {k, v}, conn ->
+      put_req_header(conn, k, v)
+    end)
+    |> Router.call(Router.init([]))
+  end
+
+  defp upload(ctx, ns, data) do
+    token = ctx.sign.(ns, %{"action" => "cas:upload", "max_bytes" => byte_size(data)})
+    call(:put, "/v1/ns/#{ns}/blob", [{"authorization", "Bearer " <> token}], data)
+  end
+
+  # Загрузить, сослаться и дать срок — как ядро при отправке большого вложения.
+  defp held(ctx, ns, data, until) do
+    conn = upload(ctx, ns, data)
+    assert conn.status == 201, conn.resp_body
+    hex = Jason.decode!(conn.resp_body)["blake3"]
+    assert %{"refs" => 1} = core(ctx, ns, hex, "ref")
+
+    assert %{"hold_until" => ^until, "on_node" => true} =
+             core(ctx, ns, hex, "hold", %{until: until})
+
+    {hex, Base.decode16!(hex, case: :lower)}
+  end
+
+  defp core(ctx, ns, hex, action, body \\ nil) do
+    token = ctx.sign.(ns, %{"action" => "cas:" <> action, "resource" => "blake3:" <> hex})
+    payload = if body, do: Jason.encode!(body), else: ""
+
+    conn =
+      call(:post, "/v1/ns/#{ns}/blob/#{hex}/#{action}", [{"kitsunebi-passport", token}], payload)
+
+    assert conn.status == 200, conn.resp_body
+    Jason.decode!(conn.resp_body)
+  end
+
+  defp swarm_pass(ctx, ns), do: ctx.sign.(ns, %{"action" => "cas:swarm", "resource" => "*"})
+
+  # Пиры, которые раздают файл под его именем в неймспейсе `ns`.
+  defp seeders(ns, hash, count) do
+    {:ok, %{v1: swarm}} = Torrent.info(ns, hash, "file.bin")
+
+    for n <- 1..count//1 do
+      Tracker.announce({ns, swarm}, %{
+        peer_id: String.pad_leading("#{n}", 20, "p"),
+        ip: {127, 0, 0, n},
+        port: 6881,
+        left: 0,
+        event: nil,
+        numwant: nil
+      })
+    end
+  end
+
+  defp data(size), do: :crypto.strong_rand_bytes(size)
+  defp on_node?(ns, hash), do: match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ns), hash))
+
+  test "after the term a healthy swarm lets the copy go; the file lives on as a torrent", ctx do
+    bytes = data(700_000)
+    {hex, hash} = held(ctx, ctx.ns, bytes, ctx.now - 10)
+    seeders(ctx.ns, hash, 2)
+
+    Retention.run()
+    refute on_node?(ctx.ns, hash)
+
+    # Скачать с узла — нельзя; «файл уже есть» — нет; торрент — без веб-сида.
+    download = ctx.sign.(ctx.ns, %{"action" => "cas:download", "resource" => "*"})
+    gone = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}")
+    assert {gone.status, get_resp_header(gone, "kitsunebi-error")} == {410, ["swarm_only"]}
+
+    upload_pass = ctx.sign.(ctx.ns, %{"action" => "cas:upload", "max_bytes" => 1})
+
+    head =
+      call(:head, "/v1/ns/#{ctx.ns}/blob/#{hex}", [{"authorization", "Bearer " <> upload_pass}])
+
+    assert head.status == 404
+
+    pass = swarm_pass(ctx, ctx.ns)
+    file = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}/torrent?passport=#{pass}&name=file.bin")
+    assert file.status == 200
+    {:ok, torrent} = Bencode.decode(file.resp_body)
+    refute Map.has_key?(torrent, "url-list")
+    assert is_binary(torrent["announce"])
+
+    status = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}/swarm?passport=#{pass}")
+
+    assert Jason.decode!(status.resp_body) == %{
+             "on_node" => false,
+             "seeders" => 2,
+             "leechers" => 0
+           }
+
+    # Загрузили снова — копия вернулась, байты те же.
+    assert upload(ctx, ctx.ns, bytes).status == 201
+    assert on_node?(ctx.ns, hash)
+    back = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}")
+    assert {back.status, back.resp_body} == {200, bytes}
+  end
+
+  test "within the term or pinned the copy stays even with a healthy swarm", ctx do
+    {_, young} = held(ctx, ctx.ns, data(300_000), ctx.now + 3600)
+    {pinned_hex, pinned} = held(ctx, ctx.ns, data(300_000), ctx.now - 10)
+    assert %{"pins" => 1} = core(ctx, ctx.ns, pinned_hex, "hold", %{pin: true})
+
+    for hash <- [young, pinned] do
+      Torrent.hashes(ctx.ns, hash)
+      seeders(ctx.ns, hash, 3)
+    end
+
+    Retention.run()
+    assert on_node?(ctx.ns, young) and on_node?(ctx.ns, pinned)
+
+    # Закреп снят — копию можно отпустить.
+    assert %{"pins" => 0} = core(ctx, ctx.ns, pinned_hex, "hold", %{pin: false})
+    Retention.run()
+    refute on_node?(ctx.ns, pinned)
+  end
+
+  test "after the term without seeders the copy stays until the node needs room", ctx do
+    {_, hash} = held(ctx, ctx.ns, data(400_000), ctx.now - 1_000_000)
+    Retention.run()
+    assert on_node?(ctx.ns, hash)
+
+    # Хеши торрента посчитаны до отпуска: без них файл пропал бы.
+    assert {:ok, _} = Torrent.hashes(ctx.ns, hash)
+
+    Application.put_env(:kitsunebi, :max_bytes, Store.live_bytes() - 1)
+    Retention.run()
+    refute on_node?(ctx.ns, hash)
+  end
+
+  test "an upload over the budget is refused unless copies past their term make room", ctx do
+    # Копии после срока от других тестов — прочь: место должно найтись только в этом.
+    Application.put_env(:kitsunebi, :max_bytes, 1)
+    Retention.run()
+    Application.put_env(:kitsunebi, :max_bytes, Store.live_bytes() + 100_000)
+    assert upload(ctx, ctx.ns, data(50_000)).status == 201
+    refused = upload(ctx, ctx.ns, data(200_000))
+
+    assert {refused.status, get_resp_header(refused, "kitsunebi-error")} ==
+             {507, ["insufficient_storage"]}
+
+    Application.delete_env(:kitsunebi, :max_bytes)
+    {_, old} = held(ctx, ctx.other, data(300_000), ctx.now - 2_000_000)
+    Application.put_env(:kitsunebi, :max_bytes, Store.live_bytes() + 100_000)
+    assert upload(ctx, ctx.ns, data(200_000)).status == 201
+    refute on_node?(ctx.other, old)
+  end
+
+  test "the same content in two namespaces: the copy goes for both and comes back for both",
+       ctx do
+    bytes = data(500_000)
+    {hex, hash} = held(ctx, ctx.ns, bytes, ctx.now - 10)
+    {^hex, ^hash} = held(ctx, ctx.other, bytes, ctx.now - 10)
+    seeders(ctx.other, hash, 2)
+
+    Retention.run()
+    refute on_node?(ctx.ns, hash) or on_node?(ctx.other, hash)
+
+    assert upload(ctx, ctx.other, bytes).status == 201
+    assert on_node?(ctx.ns, hash) and on_node?(ctx.other, hash)
+  end
+end

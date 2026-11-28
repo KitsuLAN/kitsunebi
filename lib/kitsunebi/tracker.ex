@@ -60,6 +60,26 @@ defmodule Kitsunebi.Tracker do
     }
   end
 
+  @doc """
+  Сколько раздают и качают в роях `swarms` во всех неймспейсах (Ш6г): `%{seeders, leechers}`. Пир
+  гибрида один на два хеша, рой — один; пир в нескольких роях одного файла считается один раз.
+  """
+  def counts(swarms) do
+    now = System.monotonic_time(:second)
+
+    peers =
+      for swarm <- swarms,
+          {{_, id}, _, _, left, expires} <-
+            :ets.match_object(@table, {{{:_, swarm}, :_}, :_, :_, :_, :_}),
+          expires > now,
+          reduce: %{} do
+        acc -> Map.update(acc, id, left, &min(&1, left))
+      end
+
+    seeders = Enum.count(peers, fn {_, left} -> left == 0 end)
+    %{seeders: seeders, leechers: map_size(peers) - seeders}
+  end
+
   @impl true
   def init(_opts) do
     :ets.new(@table, [
