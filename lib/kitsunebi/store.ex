@@ -251,6 +251,10 @@ defmodule Kitsunebi.Store do
       end
 
       q.("DELETE FROM chunks WHERE refs <= 0", [])
+
+      # Торрент — по содержимому: живёт, пока файл с ним есть хоть в одном неймспейсе.
+      q.("DELETE FROM torrents WHERE hash NOT IN (SELECT hash FROM objects)", [])
+      q.("DELETE FROM torrent_infos WHERE hash NOT IN (SELECT hash FROM objects)", [])
       length(dead)
     end)
   end

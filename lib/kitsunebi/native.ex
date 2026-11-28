@@ -30,4 +30,21 @@ defmodule Kitsunebi.Native do
 
   @doc "ThumbHash по RGBA (`width`×`height`, не больше 100×100)."
   def thumbhash(_width, _height, _rgba), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "Хешер торрента (Ш6б) с длиной куска — степенью двойки не меньше 16 КиБ."
+  def torrent_new(_piece_length), do: :erlang.nif_error(:nif_not_loaded)
+
+  def torrent_update(_hasher, _data), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "`{v1, v3, layer, root}` — SHA-1 и SHA2-256 кусков, слой кусков и корень дерева v2."
+  def torrent_finish(_hasher), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "`info_pow` v3 над словарём `info` с зануленным значением: 40 байтов, хеш и nonce."
+  def torrent_info_pow(_info_with_zero_pow, _difficulty), do: :erlang.nif_error(:nif_not_loaded)
+
+  def torrent_info_pow_valid(_info_with_zero_pow, _difficulty, _value),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  def sha1(_data), do: :erlang.nif_error(:nif_not_loaded)
+  def sha256(_data), do: :erlang.nif_error(:nif_not_loaded)
 end

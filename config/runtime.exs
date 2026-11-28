@@ -18,5 +18,8 @@ if System.get_env("KITSUNEBI_CORS_ORIGINS"),
 if port = System.get_env("KITSUNEBI_PORT"), do: config(:kitsunebi, port: String.to_integer(port))
 if dir = System.get_env("KITSUNEBI_DATA_DIR"), do: config(:kitsunebi, data_dir: dir)
 
+# Внешний адрес узла для `.torrent` (трекер и веб-сид); без него — адрес из запроса.
+if url = System.get_env("KITSUNEBI_PUBLIC_URL"), do: config(:kitsunebi, public_url: url)
+
 if config_env() == :prod and is_nil(System.get_env("KITSUNEBI_PORT")),
   do: config(:kitsunebi, port: 4200)

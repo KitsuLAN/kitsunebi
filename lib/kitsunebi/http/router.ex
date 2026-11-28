@@ -11,6 +11,9 @@ defmodule Kitsunebi.HTTP.Router do
     устройства: если уменьшенная копия картинки её покрывает, отдаётся копия, иначе оригинал.
   - `POST …/blob/{blake3}/ref` и `…/unref` — ссылки ядра (`cas:ref`, `cas:unref`, Р205) → JSON
     `{size, mime, refs, meta}`.
+  - `GET …/blob/{blake3}/torrent?passport=&name=` — `.torrent` файла (Ш6б) по пропуску в рой
+    (`cas:swarm`); в нём трекер и веб-сид с тем же пропуском.
+  - `GET /v1/ns/{неймспейс}/swarm/{пропуск}/announce` — анонс трекера (BEP 3, 7, 23).
   - `GET /health` — жив ли узел, без подробностей.
 
   Отдача безопасна для браузера (Р129): `nosniff`, `CSP: default-src 'none'; sandbox`, `no-referrer`;
@@ -21,7 +24,7 @@ defmodule Kitsunebi.HTTP.Router do
 
   use Plug.Router
 
-  alias Kitsunebi.{Index, Mime, Passport, Store}
+  alias Kitsunebi.{Bencode, Index, Mime, Passport, Store, Torrent, Tracker}
 
   @read_length 1_000_000
 
@@ -53,6 +56,14 @@ defmodule Kitsunebi.HTTP.Router do
 
   head "/v1/ns/:ns/blob/:hex" do
     serve(conn, ns, hex)
+  end
+
+  get "/v1/ns/:ns/blob/:hex/torrent" do
+    torrent_file(conn, ns, hex)
+  end
+
+  get "/v1/ns/:ns/swarm/:passport/announce" do
+    announce(conn, ns, passport)
   end
 
   post "/v1/ns/:ns/blob/:hex/ref" do
@@ -269,17 +280,149 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   defp authorize(conn, action, ns, hash) do
+    case passport(conn) do
+      nil -> {:error, :invalid}
+      token -> Passport.verify(token, action, ns, hash)
+    end
+  end
+
+  defp passport(conn) do
     conn = fetch_query_params(conn)
 
-    token =
-      conn.query_params["passport"] ||
-        List.first(get_req_header(conn, "kitsunebi-passport")) ||
-        case get_req_header(conn, "authorization") do
-          ["Bearer " <> token] -> token
+    conn.query_params["passport"] ||
+      List.first(get_req_header(conn, "kitsunebi-passport")) ||
+      case get_req_header(conn, "authorization") do
+        ["Bearer " <> token] -> token
+        _ -> nil
+      end
+  end
+
+  # --- Торренты (Ш6б) ---
+
+  defp torrent_file(conn, ns, hex) do
+    conn = fetch_query_params(conn)
+
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, _claims} <- authorize(conn, "cas:swarm", ns, hash),
+         {:ok, _} <- Store.stat(Index.ns_key(ns), hash),
+         name = Torrent.clean_name(conn.query_params["name"] || hex),
+         {:ok, torrent} <- Torrent.file(ns, hash, name, passport(conn), base_url(conn)) do
+      conn
+      |> secure_headers()
+      |> put_resp_content_type("application/x-bittorrent", nil)
+      |> put_resp_header(
+        "content-disposition",
+        "attachment; filename*=UTF-8''" <> URI.encode(name <> ".torrent", &URI.char_unreserved?/1)
+      )
+      |> send_resp(200, torrent)
+    else
+      :bad_hash -> send_resp(conn, 404, "")
+      :not_found -> error(conn, 404, "not_found")
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  # Ошибки трекера — по BEP 3: 200 и `failure reason`, его клиент показывает человеку.
+  defp announce(conn, ns, token) do
+    query = raw_query(conn.query_string)
+
+    with {:ok, _claims} <- Passport.verify(token, "cas:swarm", ns, nil),
+         {:ok, peer} <- announced_peer(conn, query),
+         {:ok, swarm} <- swarm_of(ns, query["info_hash"]) do
+      result = Tracker.announce({ns, swarm}, peer)
+      {v4, v6} = Enum.split_with(result.peers, fn {ip, _port} -> tuple_size(ip) == 4 end)
+
+      bencoded(conn, %{
+        "interval" => Tracker.interval(),
+        "min interval" => 60,
+        "complete" => result.complete,
+        "incomplete" => result.incomplete,
+        "peers" => compact(v4),
+        "peers6" => compact(v6)
+      })
+    else
+      {:error, :expired} -> bencoded(conn, %{"failure reason" => "swarm pass expired"})
+      {:error, :unknown_torrent} -> bencoded(conn, %{"failure reason" => "unknown torrent"})
+      {:error, :bad_request} -> bencoded(conn, %{"failure reason" => "bad announce"})
+      {:error, _} -> bencoded(conn, %{"failure reason" => "swarm pass refused"})
+    end
+  end
+
+  # `info_hash` и `peer_id` — байты, а не UTF-8: разбор строки запроса без проверки текста.
+  defp raw_query(string) do
+    for pair <- String.split(string, "&", trim: true), into: %{} do
+      case String.split(pair, "=", parts: 2) do
+        [key, value] -> {URI.decode_www_form(key), URI.decode_www_form(value)}
+        [key] -> {URI.decode_www_form(key), ""}
+      end
+    end
+  end
+
+  defp announced_peer(conn, query) do
+    with peer_id when is_binary(peer_id) and byte_size(peer_id) == 20 <- query["peer_id"],
+         {port, ""} when port in 1..65_535 <- Integer.parse(query["port"] || ""),
+         {left, ""} when left >= 0 <- Integer.parse(query["left"] || "0") do
+      numwant =
+        case Integer.parse(query["numwant"] || "") do
+          {n, ""} when n >= 0 -> n
           _ -> nil
         end
 
-    if token, do: Passport.verify(token, action, ns, hash), else: {:error, :invalid}
+      {:ok,
+       %{
+         peer_id: peer_id,
+         ip: conn.remote_ip,
+         port: port,
+         left: left,
+         event: query["event"],
+         numwant: numwant
+       }}
+    else
+      _ -> {:error, :bad_request}
+    end
+  end
+
+  # Рой — только торрента файла, который есть в неймспейсе пропуска.
+  defp swarm_of(ns, info_hash) when is_binary(info_hash) do
+    ns_key = Index.ns_key(ns)
+
+    info_hash
+    |> Torrent.by_info_hash()
+    |> Enum.find_value({:error, :unknown_torrent}, fn {hash, swarm} ->
+      match?({:ok, _}, Store.stat(ns_key, hash)) && {:ok, swarm}
+    end)
+  end
+
+  defp swarm_of(_ns, _info_hash), do: {:error, :bad_request}
+
+  defp compact(peers), do: for({ip, port} <- peers, into: <<>>, do: address(ip) <> <<port::16>>)
+
+  defp address({a, b, c, d}), do: <<a, b, c, d>>
+
+  defp address(ip) when tuple_size(ip) == 8,
+    do: for(part <- Tuple.to_list(ip), into: <<>>, do: <<part::16>>)
+
+  defp bencoded(conn, map) do
+    conn
+    |> put_resp_content_type("text/plain", nil)
+    |> put_resp_header("cache-control", "no-store")
+    |> send_resp(200, Bencode.encode(map))
+  end
+
+  # Внешний адрес узла: из настройки или из запроса (за обратным прокси — его заголовки Host).
+  defp base_url(conn) do
+    case Application.get_env(:kitsunebi, :public_url) do
+      url when is_binary(url) and url != "" ->
+        String.trim_trailing(url, "/")
+
+      _ ->
+        default_port =
+          (conn.scheme == :https and conn.port == 443) or
+            (conn.scheme == :http and conn.port == 80)
+
+        port = if default_port, do: "", else: ":#{conn.port}"
+        "#{conn.scheme}://#{conn.host}#{port}"
+    end
   end
 
   defp deny(conn, :expired), do: error(conn, 401, "passport_expired")
