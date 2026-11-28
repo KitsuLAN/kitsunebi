@@ -18,6 +18,17 @@ defmodule Kitsunebi.Mime do
   def sniff(<<"RIFF", _::binary-size(4), "WEBP", _::binary>>), do: "image/webp"
   def sniff(<<"RIFF", _::binary-size(4), "WAVE", _::binary>>), do: "audio/wav"
   def sniff(<<_::binary-size(4), "ftypavif", _::binary>>), do: "image/avif"
+  def sniff(<<_::binary-size(4), "ftypavis", _::binary>>), do: "image/avif"
+
+  # HEIF — тоже `ftyp`, но картинка, а не видео: по главному бренду.
+  def sniff(<<_::binary-size(4), "ftyp", brand::binary-size(4), _::binary>>)
+      when brand in ~w(heic heix heim heis hevc hevx),
+      do: "image/heic"
+
+  def sniff(<<_::binary-size(4), "ftyp", brand::binary-size(4), _::binary>>)
+      when brand in ~w(mif1 msf1),
+      do: "image/heif"
+
   def sniff(<<_::binary-size(4), "ftypqt", _::binary>>), do: "video/quicktime"
   def sniff(<<_::binary-size(4), "ftyp", _::binary>>), do: "video/mp4"
   def sniff(<<0x1A, 0x45, 0xDF, 0xA3, _::binary>>), do: "video/webm"

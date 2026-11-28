@@ -73,9 +73,11 @@ defmodule Kitsunebi.HTTP.Router do
         case Store.finish(up) do
           {:ok, info} ->
             meta =
-              case Kitsunebi.Images.process(ns, info.hash, info.mime) do
+              with :skip <- Kitsunebi.Images.process(ns, info.hash, info.mime),
+                   :skip <- Kitsunebi.Video.process(ns, info.hash, info.mime) do
+                stored_meta(ns, info.hash)
+              else
                 {:ok, meta} -> meta
-                :skip -> stored_meta(ns, info.hash)
               end
 
             json(conn, 201, %{
