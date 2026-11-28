@@ -187,6 +187,66 @@ defmodule Kitsunebi.Store do
   end
 
   # Уменьшенная копия картинки живёт, пока жив оригинал: ссылки на неё — вместе с его ссылками.
+  @doc """
+  Файл `hash` из неймспейса `from` — в неймспейс `to` без чтения байтов: новый объект ссылается на те
+  же куски (куски общие, Р214), вместе с уменьшенной копией картинки. `:ok`; в `to` уже есть — тоже
+  `:ok`; в `from` нет — `:not_found`.
+  """
+  def copy(from, to, hash) do
+    result =
+      Index.transaction(fn q ->
+        copy_object(q, from, to, hash)
+      end)
+
+    with :ok <- result,
+         {:ok, %{meta: %{"preview" => hex}}} <- stat(to, hash),
+         {:ok, preview} <- Base.decode16(hex, case: :lower) do
+      Index.transaction(fn q -> copy_object(q, from, to, preview) end)
+    else
+      :not_found -> :not_found
+      _ -> result
+    end
+  end
+
+  defp copy_object(q, from, to, hash) do
+    cond do
+      q.("SELECT 1 FROM objects WHERE ns = ?1 AND hash = ?2", [to, {:blob, hash}]) != [] ->
+        :ok
+
+      true ->
+        case q.("SELECT size, mime, meta FROM objects WHERE ns = ?1 AND hash = ?2", [
+               from,
+               {:blob, hash}
+             ]) do
+          [[size, mime, meta]] ->
+            q.(
+              "INSERT INTO objects (ns, hash, size, mime, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+              [to, {:blob, hash}, size, mime, meta, System.system_time(:second)]
+            )
+
+            for [idx, chunk] <-
+                  q.("SELECT idx, chunk FROM object_chunks WHERE ns = ?1 AND object = ?2", [
+                    from,
+                    {:blob, hash}
+                  ]) do
+              q.("INSERT INTO object_chunks (ns, object, idx, chunk) VALUES (?1, ?2, ?3, ?4)", [
+                to,
+                {:blob, hash},
+                idx,
+                {:blob, chunk}
+              ])
+
+              q.("UPDATE chunks SET refs = refs + 1 WHERE hash = ?1", [{:blob, chunk}])
+            end
+
+            :ok
+
+          [] ->
+            :not_found
+        end
+    end
+  end
+
   defp with_derived(ns, hash, fun) do
     case stat(ns, hash) do
       {:ok, %{meta: %{"preview" => hex}}} = info ->
@@ -255,6 +315,7 @@ defmodule Kitsunebi.Store do
       # Торрент — по содержимому: живёт, пока файл с ним есть хоть в одном неймспейсе.
       q.("DELETE FROM torrents WHERE hash NOT IN (SELECT hash FROM objects)", [])
       q.("DELETE FROM torrent_infos WHERE hash NOT IN (SELECT hash FROM objects)", [])
+      q.("DELETE FROM previews WHERE expires_at <= ?1", [System.system_time(:second)])
       length(dead)
     end)
   end

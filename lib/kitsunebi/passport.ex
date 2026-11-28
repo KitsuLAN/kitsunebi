@@ -10,7 +10,8 @@ defmodule Kitsunebi.Passport do
     проверенного имени (Р17): граница доступа не зависит от стойкости хеша.
   - `action` — `cas:upload`, `cas:download`, `cas:ref`, `cas:unref` или `cas:swarm` (пропуск в рой
     торрентов неймспейса, Ш6б: трекер, веб-сид, `.torrent`; открывает и скачивание); `resource` —
-    `*` или `blake3:<hex>`; `max_bytes` — предел загрузки.
+    `*` или `blake3:<hex>`; `max_bytes` — предел загрузки. `cas:preview` — превью ссылок (Ш6в), только
+    ядру.
   - `iat` и `exp` обязательны; часы сверяются с допуском. Срок проверяется только в начале запроса:
     большая загрузка может длиться дольше паспорта.
   """
@@ -112,6 +113,7 @@ defmodule Kitsunebi.Passport do
 
   defp resource?(resource, "cas:upload", _hash), do: resource in [nil, ""]
   defp resource?("*", "cas:swarm", _hash), do: true
+  defp resource?("*", "cas:preview", _hash), do: true
   defp resource?("*", "cas:download", _hash), do: true
 
   defp resource?("blake3:" <> hex, _action, hash) when is_binary(hash),
