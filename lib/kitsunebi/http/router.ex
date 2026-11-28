@@ -71,7 +71,18 @@ defmodule Kitsunebi.HTTP.Router do
       {:ok, conn, up} ->
         case Store.finish(up) do
           {:ok, info} ->
-            json(conn, 201, %{blake3: hex(info.hash), size: info.size, mime: info.mime})
+            meta =
+              case Kitsunebi.Images.process(ns, info.hash, info.mime) do
+                {:ok, meta} -> meta
+                :skip -> stored_meta(ns, info.hash)
+              end
+
+            json(conn, 201, %{
+              blake3: hex(info.hash),
+              size: info.size,
+              mime: info.mime,
+              meta: meta
+            })
 
           {:error, _} ->
             error(conn, 500, "store_failed")
@@ -82,6 +93,13 @@ defmodule Kitsunebi.HTTP.Router do
 
       {:error, conn, _} ->
         error(conn, 400, "upload_failed")
+    end
+  end
+
+  defp stored_meta(ns, hash) do
+    case Store.stat(ns, hash) do
+      {:ok, %{meta: meta}} -> meta
+      :not_found -> %{}
     end
   end
 

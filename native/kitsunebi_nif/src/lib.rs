@@ -74,4 +74,10 @@ fn namespace_key(name: Binary) -> u64 {
     rapidhash::v3::rapidhash_v3(name.as_slice())
 }
 
+/// Заглушка картинки — ThumbHash (около 25 байтов) по RGBA не больше 100×100.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn thumbhash<'a>(env: Env<'a>, width: usize, height: usize, rgba: Binary) -> Binary<'a> {
+    to_binary(env, &thumbhash::rgba_to_thumb_hash(width, height, rgba.as_slice()))
+}
+
 rustler::init!("Elixir.Kitsunebi.Native");

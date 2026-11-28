@@ -27,4 +27,7 @@ defmodule Kitsunebi.Native do
 
   @doc "rapidhash v3 имени неймспейса — ключ хранения."
   def namespace_key(_name), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "ThumbHash по RGBA (`width`×`height`, не больше 100×100)."
+  def thumbhash(_width, _height, _rgba), do: :erlang.nif_error(:nif_not_loaded)
 end

@@ -14,6 +14,7 @@ rustler = "0.38"
 blake3 = "1.8"
 fastcdc = "5.0"
 rapidhash = "4.5"
+thumbhash = "0.1"
 
 [profile.release]
 # rust-objcopy из rustup без libLLVM падает при снятии отладки — не снимаем.
