@@ -156,11 +156,14 @@ defmodule Kitsunebi.HTTP.Router do
     reference(conn, ns, hex, "cas:unref", &Store.unref/2)
   end
 
-  # Удержание копии (Ш6г): тело `{"until": unix}` — срок, `{"pin": true | false}` — закреп.
+  # Удержание копии (Ш6г): тело `{"until": unix}` — срок, `{"pin": true | false}` — закреп; с ними
+  # `"healthy"` — от скольких людей рой файла здоров, по правилу размещения ядра (Ш6е).
   post "/v1/ns/:ns/blob/:hex/hold" do
     with {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 1024),
-         {:ok, change} <- hold_change(Jason.decode(body)) do
-      reference(conn, ns, hex, "cas:hold", &Store.hold(&1, &2, change))
+         {:ok, changes} <- hold_changes(Jason.decode(body)) do
+      reference(conn, ns, hex, "cas:hold", fn ns, hash ->
+        Enum.reduce(changes, nil, fn change, _ -> Store.hold(ns, hash, change) end)
+      end)
     else
       _ -> error(conn, 400, "bad_request")
     end
@@ -462,9 +465,21 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  defp hold_change({:ok, %{"until" => until}}) when is_integer(until), do: {:ok, {:until, until}}
-  defp hold_change({:ok, %{"pin" => pin}}) when is_boolean(pin), do: {:ok, {:pin, pin}}
-  defp hold_change(_), do: :error
+  defp hold_changes({:ok, %{} = body}) do
+    healthy =
+      case body["healthy"] do
+        people when is_integer(people) and people in 1..10 -> [{:healthy, people}]
+        _ -> []
+      end
+
+    case body do
+      %{"until" => until} when is_integer(until) -> {:ok, [{:until, until} | healthy]}
+      %{"pin" => pin} when is_boolean(pin) -> {:ok, [{:pin, pin} | healthy]}
+      _ -> :error
+    end
+  end
+
+  defp hold_changes(_), do: :error
 
   defp authorize(conn, action, ns, hash) do
     case passport(conn) do

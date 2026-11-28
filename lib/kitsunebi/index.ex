@@ -6,7 +6,8 @@ defmodule Kitsunebi.Index do
   - `objects` — файл неймспейса: BLAKE3 всего содержимого, размер, тип, число ссылок ядра (Р205),
     когда загружен и когда снята последняя ссылка (для сборщика). У большого файла (Ш6г) — до
     какого срока держать копию (`hold_until`), сколько закрепов (`pins`) и есть ли копия на узле
-    (`on_node`): отпущенный файл живёт торрентом, его манифест пуст.
+    (`on_node`): отпущенный файл живёт торрентом, его манифест пуст. Порог здоровья роя — по правилу
+    размещения ядра (`healthy_people`, Ш6е).
   - `object_chunks` — манифест: куски файла по порядку.
   - `chunks` — кусок, один на весь узел (Р214): где лежит в шардах и сколько манифестов любых
     неймспейсов на него ссылается. Неймспейсы делят байты, но не файлы: файл и доступ к нему — по
@@ -28,8 +29,9 @@ defmodule Kitsunebi.Index do
   # Версия 1 — куски по неймспейсам. Версия 2 (Р214): куски общие; из копий одного куска остаётся
   # одна, остальные байты — мусор для компакции; ссылки пересчитываются по манифестам. Версия 3 —
   # торренты (Ш6б), 4 — превью ссылок (Ш6в): новые таблицы, старые не меняются. 5 — удержание
-  # копий (Ш6г): у `objects` — срок, закрепы и есть ли копия. 6 — пробы раздающих (Ш6д).
-  @version 6
+  # копий (Ш6г): у `objects` — срок, закрепы и есть ли копия. 6 — пробы раздающих (Ш6д). 7 — порог
+  # здоровья роя у объекта (Ш6е).
+  @version 7
 
   @schema [
     """
@@ -37,7 +39,7 @@ defmodule Kitsunebi.Index do
       ns INTEGER NOT NULL, hash BLOB NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL,
       refs INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, released_at INTEGER,
       meta TEXT, hold_until INTEGER, pins INTEGER NOT NULL DEFAULT 0,
-      on_node INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (ns, hash))
+      on_node INTEGER NOT NULL DEFAULT 1, healthy_people INTEGER, PRIMARY KEY (ns, hash))
     """,
     """
     CREATE TABLE IF NOT EXISTS object_chunks (
@@ -109,6 +111,26 @@ defmodule Kitsunebi.Index do
   defp upgrade(conn) do
     :ok = shared_chunks(conn)
     :ok = retention(conn)
+
+    :ok =
+      add_column(
+        conn,
+        7,
+        "healthy_people",
+        "ALTER TABLE objects ADD COLUMN healthy_people INTEGER"
+      )
+  end
+
+  # Столбец у уже существующей таблицы `objects`, если версия старше `version`.
+  defp add_column(conn, version, column, statement) do
+    with [[current]] when current < version <- run(conn, "PRAGMA user_version", []),
+         [_ | _] <- run(conn, "SELECT 1 FROM pragma_table_info('objects')", []),
+         [] <-
+           run(conn, "SELECT 1 FROM pragma_table_info('objects') WHERE name = ?1", [column]) do
+      Sqlite3.execute(conn, statement)
+    else
+      _ -> :ok
+    end
   end
 
   # Версия 5: столбцы удержания у уже существующей таблицы `objects`.
