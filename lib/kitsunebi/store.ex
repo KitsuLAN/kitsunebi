@@ -1,0 +1,326 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.Store do
+  @moduledoc """
+  Хранилище по содержимому (Р206, Р208). Файл режется FastCDC на куски, кусок с BLAKE3 ложится в
+  шард один раз на неймспейс (дедупликация только внутри неймспейса), файл — манифест кусков, его
+  адрес — BLAKE3 всего содержимого.
+
+  Загрузка идёт потоком (`upload/2` → `feed/2` → `finish/1`): в памяти — только буфер чуть больше
+  самого крупного куска. Порядок надёжности: куски → `fsync` шарда → одна транзакция индекса. Индекс
+  никогда не указывает на несохранённые байты; байты без индекса после сбоя — мусор для компакции.
+
+  Ссылки на файл ставит и снимает ядро (Р205). Файл без ссылок старше `grace` убирает сборщик
+  (`collect/1`), вместе со своими кусками, если на них больше никто не ссылается; шарды, где живого
+  меньше половины, переписываются (`compact/1`).
+  """
+
+  alias Kitsunebi.{Index, Mime, Native, Shards}
+
+  # Буфер нарезки: два самых крупных куска (256 КиБ, Р208).
+  @buffer 512 * 1024
+  @sniff 512
+
+  defmodule Upload do
+    @moduledoc false
+    defstruct [
+      :ns,
+      :max,
+      :hasher,
+      buffer: <<>>,
+      total: 0,
+      head: <<>>,
+      manifest: [],
+      fresh: [],
+      seen: MapSet.new()
+    ]
+  end
+
+  @doc "Начать загрузку в неймспейс `ns` (ключ, см. `Index.ns_key/1`) не больше `max` байтов."
+  def upload(ns, max), do: %Upload{ns: ns, max: max, hasher: Native.blake3_new()}
+
+  @doc "Очередные байты. Превышен предел — `{:error, :too_large}`: загрузка обрывается."
+  def feed(%Upload{} = up, data) do
+    total = up.total + byte_size(data)
+
+    if total > up.max do
+      {:error, :too_large}
+    else
+      Native.blake3_update(up.hasher, data)
+
+      head =
+        if byte_size(up.head) < @sniff,
+          do: binary_part(up.head <> data, 0, min(@sniff, byte_size(up.head) + byte_size(data))),
+          else: up.head
+
+      up = %{up | total: total, head: head, buffer: up.buffer <> data}
+      {:ok, if(byte_size(up.buffer) >= @buffer, do: cut(up, false), else: up)}
+    end
+  end
+
+  @doc """
+  Конец загрузки: `{:ok, %{hash, size, mime}}`. Такой файл в неймспейсе уже есть — возвращается он,
+  свежие куски этой загрузки остаются мусором для компакции.
+  """
+  def finish(%Upload{} = up) do
+    up = cut(up, true)
+    :ok = Shards.sync()
+    hash = Native.blake3_finalize(up.hasher)
+    mime = Mime.sniff(up.head)
+    manifest = Enum.reverse(up.manifest)
+    now = System.system_time(:second)
+
+    result =
+      Index.transaction(fn q ->
+        case q.("SELECT size, mime FROM objects WHERE ns = ?1 AND hash = ?2", [
+               up.ns,
+               {:blob, hash}
+             ]) do
+          [[size, existing]] ->
+            %{hash: hash, size: size, mime: existing}
+
+          [] ->
+            for {chunk, shard, offset, size} <- up.fresh do
+              q.(
+                "INSERT OR IGNORE INTO chunks (ns, hash, shard, offset, size) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [up.ns, {:blob, chunk}, shard, offset, size]
+              )
+            end
+
+            q.(
+              "INSERT INTO objects (ns, hash, size, mime, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+              [up.ns, {:blob, hash}, up.total, mime, now]
+            )
+
+            manifest
+            |> Enum.with_index()
+            |> Enum.each(fn {chunk, idx} ->
+              q.(
+                "INSERT INTO object_chunks (ns, object, idx, chunk) VALUES (?1, ?2, ?3, ?4)",
+                [up.ns, {:blob, hash}, idx, {:blob, chunk}]
+              )
+
+              q.("UPDATE chunks SET refs = refs + 1 WHERE ns = ?1 AND hash = ?2", [
+                up.ns,
+                {:blob, chunk}
+              ])
+            end)
+
+            %{hash: hash, size: up.total, mime: mime}
+        end
+      end)
+
+    case result do
+      {:error, error} -> {:error, error}
+      info -> {:ok, info}
+    end
+  end
+
+  @doc "Сведения о файле: `{:ok, %{size, mime, refs, meta}}` или `:not_found`."
+  def stat(ns, hash) do
+    case Index.query("SELECT size, mime, refs, meta FROM objects WHERE ns = ?1 AND hash = ?2", [
+           ns,
+           {:blob, hash}
+         ]) do
+      [[size, mime, refs, meta]] ->
+        {:ok, %{size: size, mime: mime, refs: refs, meta: decode_meta(meta)}}
+
+      [] ->
+        :not_found
+    end
+  end
+
+  @doc """
+  Байты файла с `first` по `last` включительно — ленивым потоком кусков. Прочитать кусок не вышло
+  (порча, нет шарда) — поток падает: отдавать неверные байты хуже, чем оборвать ответ.
+  """
+  def stream(ns, hash, first, last) do
+    rows =
+      Index.query(
+        """
+        SELECT c.shard, c.offset, c.size FROM object_chunks m
+        JOIN chunks c ON c.ns = m.ns AND c.hash = m.chunk
+        WHERE m.ns = ?1 AND m.object = ?2 ORDER BY m.idx
+        """,
+        [ns, {:blob, hash}]
+      )
+
+    rows
+    |> Enum.map_reduce(0, fn [shard, offset, size], start ->
+      {{shard, offset, size, start}, start + size}
+    end)
+    |> elem(0)
+    |> Stream.filter(fn {_, _, size, start} -> start + size > first and start <= last end)
+    |> Stream.map(fn {shard, offset, size, start} ->
+      from = max(first - start, 0)
+      to = min(last - start, size - 1)
+      {:ok, data} = Shards.read(shard, offset + from, to - from + 1)
+      data
+    end)
+  end
+
+  @doc "Ядро сослалось на файл (сообщение отправлено). Возвращает сведения о нём."
+  def ref(ns, hash) do
+    Index.transaction(fn q ->
+      q.("UPDATE objects SET refs = refs + 1, released_at = NULL WHERE ns = ?1 AND hash = ?2", [
+        ns,
+        {:blob, hash}
+      ])
+    end)
+
+    stat(ns, hash)
+  end
+
+  @doc "Ядро сняло ссылку (сообщение удалено). Последняя снята — файл ждёт сборщика."
+  def unref(ns, hash) do
+    now = System.system_time(:second)
+
+    Index.transaction(fn q ->
+      q.(
+        """
+        UPDATE objects SET refs = MAX(refs - 1, 0),
+          released_at = CASE WHEN refs <= 1 THEN ?3 ELSE released_at END
+        WHERE ns = ?1 AND hash = ?2
+        """,
+        [ns, {:blob, hash}, now]
+      )
+    end)
+
+    stat(ns, hash)
+  end
+
+  @doc "Сохранить сведения о файле (размеры картинки, заглушку, превью)."
+  def put_meta(ns, hash, meta) do
+    Index.query("UPDATE objects SET meta = ?3 WHERE ns = ?1 AND hash = ?2", [
+      ns,
+      {:blob, hash},
+      Jason.encode!(meta)
+    ])
+
+    :ok
+  end
+
+  @doc """
+  Сборщик: файлы без ссылок, свободные дольше `grace` секунд (и загрузки, на которые так и не
+  сослались), уходят вместе с кусками, на которые больше никто не ссылается. Байты кусков в
+  шардах становятся мусором для `compact/1`.
+  """
+  def collect(grace) do
+    cutoff = System.system_time(:second) - grace
+
+    Index.transaction(fn q ->
+      dead =
+        q.(
+          "SELECT ns, hash FROM objects WHERE refs = 0 AND COALESCE(released_at, created_at) <= ?1",
+          [cutoff]
+        )
+
+      for [ns, hash] <- dead do
+        q.(
+          """
+          UPDATE chunks SET refs = refs - (
+            SELECT COUNT(*) FROM object_chunks m WHERE m.ns = chunks.ns AND m.chunk = chunks.hash AND m.object = ?2)
+          WHERE ns = ?1 AND hash IN (SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?2)
+          """,
+          [ns, {:blob, hash}]
+        )
+
+        q.("DELETE FROM object_chunks WHERE ns = ?1 AND object = ?2", [ns, {:blob, hash}])
+        q.("DELETE FROM objects WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
+      end
+
+      q.("DELETE FROM chunks WHERE refs <= 0", [])
+      length(dead)
+    end)
+  end
+
+  @doc """
+  Компакция: закрытые шарды, где живых байтов меньше `threshold` от длины, переписываются — живые
+  куски переезжают в активный шард. Старый файл удаляется не сразу, а через `retire_after` секунд:
+  его ещё могут дочитывать.
+  """
+  def compact(threshold \\ 0.5, retire_after \\ 600) do
+    now = System.system_time(:second)
+
+    candidates =
+      Index.query("""
+      SELECT s.id, s.length, COALESCE(SUM(c.size), 0) FROM shards s
+      LEFT JOIN chunks c ON c.shard = s.id
+      WHERE s.sealed = 1 AND s.retired_at IS NULL GROUP BY s.id
+      """)
+
+    moved =
+      for [shard, length, live] <- candidates, length > 0, live < threshold * length do
+        for [ns, hash, offset, size] <-
+              Index.query("SELECT ns, hash, offset, size FROM chunks WHERE shard = ?1", [shard]) do
+          {:ok, data} = Shards.read(shard, offset, size)
+          {new_shard, new_offset} = Shards.append(data)
+          {ns, hash, new_shard, new_offset}
+        end
+        |> then(fn relocations ->
+          :ok = Shards.sync()
+
+          Index.transaction(fn q ->
+            for {ns, hash, new_shard, new_offset} <- relocations do
+              q.("UPDATE chunks SET shard = ?3, offset = ?4 WHERE ns = ?1 AND hash = ?2", [
+                ns,
+                {:blob, hash},
+                new_shard,
+                new_offset
+              ])
+            end
+
+            q.("UPDATE shards SET retired_at = ?2 WHERE id = ?1", [shard, now])
+          end)
+
+          shard
+        end)
+      end
+
+    for [shard] <-
+          Index.query("SELECT id FROM shards WHERE retired_at IS NOT NULL AND retired_at <= ?1", [
+            now - retire_after
+          ]) do
+      File.rm(Shards.path(shard))
+      Index.query("DELETE FROM shards WHERE id = ?1", [shard])
+    end
+
+    moved
+  end
+
+  defp cut(up, last) do
+    lengths = Native.fastcdc_cut(up.buffer, last)
+
+    {up, used} =
+      Enum.reduce(lengths, {up, 0}, fn len, {up, used} ->
+        {store_chunk(up, binary_part(up.buffer, used, len)), used + len}
+      end)
+
+    %{up | buffer: binary_part(up.buffer, used, byte_size(up.buffer) - used)}
+  end
+
+  defp store_chunk(up, data) do
+    hash = Native.blake3_hash(data)
+
+    fresh? =
+      not MapSet.member?(up.seen, hash) and
+        Index.query("SELECT 1 FROM chunks WHERE ns = ?1 AND hash = ?2", [up.ns, {:blob, hash}]) ==
+          []
+
+    up = %{up | manifest: [hash | up.manifest]}
+
+    if fresh? do
+      {shard, offset} = Shards.append(data)
+
+      %{
+        up
+        | fresh: [{hash, shard, offset, byte_size(data)} | up.fresh],
+          seen: MapSet.put(up.seen, hash)
+      }
+    else
+      up
+    end
+  end
+
+  defp decode_meta(nil), do: %{}
+  defp decode_meta(json), do: Jason.decode!(json)
+end

@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.StoreTest do
+  use ExUnit.Case, async: false
+
+  alias Kitsunebi.{Index, Native, Shards, Store}
+
+  # Каждый тест — свой неймспейс: хранилище общее на прогон.
+  defp ns, do: Index.ns_key("test:#{System.unique_integer([:positive])}")
+
+  defp put(ns, data, part \\ 100_000, max \\ 1_000_000_000) do
+    up = Store.upload(ns, max)
+
+    data
+    |> chunks(part)
+    |> Enum.reduce_while({:ok, up}, fn piece, {:ok, up} ->
+      case Store.feed(up, piece) do
+        {:ok, up} -> {:cont, {:ok, up}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, up} -> Store.finish(up)
+      error -> error
+    end
+  end
+
+  defp chunks(<<>>, _), do: []
+  defp chunks(data, n) when byte_size(data) <= n, do: [data]
+
+  defp chunks(data, n),
+    do: [binary_part(data, 0, n) | chunks(binary_part(data, n, byte_size(data) - n), n)]
+
+  defp read(ns, hash, first, last), do: ns |> Store.stream(hash, first, last) |> Enum.join()
+
+  test "stores a file larger than a chunk and reads it back whole and by ranges" do
+    ns = ns()
+    data = :crypto.strong_rand_bytes(3_000_000)
+    {:ok, %{hash: hash, size: size, mime: mime}} = put(ns, data)
+
+    assert hash == Native.blake3_hash(data)
+    assert size == 3_000_000
+    assert mime == "application/octet-stream"
+    assert read(ns, hash, 0, size - 1) == data
+    assert read(ns, hash, 70_000, 70_009) == binary_part(data, 70_000, 10)
+    assert read(ns, hash, 2_999_990, 2_999_999) == binary_part(data, 2_999_990, 10)
+  end
+
+  test "the file address does not depend on how the bytes arrived" do
+    ns = ns()
+    data = :crypto.strong_rand_bytes(700_000)
+
+    {:ok, %{hash: a}} =
+      put(ns, data, 1)
+      |> then(fn _ -> put(ns, data, 4096) end)
+
+    {:ok, %{hash: b}} = put(ns, data, 333_333)
+    assert a == b
+  end
+
+  test "chunks are deduplicated inside a namespace and not across namespaces" do
+    {ns1, ns2} = {ns(), ns()}
+    common = :crypto.strong_rand_bytes(1_000_000)
+    {:ok, _} = put(ns1, common)
+    [[before]] = Index.query("SELECT COUNT(*) FROM chunks")
+    {:ok, _} = put(ns1, common <> "tail")
+    [[same_ns]] = Index.query("SELECT COUNT(*) FROM chunks")
+    {:ok, _} = put(ns2, common)
+    [[other_ns]] = Index.query("SELECT COUNT(*) FROM chunks")
+
+    assert same_ns - before <= 2
+    assert other_ns - same_ns >= 10
+  end
+
+  test "an upload over the limit is cut off" do
+    assert {:error, :too_large} = put(ns(), :crypto.strong_rand_bytes(300_000), 50_000, 200_000)
+  end
+
+  test "chunks start on 4 KiB boundaries" do
+    ns = ns()
+    {:ok, _} = put(ns, :crypto.strong_rand_bytes(500_000))
+    offsets = Index.query("SELECT offset FROM chunks WHERE ns = ?1", [ns])
+    assert offsets != []
+    assert Enum.all?(offsets, fn [offset] -> rem(offset, 4096) == 0 end)
+  end
+
+  test "detects the type from the bytes, never as HTML" do
+    ns = ns()
+
+    {:ok, %{mime: png}} =
+      put(ns, <<0x89, "PNG", 0x0D, 0x0A, 0x1A, 0x0A>> <> :crypto.strong_rand_bytes(100))
+
+    {:ok, %{mime: html}} = put(ns, "<html><script>alert(1)</script></html>")
+    {:ok, %{mime: text}} = put(ns, "просто текст")
+    assert png == "image/png"
+    assert html == "application/octet-stream"
+    assert text == "text/plain; charset=utf-8"
+  end
+
+  test "references keep a file; the collector takes it once the last one is gone" do
+    ns = ns()
+    {:ok, %{hash: kept}} = put(ns, :crypto.strong_rand_bytes(200_000))
+    {:ok, %{hash: gone}} = put(ns, :crypto.strong_rand_bytes(200_000))
+    {:ok, %{refs: 1}} = Store.ref(ns, kept)
+    {:ok, %{refs: 2}} = Store.ref(ns, kept)
+    {:ok, %{refs: 1}} = Store.unref(ns, kept)
+
+    Store.collect(-1)
+    assert {:ok, _} = Store.stat(ns, kept)
+    assert :not_found = Store.stat(ns, gone)
+
+    assert Index.query("SELECT 1 FROM object_chunks WHERE ns = ?1 AND object = ?2", [
+             ns,
+             {:blob, gone}
+           ]) == []
+
+    {:ok, %{refs: 0}} = Store.unref(ns, kept)
+    Store.collect(-1)
+    assert :not_found = Store.stat(ns, kept)
+    assert Index.query("SELECT 1 FROM chunks WHERE ns = ?1", [ns]) == []
+  end
+
+  test "a chunk shared by two files outlives the first of them" do
+    ns = ns()
+    common = :crypto.strong_rand_bytes(600_000)
+    {:ok, %{hash: a}} = put(ns, common)
+    {:ok, %{hash: b}} = put(ns, common <> :crypto.strong_rand_bytes(300_000))
+    {:ok, _} = Store.ref(ns, b)
+    Store.collect(-1)
+    assert :not_found = Store.stat(ns, a)
+    assert read(ns, b, 0, 599_999) == common
+  end
+
+  test "compaction moves live chunks out of mostly dead shards" do
+    ns = ns()
+
+    # Шард в тестах — 1 МБ: несколько файлов закроют пару шардов.
+    files = for _ <- 1..6, do: elem(put(ns, :crypto.strong_rand_bytes(400_000)), 1)
+    [keep | drop] = files
+    {:ok, _} = Store.ref(ns, keep.hash)
+    Store.collect(-1)
+
+    original = read(ns, keep.hash, 0, keep.size - 1)
+    moved = Store.compact(0.9, 0)
+    assert moved != []
+
+    # Старые шарды удаляются в следующий проход (здесь — сразу: `retire_after` 0).
+    Store.compact(0.9, 0)
+    assert read(ns, keep.hash, 0, keep.size - 1) == original
+    for shard <- moved, do: refute(File.exists?(Shards.path(shard)))
+    assert length(drop) == 5
+  end
+end
