@@ -46,5 +46,10 @@ for {env, key} <- [
 # Внешний адрес узла для `.torrent` (трекер и веб-сид); без него — адрес из запроса.
 if url = System.get_env("KITSUNEBI_PUBLIC_URL"), do: config(:kitsunebi, public_url: url)
 
+# Край KitsuLAN (Ш7б): от кого верить адресу клиента в `X-Real-IP` — адреса, сети или имена служб
+# Compose через запятую (`edge`). Пусто — никому.
+if System.get_env("KITSUNEBI_TRUSTED_PROXIES", "") != "",
+  do: config(:kitsunebi, trusted_proxies: list.("KITSUNEBI_TRUSTED_PROXIES"))
+
 if config_env() == :prod and is_nil(System.get_env("KITSUNEBI_PORT")),
   do: config(:kitsunebi, port: 4200)
