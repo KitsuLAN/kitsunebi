@@ -33,6 +33,10 @@ defmodule Kitsunebi.PreviewsSite do
     """)
   end
 
+  get "/лиса" do
+    html(conn, "<html><head><title>Кириллица в пути</title></head></html>")
+  end
+
   get "/plain" do
     html(conn, "<html><head><title>Только заголовок</title></head></html>")
   end
@@ -141,6 +145,9 @@ defmodule Kitsunebi.PreviewsTest do
 
     assert {:ok, %{"title" => "Kitsunebi — лисьи огни"}} =
              Previews.preview(ctx.ns, "#{ctx.site}/moved?#{ctx.tag}")
+
+    assert {:ok, %{"title" => "Кириллица в пути"}} =
+             Previews.preview(ctx.ns, "#{ctx.site}/лиса?#{ctx.tag}")
 
     assert :none = Previews.preview(ctx.ns, "#{ctx.site}/empty?#{ctx.tag}")
     assert :none = Previews.preview(ctx.ns, "#{ctx.site}/empty?#{ctx.tag}")
