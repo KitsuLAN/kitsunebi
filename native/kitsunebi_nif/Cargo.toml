@@ -1,0 +1,20 @@
+[package]
+name = "kitsunebi_nif"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[lib]
+name = "kitsunebi_nif"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustler = "0.38"
+blake3 = "1.8"
+fastcdc = "5.0"
+rapidhash = "4.5"
+
+[profile.release]
+# rust-objcopy из rustup без libLLVM падает при снятии отладки — не снимаем.
+strip = false

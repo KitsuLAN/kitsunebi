@@ -1,0 +1,10 @@
+/_build/
+/deps/
+/cover/
+/doc/
+/data/
+/priv/native/
+/native/*/target/
+erl_crash.dump
+*.ez
+.elixir_ls/

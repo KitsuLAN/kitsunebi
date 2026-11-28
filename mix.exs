@@ -1,0 +1,30 @@
+defmodule Kitsunebi.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :kitsunebi,
+      version: "0.1.0",
+      elixir: "~> 1.20",
+      start_permanent: Mix.env() == :prod,
+      deps: deps()
+    ]
+  end
+
+  def application do
+    [
+      extra_applications: [:logger, :crypto],
+      mod: {Kitsunebi.Application, []}
+    ]
+  end
+
+  defp deps do
+    [
+      {:rustler, "~> 0.38.0", runtime: false},
+      {:bandit, "~> 1.15"},
+      {:plug, "~> 1.20"},
+      {:jason, "~> 1.4"},
+      {:exqlite, "~> 0.43.0"}
+    ]
+  end
+end
