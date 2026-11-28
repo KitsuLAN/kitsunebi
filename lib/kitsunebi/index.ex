@@ -10,6 +10,8 @@ defmodule Kitsunebi.Index do
     неймспейсов на него ссылается. Неймспейсы делят байты, но не файлы: файл и доступ к нему — по
     неймспейсу, загружают его всегда целиком.
   - `shards` — длина шарда, подтверждённая `fsync`: всё дальше неё после сбоя — мусор.
+  - `torrents` и `torrent_infos` — хеши кусков торрента файла и его словари `info` по именам (Ш6б):
+    по содержимому, не по неймспейсу; уходят вместе с последним объектом с таким содержимым.
 
   Ключ неймспейса — rapidhash v3 имени (Р17), в SQLite — знаковое 64-битное. Доступ к индексу —
   через один процесс: записи упорядочены, транзакции короткие.
@@ -20,8 +22,9 @@ defmodule Kitsunebi.Index do
   alias Exqlite.Sqlite3
 
   # Версия 1 — куски по неймспейсам. Версия 2 (Р214): куски общие; из копий одного куска остаётся
-  # одна, остальные байты — мусор для компакции; ссылки пересчитываются по манифестам.
-  @version 2
+  # одна, остальные байты — мусор для компакции; ссылки пересчитываются по манифестам. Версия 3 —
+  # торренты (Ш6б): новые таблицы, старые не меняются.
+  @version 3
 
   @schema [
     """
@@ -41,6 +44,18 @@ defmodule Kitsunebi.Index do
       size INTEGER NOT NULL, refs INTEGER NOT NULL DEFAULT 0)
     """,
     "CREATE INDEX IF NOT EXISTS chunks_by_shard ON chunks (shard)",
+    """
+    CREATE TABLE IF NOT EXISTS torrents (
+      hash BLOB NOT NULL PRIMARY KEY, piece_length INTEGER NOT NULL, size INTEGER NOT NULL,
+      v1 BLOB NOT NULL, v3 BLOB NOT NULL, layer BLOB NOT NULL, root BLOB NOT NULL)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS torrent_infos (
+      hash BLOB NOT NULL, name TEXT NOT NULL, info BLOB NOT NULL, v1 BLOB NOT NULL,
+      v2 BLOB NOT NULL, v2_short BLOB NOT NULL, PRIMARY KEY (hash, name))
+    """,
+    "CREATE INDEX IF NOT EXISTS torrent_infos_v1 ON torrent_infos (v1)",
+    "CREATE INDEX IF NOT EXISTS torrent_infos_v2 ON torrent_infos (v2_short)",
     """
     CREATE TABLE IF NOT EXISTS shards (
       id INTEGER PRIMARY KEY, length INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0,

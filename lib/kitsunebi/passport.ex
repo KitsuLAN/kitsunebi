@@ -8,8 +8,9 @@ defmodule Kitsunebi.Passport do
     узел только подписантам из своего списка (`trusted_issuers`).
   - `namespace` — имя неймспейса целиком; сверяется с адресом запроса по имени, хеш считается уже от
     проверенного имени (Р17): граница доступа не зависит от стойкости хеша.
-  - `action` — `cas:upload`, `cas:download`, `cas:ref` или `cas:unref`; `resource` — `*` или
-    `blake3:<hex>`; `max_bytes` — предел загрузки.
+  - `action` — `cas:upload`, `cas:download`, `cas:ref`, `cas:unref` или `cas:swarm` (пропуск в рой
+    торрентов неймспейса, Ш6б: трекер, веб-сид, `.torrent`; открывает и скачивание); `resource` —
+    `*` или `blake3:<hex>`; `max_bytes` — предел загрузки.
   - `iat` и `exp` обязательны; часы сверяются с допуском. Срок проверяется только в начале запроса:
     большая загрузка может длиться дольше паспорта.
   """
@@ -95,7 +96,7 @@ defmodule Kitsunebi.Passport do
   defp check_time(_, _), do: {:error, :invalid}
 
   defp check_scope(claims, action, namespace, hash) do
-    if claims["action"] == action and claims["namespace"] == namespace and
+    if granted?(claims["action"], action) and claims["namespace"] == namespace and
          resource?(claims["resource"], action, hash) do
       {:ok, claims}
     else
@@ -105,7 +106,12 @@ defmodule Kitsunebi.Passport do
 
   # Загрузка — без файла: хеш станет известен после неё. Скачивание — весь неймспейс или один файл.
   # Ссылки — только на свой файл.
+  # Пропуск в рой (Ш6б, Р216) открывает и скачивание: веб-сид торрента — та же отдача файла.
+  defp granted?("cas:swarm", "cas:download"), do: true
+  defp granted?(given, wanted), do: given == wanted
+
   defp resource?(resource, "cas:upload", _hash), do: resource in [nil, ""]
+  defp resource?("*", "cas:swarm", _hash), do: true
   defp resource?("*", "cas:download", _hash), do: true
 
   defp resource?("blake3:" <> hex, _action, hash) when is_binary(hash),

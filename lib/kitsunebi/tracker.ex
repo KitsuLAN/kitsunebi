@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.Tracker do
+  @moduledoc """
+  Трекер узла (Ш6б, Р216): HTTP-анонс BEP 3 с ответом BEP 23 (IPv4) и BEP 7 (IPv6). Рой — по
+  неймспейсу и торренту: пир с пропуском одного неймспейса не видит пиров другого, даже на том же
+  файле. Торренты приватные, поэтому других способов найти пиров у клиентов нет.
+
+  Пиры живут в ETS; кто не анонсировался два интервала, уходит при уборке. Узел сам в рое не
+  участвует — он веб-сид (BEP 19).
+  """
+
+  use GenServer
+
+  @table __MODULE__
+  @sweep_ms 60_000
+  @default_numwant 50
+  @max_numwant 200
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @doc "Интервал анонса, секунды."
+  def interval, do: Application.get_env(:kitsunebi, :announce_interval, 1800)
+
+  @typedoc "Анонс пира: адрес — откуда пришёл запрос, `left` — сколько ему осталось скачать."
+  @type announce :: %{
+          peer_id: binary(),
+          ip: :inet.ip_address(),
+          port: 1..65_535,
+          left: non_neg_integer(),
+          event: String.t() | nil,
+          numwant: non_neg_integer() | nil
+        }
+
+  @doc "Отметить пира в рое `{неймспейс, рой}` и вернуть других пиров и счётчики."
+  def announce(swarm, %{} = peer) do
+    now = System.monotonic_time(:second)
+    key = {swarm, peer.peer_id}
+
+    if peer.event == "stopped" do
+      :ets.delete(@table, key)
+    else
+      :ets.insert(@table, {key, peer.ip, peer.port, peer.left, now + 2 * interval()})
+    end
+
+    peers =
+      :ets.match_object(@table, {{swarm, :_}, :_, :_, :_, :_})
+      |> Enum.filter(fn {{_, id}, _, _, _, expires} -> id != peer.peer_id and expires > now end)
+
+    {seeders, leechers} = Enum.split_with(peers, fn {_, _, _, left, _} -> left == 0 end)
+    wanted = min(peer.numwant || @default_numwant, @max_numwant)
+
+    %{
+      peers:
+        peers
+        |> Enum.shuffle()
+        |> Enum.take(wanted)
+        |> Enum.map(fn {_, ip, port, _, _} -> {ip, port} end),
+      complete: length(seeders),
+      incomplete: length(leechers)
+    }
+  end
+
+  @impl true
+  def init(_opts) do
+    :ets.new(@table, [
+      :named_table,
+      :public,
+      :set,
+      write_concurrency: true,
+      read_concurrency: true
+    ])
+
+    Process.send_after(self(), :sweep, @sweep_ms)
+    {:ok, nil}
+  end
+
+  @impl true
+  def handle_info(:sweep, state) do
+    now = System.monotonic_time(:second)
+    :ets.select_delete(@table, [{{:_, :_, :_, :_, :"$1"}, [{:"=<", :"$1", now}], [true]}])
+    Process.send_after(self(), :sweep, @sweep_ms)
+    {:noreply, state}
+  end
+end
