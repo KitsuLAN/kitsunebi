@@ -174,6 +174,35 @@ defmodule Kitsunebi.ResumableTest do
     assert call(:head, "/v1/uploads/unknown", []).status == 404
   end
 
+  test "the real server sends 104 and then the final answer", ctx do
+    {:ok, server} = Bandit.start_link(plug: Router, port: 0, startup_log: false)
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+    {"authorization", auth} = ctx.auth
+
+    :ok =
+      :gen_tcp.send(socket, [
+        "PUT /v1/ns/#{ctx.ns}/blob HTTP/1.1\r\nhost: 127.0.0.1:#{port}\r\nauthorization: #{auth}\r\n",
+        "upload-complete: ?1\r\nupload-draft-interop-version: 11\r\ncontent-length: 5\r\n\r\nhello"
+      ])
+
+    reply = receive_all(socket, "")
+    assert reply =~ ~r"^HTTP/1.1 104 Upload Resumption Supported\r\n"
+    assert reply =~ "location: http://127.0.0.1:#{port}/v1/uploads/"
+    assert reply =~ "HTTP/1.1 201 Created"
+  end
+
+  defp receive_all(socket, acc) do
+    case :gen_tcp.recv(socket, 0, 2000) do
+      {:ok, data} ->
+        acc = acc <> data
+        if acc =~ ~s("blake3"), do: acc, else: receive_all(socket, acc)
+
+      {:error, _} ->
+        acc
+    end
+  end
+
   test "OPTIONS tells that resumable uploads are accepted", ctx do
     assert get_resp_header(call(:options, "/v1/ns/#{ctx.ns}/blob", []), "upload-limit") == [
              "min-size=0"
