@@ -69,6 +69,13 @@ docker run -p 6881:6881 -p 6881:6881/udp -e KITSUNEBI_PEER_TOKEN=<секрет> 
 Подписантов можно брать и из файла (`KITSUNEBI_TRUSTED_ISSUERS_FILE`, по строке на подписанта): так
 его заполняет ядро KitsuLAN в Compose. Порт — `KITSUNEBI_PORT` (4200), данные — `KITSUNEBI_DATA_DIR`.
 
+## Бэкап
+
+Каталог данных узла — индекс SQLite (`index.sqlite3`) и шарды (`shards/`). Согласованная копия:
+снимок индекса онлайн-бэкапом SQLite (`sqlite3 index.sqlite3 ".backup …"`), затем шарды. Пока лежит
+метка `.backup-hold` свежее суток, компакция не удаляет старые шарды — копия найдёт все куски
+снимка. Так бэкапит служба `backup` из Compose KitsuLAN (restic).
+
 ## Разработка
 
 ```sh

@@ -530,7 +530,7 @@ defmodule Kitsunebi.Store do
   @doc """
   Компакция: закрытые шарды, где живых байтов меньше `threshold` от длины, переписываются — живые
   куски переезжают в активный шард. Старый файл удаляется не сразу, а через `retire_after` секунд:
-  его ещё могут дочитывать.
+  его ещё могут дочитывать; пока идёт бэкап (метка `.backup-hold`, Ш6ж), — не удаляется вовсе.
   """
   def compact(threshold \\ 0.5, retire_after \\ 600) do
     now = System.system_time(:second)
@@ -569,15 +569,34 @@ defmodule Kitsunebi.Store do
         end)
       end
 
-    for [shard] <-
-          Index.query("SELECT id FROM shards WHERE retired_at IS NOT NULL AND retired_at <= ?1", [
-            now - retire_after
-          ]) do
-      File.rm(Shards.path(shard))
-      Index.query("DELETE FROM shards WHERE id = ?1", [shard])
+    unless backup_hold?(now) do
+      for [shard] <-
+            Index.query(
+              "SELECT id FROM shards WHERE retired_at IS NOT NULL AND retired_at <= ?1",
+              [
+                now - retire_after
+              ]
+            ) do
+        File.rm(Shards.path(shard))
+        Index.query("DELETE FROM shards WHERE id = ?1", [shard])
+      end
     end
 
     moved
+  end
+
+  # Идёт бэкап (Ш6ж): метка `.backup-hold` в каталоге данных свежее суток — старые шарды не удаляются.
+  # Копия начинается со снимка индекса и находит все его куски, сколько бы ни длилась. Забытая метка
+  # перестаёт действовать сама.
+  @backup_hold_ttl 86_400
+
+  defp backup_hold?(now) do
+    path = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), ".backup-hold")
+
+    case File.stat(path, time: :posix) do
+      {:ok, %{mtime: mtime}} -> now - mtime < @backup_hold_ttl
+      {:error, _} -> false
+    end
   end
 
   defp cut(up, last) do

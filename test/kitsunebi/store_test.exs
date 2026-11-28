@@ -170,11 +170,19 @@ defmodule Kitsunebi.StoreTest do
     Store.collect(-1)
 
     original = read(ns, keep.hash, 0, keep.size - 1)
+
+    # Пока идёт бэкап (метка в каталоге данных), старые шарды остаются: копия найдёт их куски.
+    hold = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), ".backup-hold")
+    File.write!(hold, "")
     moved = Store.compact(0.9, 0)
     assert moved != []
+    for shard <- moved, do: assert(File.exists?(Shards.path(shard)))
 
-    # Старые шарды удаляются в следующий проход (здесь — сразу: `retire_after` 0).
+    # Метка старше суток не действует: бэкап, оставивший её, давно кончился. Старые шарды удаляются
+    # в следующий проход (здесь — сразу: `retire_after` 0).
+    File.touch!(hold, System.os_time(:second) - 2 * 86_400)
     Store.compact(0.9, 0)
+    File.rm!(hold)
     assert read(ns, keep.hash, 0, keep.size - 1) == original
     for shard <- moved, do: refute(File.exists?(Shards.path(shard)))
     assert length(drop) == 5
