@@ -14,7 +14,7 @@ defmodule Kitsunebi.Application do
         Kitsunebi.Shards,
         Kitsunebi.Collector,
         Kitsunebi.Tracker
-      ] ++ http()
+      ] ++ Kitsunebi.Resumable.child_specs() ++ http()
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: Kitsunebi.Supervisor)
   end

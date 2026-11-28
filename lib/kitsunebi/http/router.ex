@@ -4,7 +4,10 @@ defmodule Kitsunebi.HTTP.Router do
   HTTP узла. Всё — по паспорту (`Kitsunebi.Passport`), неймспейс — именем в адресе:
 
   - `PUT /v1/ns/{неймспейс}/blob` — загрузка (`cas:upload`, предел `max_bytes`) → `201` и JSON
-    `{blake3, size, mime}`.
+    `{blake3, size, mime, meta}`. С `Upload-Complete` — загрузка по частям (`Kitsunebi.Resumable`,
+    «tus 2.0»): `HEAD`, `PATCH`, `DELETE /v1/uploads/{id}`.
+  - `HEAD …/blob/{blake3}` с паспортом загрузки — есть ли такой файл в неймспейсе (`204` или `404`):
+    клиент не грузит его второй раз (Р214).
   - `GET|HEAD /v1/ns/{неймспейс}/blob/{blake3}` — отдача (`cas:download`) с Range. Паспорт — в
     `?passport=`, заголовке `Kitsunebi-Passport` или `Authorization: Bearer`: `<img>` и `<video>`
     заголовков не шлют. Подсказка размера (Р210) — `?width=&height=`, рамка показа в пикселях
@@ -24,7 +27,9 @@ defmodule Kitsunebi.HTTP.Router do
 
   use Plug.Router
 
-  alias Kitsunebi.{Bencode, Index, Mime, Passport, Store, Torrent, Tracker}
+  alias Kitsunebi.{Bencode, Index, Ingest, Mime, Passport, Store, Torrent, Tracker}
+  alias Kitsunebi.HTTP.Address
+  alias Kitsunebi.Resumable.HTTP, as: Resumable
 
   @read_length 1_000_000
 
@@ -32,8 +37,9 @@ defmodule Kitsunebi.HTTP.Router do
   plug(:match)
   plug(:dispatch)
 
+  # `Upload-Limit` в ответе OPTIONS — знак, что узел принимает загрузки по частям (draft-16 § 5.2).
   options _ do
-    send_resp(conn, 204, "")
+    conn |> put_resp_header("upload-limit", "min-size=0") |> send_resp(204, "")
   end
 
   get "/health" do
@@ -43,7 +49,10 @@ defmodule Kitsunebi.HTTP.Router do
   put "/v1/ns/:ns/blob" do
     with {:ok, claims} <- authorize(conn, "cas:upload", ns, nil),
          max when is_integer(max) and max > 0 <- claims["max_bytes"] || :no_limit do
-      upload(conn, Index.ns_key(ns), max)
+      case Resumable.create(conn, ns, max) do
+        :plain -> upload(conn, Index.ns_key(ns), max)
+        conn -> conn
+      end
     else
       :no_limit -> error(conn, 403, "passport_forbidden")
       {:error, reason} -> deny(conn, reason)
@@ -55,8 +64,16 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   head "/v1/ns/:ns/blob/:hex" do
-    serve(conn, ns, hex)
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, _} <- authorize(conn, "cas:upload", ns, nil) do
+      status = if match?({:ok, _}, Store.stat(Index.ns_key(ns), hash)), do: 204, else: 404
+      send_resp(conn, status, "")
+    else
+      _ -> serve(conn, ns, hex)
+    end
   end
+
+  forward("/v1/uploads", to: Resumable)
 
   get "/v1/ns/:ns/blob/:hex/torrent" do
     torrent_file(conn, ns, hex)
@@ -81,23 +98,9 @@ defmodule Kitsunebi.HTTP.Router do
   defp upload(conn, ns, max) do
     case read_into(conn, Store.upload(ns, max)) do
       {:ok, conn, up} ->
-        case Store.finish(up) do
-          {:ok, info} ->
-            # Разбор уточняет тип и сведения о файле в индексе; ответ — уже по нему.
-            with :skip <- Kitsunebi.Images.process(ns, info.hash, info.mime),
-                 do: Kitsunebi.Video.process(ns, info.hash, info.mime)
-
-            {:ok, stored} = Store.stat(ns, info.hash)
-
-            json(conn, 201, %{
-              blake3: hex(info.hash),
-              size: info.size,
-              mime: stored.mime,
-              meta: stored.meta
-            })
-
-          {:error, _} ->
-            error(conn, 500, "store_failed")
+        case Ingest.finish(ns, up) do
+          {:ok, result} -> json(conn, 201, Ingest.reply(result))
+          {:error, _} -> error(conn, 500, "store_failed")
         end
 
       {:error, conn, :too_large} ->
@@ -306,7 +309,7 @@ defmodule Kitsunebi.HTTP.Router do
          {:ok, _claims} <- authorize(conn, "cas:swarm", ns, hash),
          {:ok, _} <- Store.stat(Index.ns_key(ns), hash),
          name = Torrent.clean_name(conn.query_params["name"] || hex),
-         {:ok, torrent} <- Torrent.file(ns, hash, name, passport(conn), base_url(conn)) do
+         {:ok, torrent} <- Torrent.file(ns, hash, name, passport(conn), Address.base_url(conn)) do
       conn
       |> secure_headers()
       |> put_resp_content_type("application/x-bittorrent", nil)
@@ -409,22 +412,6 @@ defmodule Kitsunebi.HTTP.Router do
     |> send_resp(200, Bencode.encode(map))
   end
 
-  # Внешний адрес узла: из настройки или из запроса (за обратным прокси — его заголовки Host).
-  defp base_url(conn) do
-    case Application.get_env(:kitsunebi, :public_url) do
-      url when is_binary(url) and url != "" ->
-        String.trim_trailing(url, "/")
-
-      _ ->
-        default_port =
-          (conn.scheme == :https and conn.port == 443) or
-            (conn.scheme == :http and conn.port == 80)
-
-        port = if default_port, do: "", else: ":#{conn.port}"
-        "#{conn.scheme}://#{conn.host}#{port}"
-    end
-  end
-
   defp deny(conn, :expired), do: error(conn, 401, "passport_expired")
   defp deny(conn, :forbidden), do: error(conn, 403, "passport_forbidden")
   defp deny(conn, _), do: error(conn, 401, "passport_invalid")
@@ -462,20 +449,21 @@ defmodule Kitsunebi.HTTP.Router do
     if origin && origin in Application.get_env(:kitsunebi, :cors_origins, []) do
       conn
       |> put_resp_header("access-control-allow-origin", origin)
-      |> put_resp_header("access-control-allow-methods", "GET, HEAD, PUT, POST, OPTIONS")
+      |> put_resp_header(
+        "access-control-allow-methods",
+        "GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS"
+      )
       |> put_resp_header(
         "access-control-allow-headers",
-        "authorization, content-type, kitsunebi-passport, range"
+        "authorization, content-type, kitsunebi-passport, range, upload-complete, upload-offset, upload-length, upload-draft-interop-version"
       )
       |> put_resp_header(
         "access-control-expose-headers",
-        "content-length, content-range, kitsunebi-error, etag"
+        "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit"
       )
       |> put_resp_header("access-control-max-age", "600")
     else
       conn
     end
   end
-
-  defp hex(hash), do: Base.encode16(hash, case: :lower)
 end
