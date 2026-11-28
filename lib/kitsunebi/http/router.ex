@@ -72,19 +72,17 @@ defmodule Kitsunebi.HTTP.Router do
       {:ok, conn, up} ->
         case Store.finish(up) do
           {:ok, info} ->
-            meta =
-              with :skip <- Kitsunebi.Images.process(ns, info.hash, info.mime),
-                   :skip <- Kitsunebi.Video.process(ns, info.hash, info.mime) do
-                stored_meta(ns, info.hash)
-              else
-                {:ok, meta} -> meta
-              end
+            # Разбор уточняет тип и сведения о файле в индексе; ответ — уже по нему.
+            with :skip <- Kitsunebi.Images.process(ns, info.hash, info.mime),
+                 do: Kitsunebi.Video.process(ns, info.hash, info.mime)
+
+            {:ok, stored} = Store.stat(ns, info.hash)
 
             json(conn, 201, %{
               blake3: hex(info.hash),
               size: info.size,
-              mime: info.mime,
-              meta: meta
+              mime: stored.mime,
+              meta: stored.meta
             })
 
           {:error, _} ->
@@ -96,13 +94,6 @@ defmodule Kitsunebi.HTTP.Router do
 
       {:error, conn, _} ->
         error(conn, 400, "upload_failed")
-    end
-  end
-
-  defp stored_meta(ns, hash) do
-    case Store.stat(ns, hash) do
-      {:ok, %{meta: meta}} -> meta
-      :not_found -> %{}
     end
   end
 

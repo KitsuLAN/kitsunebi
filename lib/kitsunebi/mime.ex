@@ -20,6 +20,11 @@ defmodule Kitsunebi.Mime do
   def sniff(<<_::binary-size(4), "ftypavif", _::binary>>), do: "image/avif"
   def sniff(<<_::binary-size(4), "ftypavis", _::binary>>), do: "image/avif"
 
+  # Звук в MP4 (iTunes): M4A, M4B — по главному бренду; без него звук узнаёт `Kitsunebi.Video`.
+  def sniff(<<_::binary-size(4), "ftyp", brand::binary-size(4), _::binary>>)
+      when brand in ["M4A ", "M4B "],
+      do: "audio/mp4"
+
   # HEIF — тоже `ftyp`, но картинка, а не видео: по главному бренду.
   def sniff(<<_::binary-size(4), "ftyp", brand::binary-size(4), _::binary>>)
       when brand in ~w(heic heix heim heis hevc hevx),
