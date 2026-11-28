@@ -2,7 +2,8 @@
 defmodule Kitsunebi.Collector do
   @moduledoc """
   Сборщик раз в час: файлы без ссылок старше суток (Р205) и загрузки, на которые так и не
-  сослались, — прочь; шарды, где живого меньше половины, — в компакцию.
+  сослались, — прочь; копии больших файлов после срока — по правилам удержания (Ш6г,
+  `Kitsunebi.Retention`); шарды, где живого меньше половины, — в компакцию.
   """
 
   use GenServer
@@ -22,10 +23,14 @@ defmodule Kitsunebi.Collector do
   def handle_info(:collect, state) do
     grace = Application.get_env(:kitsunebi, :collect_grace, 86_400)
     collected = Kitsunebi.Store.collect(grace)
+    released = Kitsunebi.Retention.run()
     compacted = Kitsunebi.Store.compact()
 
-    if collected > 0 or compacted != [],
-      do: Logger.info("collected #{collected} files, compacted shards #{inspect(compacted)}")
+    if collected > 0 or released > 0 or compacted != [],
+      do:
+        Logger.info(
+          "collected #{collected} files, released #{released} copies, compacted shards #{inspect(compacted)}"
+        )
 
     schedule()
     {:noreply, state}

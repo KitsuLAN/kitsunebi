@@ -272,6 +272,7 @@ dependencies = [
  "blake3",
  "encoding_rs",
  "fastcdc",
+ "libc",
  "lol_html",
  "rapidhash",
  "rustler",

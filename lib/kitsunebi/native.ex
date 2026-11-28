@@ -48,6 +48,9 @@ defmodule Kitsunebi.Native do
   @doc "Метатеги и `title` страницы для превью (Ш6в): `[{ключ, значение}]`, кодировка — по метке."
   def page_meta(_html, _charset), do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc "Диск с каталогом (Ш6г): `{всего, свободно}` байтов или `nil`."
+  def disk_space(_path), do: :erlang.nif_error(:nif_not_loaded)
+
   def sha1(_data), do: :erlang.nif_error(:nif_not_loaded)
   def sha256(_data), do: :erlang.nif_error(:nif_not_loaded)
 end

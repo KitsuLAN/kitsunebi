@@ -145,4 +145,17 @@ fn page_meta(html: Binary, charset: String) -> Vec<(String, String)> {
     page::meta(html.as_slice(), &charset)
 }
 
+/// Диск с каталогом `path` (Ш6г): `{всего, свободно}` байтов; не прочитать — `nil`.
+#[rustler::nif]
+fn disk_space(path: String) -> Option<(u64, u64)> {
+    let path = std::ffi::CString::new(path).ok()?;
+    // SAFETY: `statvfs` пишет только в переданную структуру; путь — строка C с нулём в конце.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let unit = stat.f_frsize as u64;
+    Some((stat.f_blocks as u64 * unit, stat.f_bavail as u64 * unit))
+}
+
 rustler::init!("Elixir.Kitsunebi.Native");

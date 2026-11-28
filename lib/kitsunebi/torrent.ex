@@ -35,7 +35,13 @@ defmodule Kitsunebi.Torrent do
   Хеши кусков файла `hash` неймспейса с именем `ns`: из индекса, иначе — проходом по файлу. Нет
   файла — `:not_found`.
   """
-  def hashes(ns, hash) do
+  def hashes(ns, hash), do: hashes_in(Index.ns_key(ns), hash)
+
+  @doc """
+  То же по ключу неймспейса. Узел считает хеши и прежде, чем отпустить копию (Ш6г): без них файл
+  после этого не скачать никому.
+  """
+  def hashes_in(ns_key, hash) do
     case Index.query(
            "SELECT piece_length, size, v1, v3, layer, root FROM torrents WHERE hash = ?1",
            [{:blob, hash}]
@@ -44,14 +50,12 @@ defmodule Kitsunebi.Torrent do
         {:ok, %{piece_length: piece_length, size: size, v1: v1, v3: v3, layer: layer, root: root}}
 
       [] ->
-        compute(ns, hash)
+        compute(ns_key, hash)
     end
   end
 
   defp compute(ns, hash) do
-    ns = Index.ns_key(ns)
-
-    with {:ok, %{size: size}} when size > 0 <- Store.stat(ns, hash) do
+    with {:ok, %{size: size, on_node: true}} when size > 0 <- Store.stat(ns, hash) do
       piece_length = piece_length(size)
       hasher = Native.torrent_new(piece_length)
       ns |> Store.stream(hash, 0, size - 1) |> Enum.each(&Native.torrent_update(hasher, &1))
@@ -72,7 +76,7 @@ defmodule Kitsunebi.Torrent do
 
       {:ok, %{piece_length: piece_length, size: size, v1: v1, v3: v3, layer: layer, root: root}}
     else
-      {:ok, _empty} -> :not_found
+      {:ok, _empty_or_released} -> :not_found
       :not_found -> :not_found
     end
   end
@@ -130,9 +134,10 @@ defmodule Kitsunebi.Torrent do
 
   @doc """
   Файл `.torrent`: `announce` — трекер узла, `url-list` — веб-сид (BEP 19), оба по пропуску роя;
-  `piece layers` — у файла больше одного куска.
+  `piece layers` — у файла больше одного куска. Копии на узле нет (Ш6г) — `web_seed?` ложно, веб-сида
+  в файле нет: качать только у раздающих.
   """
-  def file(ns, hash, name, passport, base_url) do
+  def file(ns, hash, name, passport, base_url, web_seed? \\ true) do
     with {:ok, %{info: info}} <- info(ns, hash, name),
          {:ok, %{layer: layer, root: root}} <- hashes(ns, hash) do
       hex = Base.encode16(hash, case: :lower)
@@ -143,13 +148,18 @@ defmodule Kitsunebi.Torrent do
       torrent =
         %{
           "announce" => "#{ns_url}/swarm/#{passport}/announce",
-          # Пропуск — в пути: веб-сид со строкой запроса libtorrent в локальной сети не пустит.
-          "url-list" => ["#{ns_url}/swarm/#{passport}/blob/#{hex}"],
           "created by" => "Kitsunebi",
           "creation date" => System.system_time(:second),
           "info" => {:raw, info}
         }
         |> then(&if(layer == "", do: &1, else: Map.put(&1, "piece layers", %{root => layer})))
+        # Пропуск — в пути: веб-сид со строкой запроса libtorrent в локальной сети не пустит.
+        |> then(
+          &if(web_seed?,
+            do: Map.put(&1, "url-list", ["#{ns_url}/swarm/#{passport}/blob/#{hex}"]),
+            else: &1
+          )
+        )
 
       {:ok, Bencode.encode(torrent)}
     end
@@ -169,6 +179,12 @@ defmodule Kitsunebi.Torrent do
   end
 
   def by_info_hash(_), do: []
+
+  @doc "Рои файла `hash` — по одному на имя, под которым его скачивали (Ш6г: кто раздаёт)."
+  def swarms(hash) do
+    for [v1] <- Index.query("SELECT v1 FROM torrent_infos WHERE hash = ?1", [{:blob, hash}]),
+        do: v1
+  end
 
   @doc "Имя файла в торренте: путь — одно имя, без разделителей и управляющих символов."
   def clean_name(name) when is_binary(name) do

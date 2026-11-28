@@ -4,7 +4,9 @@ defmodule Kitsunebi.Index do
   Метаданные хранилища в SQLite: объекты (файлы) неймспейсов, их манифесты, куски и шарды.
 
   - `objects` — файл неймспейса: BLAKE3 всего содержимого, размер, тип, число ссылок ядра (Р205),
-    когда загружен и когда снята последняя ссылка (для сборщика).
+    когда загружен и когда снята последняя ссылка (для сборщика). У большого файла (Ш6г) — до
+    какого срока держать копию (`hold_until`), сколько закрепов (`pins`) и есть ли копия на узле
+    (`on_node`): отпущенный файл живёт торрентом, его манифест пуст.
   - `object_chunks` — манифест: куски файла по порядку.
   - `chunks` — кусок, один на весь узел (Р214): где лежит в шардах и сколько манифестов любых
     неймспейсов на него ссылается. Неймспейсы делят байты, но не файлы: файл и доступ к нему — по
@@ -24,15 +26,17 @@ defmodule Kitsunebi.Index do
 
   # Версия 1 — куски по неймспейсам. Версия 2 (Р214): куски общие; из копий одного куска остаётся
   # одна, остальные байты — мусор для компакции; ссылки пересчитываются по манифестам. Версия 3 —
-  # торренты (Ш6б), 4 — превью ссылок (Ш6в): новые таблицы, старые не меняются.
-  @version 4
+  # торренты (Ш6б), 4 — превью ссылок (Ш6в): новые таблицы, старые не меняются. 5 — удержание
+  # копий (Ш6г): у `objects` — срок, закрепы и есть ли копия.
+  @version 5
 
   @schema [
     """
     CREATE TABLE IF NOT EXISTS objects (
       ns INTEGER NOT NULL, hash BLOB NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL,
       refs INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, released_at INTEGER,
-      meta TEXT, PRIMARY KEY (ns, hash))
+      meta TEXT, hold_until INTEGER, pins INTEGER NOT NULL DEFAULT 0,
+      on_node INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (ns, hash))
     """,
     """
     CREATE TABLE IF NOT EXISTS object_chunks (
@@ -97,6 +101,29 @@ defmodule Kitsunebi.Index do
   end
 
   defp upgrade(conn) do
+    :ok = shared_chunks(conn)
+    :ok = retention(conn)
+  end
+
+  # Версия 5: столбцы удержания у уже существующей таблицы `objects`.
+  defp retention(conn) do
+    with [[version]] when version < 5 <- run(conn, "PRAGMA user_version", []),
+         [_ | _] <- run(conn, "SELECT 1 FROM pragma_table_info('objects')", []),
+         [] <- run(conn, "SELECT 1 FROM pragma_table_info('objects') WHERE name = 'on_node'", []) do
+      for statement <- [
+            "ALTER TABLE objects ADD COLUMN hold_until INTEGER",
+            "ALTER TABLE objects ADD COLUMN pins INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE objects ADD COLUMN on_node INTEGER NOT NULL DEFAULT 1"
+          ],
+          do: :ok = Sqlite3.execute(conn, statement)
+
+      :ok
+    else
+      _ -> :ok
+    end
+  end
+
+  defp shared_chunks(conn) do
     with [[version]] when version < @version <- run(conn, "PRAGMA user_version", []),
          [_ | _] <- run(conn, "SELECT 1 FROM pragma_table_info('chunks') WHERE name = 'ns'", []) do
       for statement <- [
