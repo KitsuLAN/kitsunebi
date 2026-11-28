@@ -421,10 +421,13 @@ defmodule Kitsunebi.HTTP.Router do
   defp announce(conn, ns, token) do
     query = raw_query(conn.query_string)
 
-    with {:ok, _claims} <- Passport.verify(token, "cas:swarm", ns, nil),
+    with {:ok, claims} <- Passport.verify(token, "cas:swarm", ns, nil),
          {:ok, peer} <- announced_peer(conn, query),
          {:ok, swarm} <- swarm_of(ns, query["info_hash"]) do
-      result = Tracker.announce({ns, swarm}, peer)
+      # Чей пропуск — тот человек; без `sub` — каждый клиент сам по себе.
+      result =
+        Tracker.announce({ns, swarm}, Map.put(peer, :person, claims["sub"] || peer.peer_id))
+
       {v4, v6} = Enum.split_with(result.peers, fn {ip, _port} -> tuple_size(ip) == 4 end)
 
       bencoded(conn, %{
