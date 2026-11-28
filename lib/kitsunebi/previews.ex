@@ -9,7 +9,9 @@ defmodule Kitsunebi.Previews do
   - Картинка декодируется и перекодируется в WebP до 1200×630 — чужие байты не отдаются, SVG не
     принимается — и ложится файлом в неймспейс сообщения (Р223): дальше её обрабатывает
     `Kitsunebi.Images`, ссылку ставит ядро.
-  - Кеш по адресу: карточка — сутки, «превью нет» — час (как у Chatto). Картинка из кеша в другом
+  - Кеш по адресу: карточка — сутки, «превью нет» — час (как у Chatto). Сбой, который пройдёт сам
+    (сайт не ответил, `5xx`, `429` — просит подождать), — пять минут: иначе один отказ сайта прятал
+    бы превью на час. Причина — в журнал, без адреса. Картинка из кеша в другом
     неймспейсе — копией объекта на тех же кусках (`Kitsunebi.Store.copy/3`), без повторной загрузки.
   - Длинное обрезается, а не отменяет превью: заголовок — 256 знаков, описание — 400, сайт — 100.
   """
@@ -17,10 +19,13 @@ defmodule Kitsunebi.Previews do
   alias Kitsunebi.{Index, Mime, Native, Outbound, Store}
   alias Vix.Vips.{Image, Operation}
 
+  require Logger
+
   @fetch_bytes 5 * 1024 * 1024
   @html_bytes 2 * 1024 * 1024
   @success_ttl 86_400
   @failure_ttl 3_600
+  @retry_ttl 300
   @max_title 256
   @max_description 400
   @max_site 100
@@ -53,7 +58,11 @@ defmodule Kitsunebi.Previews do
   end
 
   defp remember(url, result, ttl) do
-    json = if result == :none, do: "none", else: Jason.encode!(result)
+    json =
+      case result do
+        :none -> "none"
+        {:ok, card} -> Jason.encode!(card)
+      end
 
     Index.query(
       "INSERT OR REPLACE INTO previews (url, result, expires_at) VALUES (?1, ?2, ?3)",
@@ -62,14 +71,12 @@ defmodule Kitsunebi.Previews do
   end
 
   defp fetch_and_cache(ns, url) do
-    case build(ns, url) do
-      {:ok, card} ->
-        remember(url, card, @success_ttl)
-        {:ok, reply(ns, card)}
+    {result, ttl} = build(ns, url)
+    remember(url, result, ttl)
 
-      :none ->
-        remember(url, :none, @failure_ttl)
-        :none
+    case result do
+      {:ok, card} -> {:ok, reply(ns, card)}
+      :none -> :none
     end
   end
 
@@ -107,15 +114,21 @@ defmodule Kitsunebi.Previews do
 
   # --- Загрузка и разбор ---
 
+  # Результат и сколько его помнить.
   defp build(ns, url) do
     case Outbound.get(url, max_bytes: @fetch_bytes, accept: @accept) do
       {:ok, %{body: body, content_type: content_type, url: final}} ->
         cond do
           Mime.sniff(body) in @pictures ->
-            with {:ok, hex} <- store_image(ns, body),
-                 do:
-                   {:ok,
-                    %{"type" => "image", "url" => url, "image" => %{"blake3" => hex, "ns" => ns}}}
+            case store_image(ns, body) do
+              {:ok, hex} ->
+                {{:ok,
+                  %{"type" => "image", "url" => url, "image" => %{"blake3" => hex, "ns" => ns}}},
+                 @success_ttl}
+
+              :none ->
+                {:none, @failure_ttl}
+            end
 
           html?(content_type, body) ->
             page(
@@ -127,11 +140,21 @@ defmodule Kitsunebi.Previews do
             )
 
           true ->
-            :none
+            {:none, @failure_ttl}
         end
 
-      {:error, _} ->
-        :none
+      {:error, reason} ->
+        {:none, if(fetch_failed(reason), do: @retry_ttl, else: @failure_ttl)}
+    end
+  end
+
+  # Пройдёт ли сбой сам: сайт не ответил, перегружен или просит подождать.
+  defp fetch_failed(reason) do
+    Logger.info("превью: загрузка не удалась — #{inspect(reason)}")
+
+    case reason do
+      {:status, status} -> status >= 500 or status in [408, 425, 429]
+      _ -> reason in [:timeout, :failed, :unresolved]
     end
   end
 
@@ -165,28 +188,31 @@ defmodule Kitsunebi.Previews do
         "twitter:image:src"
       ])
 
-    image =
+    # Картинка не загрузилась из-за сбоя, что пройдёт сам, — карточку помнить недолго.
+    {image, ttl} =
       with url when is_binary(url) <- image_url && absolute(final, image_url),
            {:ok, %{body: bytes}} <- Outbound.get(url, max_bytes: @fetch_bytes, accept: "image/*"),
            {:ok, hex} <- store_image(ns, bytes) do
-        %{"blake3" => hex, "ns" => ns}
+        {%{"blake3" => hex, "ns" => ns}, @success_ttl}
       else
-        _ -> nil
+        {:error, reason} -> {nil, if(fetch_failed(reason), do: @retry_ttl, else: @success_ttl)}
+        _ -> {nil, @success_ttl}
       end
 
     if title == nil and description == nil and image == nil do
-      :none
+      {:none, min(ttl, @failure_ttl)}
     else
-      {:ok,
-       %{
-         "type" => kind(tags),
-         "url" => url,
-         "title" => cut(title, @max_title),
-         "description" => cut(description, @max_description),
-         "site_name" => cut(tag.(["og:site_name", "application-name"]) || host(final), @max_site),
-         "color" => color(tag.(["theme-color"])),
-         "image" => image
-       }}
+      {{:ok,
+        %{
+          "type" => kind(tags),
+          "url" => url,
+          "title" => cut(title, @max_title),
+          "description" => cut(description, @max_description),
+          "site_name" =>
+            cut(tag.(["og:site_name", "application-name"]) || host(final), @max_site),
+          "color" => color(tag.(["theme-color"])),
+          "image" => image
+        }}, ttl}
     end
   end
 
