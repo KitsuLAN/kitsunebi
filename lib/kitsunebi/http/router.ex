@@ -317,13 +317,15 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   # Браузерный клиент KitsuLAN грузит и читает с другого источника: только разрешённые инстансы.
+  # `Vary: Origin` — на любом ответе: иначе ответ `<img>` (без Origin и CORS) из кеша браузера
+  # достаётся `fetch` того же адреса, и тот падает на CORS.
   defp cors(conn, _opts) do
     origin = List.first(get_req_header(conn, "origin"))
+    conn = put_resp_header(conn, "vary", "origin")
 
     if origin && origin in Application.get_env(:kitsunebi, :cors_origins, []) do
       conn
       |> put_resp_header("access-control-allow-origin", origin)
-      |> put_resp_header("vary", "origin")
       |> put_resp_header("access-control-allow-methods", "GET, HEAD, PUT, POST, OPTIONS")
       |> put_resp_header(
         "access-control-allow-headers",
