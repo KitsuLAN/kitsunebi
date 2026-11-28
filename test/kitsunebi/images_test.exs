@@ -49,7 +49,7 @@ defmodule Kitsunebi.ImagesTest do
   test "an uploaded picture gets its size, a ThumbHash and a WebP preview", ctx do
     %{"mime" => "image/png", "meta" => meta} = put(ctx, picture(".png"))
 
-    assert %{"width" => 1200, "height" => 800, "preview_width" => 400, "preview_height" => 267} =
+    assert %{"width" => 1200, "height" => 800, "preview_width" => 800, "preview_height" => 533} =
              meta
 
     assert byte_size(Base.decode64!(meta["thumbhash"])) in 10..40
@@ -65,7 +65,39 @@ defmodule Kitsunebi.ImagesTest do
     assert conn.status == 200
     assert get_resp_header(conn, "content-type") == ["image/webp"]
     {:ok, preview} = Image.new_from_buffer(conn.resp_body)
-    assert {Image.width(preview), Image.height(preview)} == {400, 267}
+    assert {Image.width(preview), Image.height(preview)} == {800, 533}
+  end
+
+  test "a size hint the preview covers gets the preview, a larger one or none the original",
+       ctx do
+    %{"blake3" => hex, "meta" => %{"preview" => preview_hex}} = put(ctx, picture(".png"))
+    download = ctx.token.(%{"action" => "cas:download", "resource" => "blake3:" <> hex})
+
+    get = fn query ->
+      Router.call(
+        conn(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}" <> query),
+        Router.init([])
+      )
+    end
+
+    covered = get.("&width=640&height=427&format=webp")
+    assert get_resp_header(covered, "content-type") == ["image/webp"]
+    assert get_resp_header(covered, "etag") == [~s("#{preview_hex}")]
+    assert get.("&width=800").resp_body == covered.resp_body
+
+    for query <- ["", "&width=1024&height=683", "&height=600", "&width=0", "&width=abc"] do
+      conn = get.(query)
+      assert get_resp_header(conn, "content-type") == ["image/png"], query
+      assert get_resp_header(conn, "etag") == [~s("#{hex}")]
+    end
+  end
+
+  test "a size hint on a file without a preview is ignored", ctx do
+    data = "not a picture"
+    %{"blake3" => hex} = put(ctx, data)
+    download = ctx.token.(%{"action" => "cas:download", "resource" => "*"})
+    path = "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}&width=100&height=100"
+    assert Router.call(conn(:get, path), Router.init([])).resp_body == data
   end
 
   test "a small picture is not enlarged; JPEG works too", ctx do

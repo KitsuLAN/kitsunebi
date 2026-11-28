@@ -7,7 +7,8 @@ defmodule Kitsunebi.HTTP.Router do
     `{blake3, size, mime}`.
   - `GET|HEAD /v1/ns/{неймспейс}/blob/{blake3}` — отдача (`cas:download`) с Range. Паспорт — в
     `?passport=`, заголовке `Kitsunebi-Passport` или `Authorization: Bearer`: `<img>` и `<video>`
-    заголовков не шлют.
+    заголовков не шлют. Подсказка размера (Р210) — `?width=&height=`, рамка показа в пикселях
+    устройства: если уменьшенная копия картинки её покрывает, отдаётся копия, иначе оригинал.
   - `POST …/blob/{blake3}/ref` и `…/unref` — ссылки ядра (`cas:ref`, `cas:unref`, Р205) → JSON
     `{size, mime, refs, meta}`.
   - `GET /health` — жив ли узел, без подробностей.
@@ -132,12 +133,44 @@ defmodule Kitsunebi.HTTP.Router do
       ns_key = Index.ns_key(ns)
 
       case Store.stat(ns_key, hash) do
-        {:ok, info} -> send_file_range(conn, ns_key, hash, hex, info)
-        :not_found -> conn |> secure_headers() |> send_resp(404, "")
+        {:ok, info} ->
+          case preview_for(conn, ns_key, info) do
+            {preview, preview_hex, preview_info} ->
+              send_file_range(conn, ns_key, preview, preview_hex, preview_info)
+
+            nil ->
+              send_file_range(conn, ns_key, hash, hex, info)
+          end
+
+        :not_found ->
+          conn |> secure_headers() |> send_resp(404, "")
       end
     else
       :bad_hash -> send_resp(conn, 404, "")
       {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  # Копия по подсказке размера: она есть и покрывает рамку по каждой заданной стороне. Без подсказки
+  # — оригинал: просмотр и скачивание берут его.
+  defp preview_for(conn, ns, info) do
+    conn = fetch_query_params(conn)
+
+    with %{"preview" => preview_hex, "preview_width" => pw, "preview_height" => ph} <- info.meta,
+         {w, h} when w != nil or h != nil <- {dimension(conn, "width"), dimension(conn, "height")},
+         true <- (w == nil or w <= pw) and (h == nil or h <= ph),
+         {:ok, preview} <- parse_hash(preview_hex),
+         {:ok, preview_info} <- Store.stat(ns, preview) do
+      {preview, preview_hex, preview_info}
+    else
+      _ -> nil
+    end
+  end
+
+  defp dimension(conn, key) do
+    case Integer.parse(conn.query_params[key] || "") do
+      {n, ""} when n > 0 -> n
+      _ -> nil
     end
   end
 
