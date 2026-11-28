@@ -20,6 +20,8 @@ defmodule Kitsunebi.HTTP.Router do
   - `GET|HEAD /v1/ns/{неймспейс}/swarm/{пропуск}/blob/{blake3}` — веб-сид (BEP 19): пропуск в пути,
     а не в строке запроса — libtorrent (qBittorrent) не пускает к веб-сиду в локальной сети адреса со
     строкой запроса (защита от SSRF), а KitsuLAN часто живёт в LAN.
+  - `POST /v1/ns/{неймспейс}/previews` — превью ссылки `{url}` для ядра (`cas:preview`, Ш6в): `200` и
+    карточка или `204` — превью нет.
   - `GET /health` — жив ли узел, без подробностей.
 
   Отдача безопасна для браузера (Р129): `nosniff`, `CSP: default-src 'none'; sandbox`, `no-referrer`;
@@ -30,7 +32,7 @@ defmodule Kitsunebi.HTTP.Router do
 
   use Plug.Router
 
-  alias Kitsunebi.{Bencode, Index, Ingest, Mime, Passport, Store, Torrent, Tracker}
+  alias Kitsunebi.{Bencode, Index, Ingest, Mime, Passport, Previews, Store, Torrent, Tracker}
   alias Kitsunebi.HTTP.Address
   alias Kitsunebi.Resumable.HTTP, as: Resumable
 
@@ -92,6 +94,20 @@ defmodule Kitsunebi.HTTP.Router do
 
   head "/v1/ns/:ns/swarm/:passport/blob/:hex" do
     serve(conn, ns, hex, Passport.verify(passport, "cas:swarm", ns, nil))
+  end
+
+  post "/v1/ns/:ns/previews" do
+    with {:ok, _} <- authorize(conn, "cas:preview", ns, nil),
+         {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 16_384),
+         {:ok, %{"url" => url}} when is_binary(url) <- Jason.decode(body) do
+      case Previews.preview(ns, url) do
+        {:ok, card} -> json(conn, 200, card)
+        :none -> send_resp(conn, 204, "")
+      end
+    else
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
   end
 
   post "/v1/ns/:ns/blob/:hex/ref" do

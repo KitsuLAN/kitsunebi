@@ -12,6 +12,7 @@ defmodule Kitsunebi.Index do
   - `shards` — длина шарда, подтверждённая `fsync`: всё дальше неё после сбоя — мусор.
   - `torrents` и `torrent_infos` — хеши кусков торрента файла и его словари `info` по именам (Ш6б):
     по содержимому, не по неймспейсу; уходят вместе с последним объектом с таким содержимым.
+  - `previews` — превью ссылок по адресу (Ш6в): карточка или «превью нет», со сроком.
 
   Ключ неймспейса — rapidhash v3 имени (Р17), в SQLite — знаковое 64-битное. Доступ к индексу —
   через один процесс: записи упорядочены, транзакции короткие.
@@ -23,8 +24,8 @@ defmodule Kitsunebi.Index do
 
   # Версия 1 — куски по неймспейсам. Версия 2 (Р214): куски общие; из копий одного куска остаётся
   # одна, остальные байты — мусор для компакции; ссылки пересчитываются по манифестам. Версия 3 —
-  # торренты (Ш6б): новые таблицы, старые не меняются.
-  @version 3
+  # торренты (Ш6б), 4 — превью ссылок (Ш6в): новые таблицы, старые не меняются.
+  @version 4
 
   @schema [
     """
@@ -56,6 +57,10 @@ defmodule Kitsunebi.Index do
     """,
     "CREATE INDEX IF NOT EXISTS torrent_infos_v1 ON torrent_infos (v1)",
     "CREATE INDEX IF NOT EXISTS torrent_infos_v2 ON torrent_infos (v2_short)",
+    """
+    CREATE TABLE IF NOT EXISTS previews (
+      url TEXT NOT NULL PRIMARY KEY, result TEXT NOT NULL, expires_at INTEGER NOT NULL)
+    """,
     """
     CREATE TABLE IF NOT EXISTS shards (
       id INTEGER PRIMARY KEY, length INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0,

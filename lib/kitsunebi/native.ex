@@ -45,6 +45,9 @@ defmodule Kitsunebi.Native do
   def torrent_info_pow_valid(_info_with_zero_pow, _difficulty, _value),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc "Метатеги и `title` страницы для превью (Ш6в): `[{ключ, значение}]`, кодировка — по метке."
+  def page_meta(_html, _charset), do: :erlang.nif_error(:nif_not_loaded)
+
   def sha1(_data), do: :erlang.nif_error(:nif_not_loaded)
   def sha256(_data), do: :erlang.nif_error(:nif_not_loaded)
 end

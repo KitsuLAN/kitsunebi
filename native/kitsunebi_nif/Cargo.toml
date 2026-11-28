@@ -18,6 +18,9 @@ thumbhash = "0.1"
 sha1 = "0.10"
 sha2 = "0.10"
 sha3 = "0.10"
+# Разбор страниц для превью (Ш6в): потоковый, с ограниченной памятью, кодировки — encoding_rs.
+lol_html = "2"
+encoding_rs = "0.8"
 
 [profile.release]
 # rust-objcopy из rustup без libLLVM падает при снятии отладки — не снимаем.

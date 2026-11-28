@@ -5,6 +5,7 @@
 use rustler::{Binary, Env, NewBinary, ResourceArc};
 use std::sync::Mutex;
 
+mod page;
 mod torrent;
 
 /// Кусок хранения — FastCDC от 16 до 256 КиБ, в среднем 64 КиБ (Р208).
@@ -136,6 +137,12 @@ fn sha1<'a>(env: Env<'a>, data: Binary) -> Binary<'a> {
 #[rustler::nif(schedule = "DirtyCpu")]
 fn sha256<'a>(env: Env<'a>, data: Binary) -> Binary<'a> {
     to_binary(env, &torrent::sha256(data.as_slice()))
+}
+
+/// Метатеги и заголовок страницы для превью (Ш6в): `[{ключ, значение}]`.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn page_meta(html: Binary, charset: String) -> Vec<(String, String)> {
+    page::meta(html.as_slice(), &charset)
 }
 
 rustler::init!("Elixir.Kitsunebi.Native");
