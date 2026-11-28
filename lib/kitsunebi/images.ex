@@ -9,6 +9,7 @@ defmodule Kitsunebi.Images do
 
   Размеры читаются из заголовка без распаковки; картинки больше 100 мегапикселей не обрабатываются —
   защита от «бомб». Копия — без метаданных (EXIF снимает и клиент, Р200), с учётом поворота из EXIF.
+  У анимации (GIF, анимированный WebP) копии нет: неподвижный первый кадр подменил бы её в ленте.
   """
 
   alias Kitsunebi.{Native, Store}
@@ -26,15 +27,13 @@ defmodule Kitsunebi.Images do
     with {:ok, %{meta: meta, size: size}} when meta == %{} <- Store.stat(ns, hash),
          data = ns |> Store.stream(hash, 0, size - 1) |> Enum.join(),
          {:ok, described} <- describe(data),
-         {:ok, preview} <- store(ns, described.preview) do
-      meta = %{
-        "width" => described.width,
-        "height" => described.height,
-        "thumbhash" => Base.encode64(described.thumbhash),
-        "preview" => Base.encode16(preview.hash, case: :lower),
-        "preview_width" => described.preview_width,
-        "preview_height" => described.preview_height
-      }
+         {:ok, preview} <- store_preview(ns, described.preview) do
+      meta =
+        Map.merge(preview, %{
+          "width" => described.width,
+          "height" => described.height,
+          "thumbhash" => Base.encode64(described.thumbhash)
+        })
 
       :ok = Store.put_meta(ns, hash, meta)
       {:ok, meta}
@@ -45,26 +44,38 @@ defmodule Kitsunebi.Images do
 
   def process(_ns, _hash, _mime), do: :skip
 
-  @doc "Размеры, ThumbHash и WebP-копия картинки из байтов."
+  @doc "Размеры, ThumbHash и WebP-копия картинки из байтов; у анимации копия — `nil`."
   def describe(data) do
     with {:ok, image} <- Image.new_from_buffer(data),
          {width, height} = {Image.width(image), Image.height(image)},
          true <- width * height <= @max_pixels or {:error, :too_many_pixels},
-         {:ok, preview} <-
-           Operation.thumbnail_buffer(data, @preview, height: @preview, size: :VIPS_SIZE_DOWN),
-         {:ok, webp} <- Image.write_to_buffer(preview, ".webp[Q=80,strip]"),
+         {:ok, preview} <- preview(data, image),
          {:ok, tiny} <- Operation.thumbnail_buffer(data, @hash_side, height: @hash_side),
          {:ok, rgba} <- rgba(tiny) do
       {:ok,
        %{
          width: width,
          height: height,
-         preview: webp,
-         preview_width: Image.width(preview),
-         preview_height: Image.height(preview),
+         preview: preview,
          thumbhash: Native.thumbhash(Image.width(tiny), Image.height(tiny), rgba)
        }}
     end
+  end
+
+  defp preview(data, image) do
+    if animated?(image) do
+      {:ok, nil}
+    else
+      with {:ok, preview} <-
+             Operation.thumbnail_buffer(data, @preview, height: @preview, size: :VIPS_SIZE_DOWN),
+           {:ok, webp} <- Image.write_to_buffer(preview, ".webp[Q=80,strip]") do
+        {:ok, %{data: webp, width: Image.width(preview), height: Image.height(preview)}}
+      end
+    end
+  end
+
+  defp animated?(image) do
+    match?({:ok, pages} when pages > 1, Image.header_value(image, "n-pages"))
   end
 
   # Пиксели для ThumbHash: sRGB, 8 бит, четыре канала.
@@ -85,8 +96,18 @@ defmodule Kitsunebi.Images do
     end
   end
 
-  defp store(ns, data) do
-    {:ok, up} = Store.feed(Store.upload(ns, byte_size(data)), data)
-    Store.finish(up)
+  defp store_preview(_ns, nil), do: {:ok, %{}}
+
+  defp store_preview(ns, preview) do
+    {:ok, up} = Store.feed(Store.upload(ns, byte_size(preview.data)), preview.data)
+
+    with {:ok, stored} <- Store.finish(up) do
+      {:ok,
+       %{
+         "preview" => Base.encode16(stored.hash, case: :lower),
+         "preview_width" => preview.width,
+         "preview_height" => preview.height
+       }}
+    end
   end
 end
