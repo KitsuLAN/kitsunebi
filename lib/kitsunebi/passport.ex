@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.Passport do
+  @moduledoc """
+  Паспорт — короткоживущее разрешение на действие с файлами одного неймспейса (контракт
+  `docs/contracts/kitsunebi_passport.md` в KitsuLAN). JWT, подпись Ed25519 (`alg` — только `EdDSA`).
+
+  - `iss` — `kitsulan:<hex открытого ключа, 64 символа>`; ключ берётся из самого `iss`, а доверяет
+    узел только подписантам из своего списка (`trusted_issuers`).
+  - `namespace` — имя неймспейса целиком; сверяется с адресом запроса по имени, хеш считается уже от
+    проверенного имени (Р17): граница доступа не зависит от стойкости хеша.
+  - `action` — `cas:upload`, `cas:download`, `cas:ref` или `cas:unref`; `resource` — `*` или
+    `blake3:<hex>`; `max_bytes` — предел загрузки.
+  - `iat` и `exp` обязательны; часы сверяются с допуском. Срок проверяется только в начале запроса:
+    большая загрузка может длиться дольше паспорта.
+  """
+
+  @leeway 30
+
+  @type claims :: %{required(String.t()) => term()}
+
+  @doc """
+  Проверить паспорт для действия `action` над неймспейсом `namespace` и файлом `hash` (32 байта или
+  `nil`). Ошибки: `:invalid` (подпись, формат, подписант), `:expired`, `:forbidden` (не то действие,
+  неймспейс или файл).
+  """
+  def verify(token, action, namespace, hash, now \\ System.system_time(:second))
+
+  def verify(token, action, namespace, hash, now) when is_binary(token) do
+    with {:ok, claims} <- decode(token),
+         :ok <- check_time(claims, now) do
+      check_scope(claims, action, namespace, hash)
+    end
+  end
+
+  def verify(_token, _action, _namespace, _hash, _now), do: {:error, :invalid}
+
+  @doc "Подписать паспорт ключом `private` (32 байта) — для тестов и инструментов."
+  def sign(claims, private) do
+    header = encode(%{"alg" => "EdDSA", "typ" => "JWT"})
+    payload = encode(claims)
+    input = header <> "." <> payload
+    signature = :crypto.sign(:eddsa, :none, input, [private, :ed25519])
+    input <> "." <> Base.url_encode64(signature, padding: false)
+  end
+
+  @doc "`iss` для открытого ключа."
+  def issuer(public), do: "kitsulan:" <> Base.encode16(public, case: :lower)
+
+  defp decode(token) do
+    with [header64, payload64, signature64] <- String.split(token, "."),
+         {:ok, header} <- json(header64),
+         %{"alg" => "EdDSA"} <- header,
+         {:ok, claims} <- json(payload64),
+         {:ok, signature} <- Base.url_decode64(signature64, padding: false),
+         {:ok, public} <- trusted_key(claims["iss"]),
+         true <-
+           :crypto.verify(:eddsa, :none, header64 <> "." <> payload64, signature, [
+             public,
+             :ed25519
+           ]) do
+      {:ok, claims}
+    else
+      _ -> {:error, :invalid}
+    end
+  end
+
+  defp json(part) do
+    with {:ok, raw} <- Base.url_decode64(part, padding: false),
+         {:ok, %{} = map} <- Jason.decode(raw) do
+      {:ok, map}
+    else
+      _ -> :error
+    end
+  end
+
+  defp trusted_key("kitsulan:" <> hex = issuer) do
+    with true <- issuer in Application.get_env(:kitsunebi, :trusted_issuers, []),
+         {:ok, public} when byte_size(public) == 32 <- Base.decode16(hex, case: :lower) do
+      {:ok, public}
+    else
+      _ -> :error
+    end
+  end
+
+  defp trusted_key(_), do: :error
+
+  defp check_time(%{"exp" => exp, "iat" => iat}, now) when is_integer(exp) and is_integer(iat) do
+    cond do
+      iat > now + @leeway -> {:error, :invalid}
+      exp < now - @leeway -> {:error, :expired}
+      true -> :ok
+    end
+  end
+
+  defp check_time(_, _), do: {:error, :invalid}
+
+  defp check_scope(claims, action, namespace, hash) do
+    if claims["action"] == action and claims["namespace"] == namespace and
+         resource?(claims["resource"], action, hash) do
+      {:ok, claims}
+    else
+      {:error, :forbidden}
+    end
+  end
+
+  # Загрузка — без файла: хеш станет известен после неё. Скачивание — весь неймспейс или один файл.
+  # Ссылки — только на свой файл.
+  defp resource?(resource, "cas:upload", _hash), do: resource in [nil, ""]
+  defp resource?("*", "cas:download", _hash), do: true
+
+  defp resource?("blake3:" <> hex, _action, hash) when is_binary(hash),
+    do: hex == Base.encode16(hash, case: :lower)
+
+  defp resource?(_, _, _), do: false
+
+  defp encode(map), do: map |> Jason.encode!() |> Base.url_encode64(padding: false)
+end
