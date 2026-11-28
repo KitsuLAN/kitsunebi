@@ -87,6 +87,20 @@ defmodule Kitsunebi.Tracker do
     %{seeders: seeders, leechers: map_size(people) - seeders}
   end
 
+  @doc """
+  Живые пиры роёв `swarms` во всех неймспейсах (Ш6д): `[%{swarm, ip, port, left, person}]` — кого
+  звать в сбор копии и кого пробовать.
+  """
+  def peers(swarms) do
+    now = System.monotonic_time(:second)
+
+    for swarm <- swarms,
+        {{_, _}, ip, port, left, expires, person} <-
+          :ets.match_object(@table, {{{:_, swarm}, :_}, :_, :_, :_, :_, :_}),
+        expires > now,
+        do: %{swarm: swarm, ip: ip, port: port, left: left, person: person}
+  end
+
   @impl true
   def init(_opts) do
     :ets.new(@table, [

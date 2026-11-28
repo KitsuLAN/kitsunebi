@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.FakePeer do
+  @moduledoc false
+  # Поддельный пир узла: файлы сбора и итог проб — из агента `:fake_peer`, запросы он помнит.
+  use Plug.Router
+
+  plug(:match)
+  plug(Plug.Parsers, parsers: [:json], json_decoder: Jason)
+  plug(:dispatch)
+
+  defp note(entry), do: Agent.update(:fake_peer, &%{&1 | calls: [entry | &1.calls]})
+  defp state, do: Agent.get(:fake_peer, & &1)
+
+  defp authorized?(conn), do: get_req_header(conn, "kitsunebi-peer-token") == ["secret"]
+
+  defp json(conn, body),
+    do: conn |> put_resp_content_type("application/json") |> send_resp(200, Jason.encode!(body))
+
+  defp status_of(hex) do
+    s = state()
+    bytes = Map.fetch!(s.files, hex)
+    done = MapSet.member?(s.done, hex)
+
+    %{
+      progress: if(done, do: 1.0, else: 0.5),
+      done: done,
+      peers: 1,
+      seeds: s.seeds,
+      size: byte_size(bytes)
+    }
+  end
+
+  post "/recall" do
+    true = authorized?(conn)
+    note({:recall, conn.body_params["hash"], conn.body_params["peers"]})
+    json(conn, status_of(conn.body_params["hash"]))
+  end
+
+  get "/recall/:hex" do
+    true = authorized?(conn)
+    json(conn, status_of(hex))
+  end
+
+  get "/recall/:hex/stream" do
+    true = authorized?(conn)
+    ["bytes=" <> spec] = get_req_header(conn, "range")
+    {offset, "-"} = Integer.parse(spec)
+    bytes = Map.fetch!(state().files, hex)
+    rest = binary_part(bytes, offset, byte_size(bytes) - offset)
+    half = div(byte_size(rest), 2)
+    conn = send_chunked(conn, if(offset > 0, do: 206, else: 200))
+    {:ok, conn} = chunk(conn, binary_part(rest, 0, half))
+    {:ok, conn} = chunk(conn, binary_part(rest, half, byte_size(rest) - half))
+    conn
+  end
+
+  delete "/recall/:hex" do
+    true = authorized?(conn)
+    note({:forget, hex})
+    json(conn, %{ok: true})
+  end
+
+  post "/probe" do
+    true = authorized?(conn)
+    note({:probe, conn.body_params["ip"], conn.body_params["port"]})
+    ok = conn.body_params["ip"] in state().reachable
+    json(conn, %{ok: ok, reason: if(ok, do: "piece_verified", else: "unreachable")})
+  end
+end
+
+defmodule Kitsunebi.RecallTest do
+  use ExUnit.Case, async: false
+  import Plug.Test
+  import Plug.Conn
+
+  alias Kitsunebi.{Index, Passport, Probe, Recall, Retention, Store, Torrent, Tracker}
+  alias Kitsunebi.HTTP.Router
+
+  setup do
+    {public, private} = :crypto.generate_key(:eddsa, :ed25519)
+    issuer = Passport.issuer(public)
+    Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
+
+    {:ok, _} =
+      Agent.start_link(
+        fn -> %{calls: [], files: %{}, done: MapSet.new(), seeds: 1, reachable: []} end,
+        name: :fake_peer
+      )
+
+    {:ok, server} = Bandit.start_link(plug: Kitsunebi.FakePeer, port: 0, startup_log: false)
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+
+    recall_dir =
+      Path.join(System.tmp_dir!(), "kitsunebi-recall-#{System.unique_integer([:positive])}")
+
+    for {key, value} <- [
+          peer_url: "http://127.0.0.1:#{port}",
+          peer_token: "secret",
+          peer_address: "127.0.0.9:6881",
+          recall_dir: recall_dir
+        ],
+        do: Application.put_env(:kitsunebi, key, value)
+
+    on_exit(fn ->
+      for key <- [:peer_url, :peer_token, :peer_address, :recall_dir],
+          do: Application.delete_env(:kitsunebi, key)
+
+      File.rm_rf(recall_dir)
+    end)
+
+    tag = System.unique_integer([:positive])
+    now = System.system_time(:second)
+
+    sign = fn ns, claims ->
+      %{"iss" => issuer, "sub" => "core", "namespace" => ns, "iat" => now, "exp" => now + 3600}
+      |> Map.merge(claims)
+      |> Passport.sign(private)
+    end
+
+    %{
+      ns: "kitsulan:guild:#{tag}",
+      other: "kitsulan:direct:#{tag}",
+      sign: sign,
+      now: now,
+      recall_dir: recall_dir
+    }
+  end
+
+  defp call(method, path, headers \\ [], body \\ "") do
+    Enum.reduce(headers, conn(method, path, body), fn {k, v}, conn ->
+      put_req_header(conn, k, v)
+    end)
+    |> Router.call(Router.init([]))
+  end
+
+  # Большой файл после срока, скачанный торрентом под именем `file.bin`, копию которого узел отпустил.
+  defp released(ctx, ns, bytes) do
+    token = ctx.sign.(ns, %{"action" => "cas:upload", "max_bytes" => byte_size(bytes)})
+    up = call(:put, "/v1/ns/#{ns}/blob", [{"authorization", "Bearer " <> token}], bytes)
+    hex = Jason.decode!(up.resp_body)["blake3"]
+    hash = Base.decode16!(hex, case: :lower)
+    ns_key = Index.ns_key(ns)
+    {:ok, _} = Store.ref(ns_key, hash)
+    {:ok, _} = Store.hold(ns_key, hash, {:until, ctx.now - 10})
+    {:ok, %{v1: swarm}} = Torrent.info(ns, hash, "file.bin")
+    :ok = Store.release_copy(hash)
+    Agent.update(:fake_peer, &%{&1 | files: Map.put(&1.files, hex, bytes)})
+    {hex, hash, swarm}
+  end
+
+  defp seed(ns, swarm, n, left \\ 0) do
+    Tracker.announce({ns, swarm}, %{
+      peer_id: String.pad_leading("s#{n}", 20, "p"),
+      person: "person-#{n}",
+      ip: {127, 0, 0, n},
+      port: 6881,
+      left: left,
+      event: nil,
+      numwant: nil
+    })
+  end
+
+  defp download(ctx, ns, hex, headers \\ []) do
+    pass = ctx.sign.(ns, %{"action" => "cas:download", "resource" => "*"})
+    call(:get, "/v1/ns/#{ns}/blob/#{hex}?passport=#{pass}", headers)
+  end
+
+  defp on_node?(ns, hash), do: match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ns), hash))
+
+  defp eventually(fun, tries \\ 50) do
+    cond do
+      fun.() -> true
+      tries == 0 -> false
+      true -> Process.sleep(100) && eventually(fun, tries - 1)
+    end
+  end
+
+  test "a released copy streams from the swarm, then lies on the node again, kept a day", ctx do
+    bytes = :crypto.strong_rand_bytes(600_000)
+    {hex, hash, swarm} = released(ctx, ctx.ns, bytes)
+    seed(ctx.ns, swarm, 1)
+
+    streamed = download(ctx, ctx.ns, hex)
+    assert {streamed.status, streamed.resp_body} == {200, bytes}
+
+    assert [{:recall, ^hex, [["127.0.0.1", 6881]]} | _] =
+             Enum.reverse(Agent.get(:fake_peer, & &1.calls))
+
+    ranged = download(ctx, ctx.ns, hex, [{"range", "bytes=1000-"}])
+
+    assert {ranged.status, ranged.resp_body} ==
+             {206, binary_part(bytes, 1000, byte_size(bytes) - 1000)}
+
+    assert get_resp_header(ranged, "content-range") == ["bytes 1000-599999/600000"]
+
+    # Пока идёт сбор, раздающие получают адрес пира узла, а анонсы — чаще.
+    pass = ctx.sign.(ctx.ns, %{"action" => "cas:swarm", "resource" => "*"})
+    assert Recall.active_swarm?(swarm)
+    assert %{progress: 0.5} = Recall.progress(hash)
+
+    # Пир собрал файл — узел кладёт его к себе и держит сутки (Р243).
+    path = Path.join([ctx.recall_dir, hex, "file.bin"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, bytes)
+    Agent.update(:fake_peer, &%{&1 | done: MapSet.put(&1.done, hex)})
+    assert eventually(fn -> on_node?(ctx.ns, hash) end)
+    {:ok, info} = Store.stat(Index.ns_key(ctx.ns), hash)
+    assert info.hold_until >= ctx.now + 86_000
+    assert eventually(fn -> {:forget, hex} in Agent.get(:fake_peer, & &1.calls) end)
+    refute Recall.active_swarm?(swarm)
+
+    again = download(ctx, ctx.ns, hex)
+    assert {again.status, again.resp_body} == {200, bytes}
+    _ = pass
+  end
+
+  test "the tracker gives the node's peer address and a shorter interval while a copy is gathered",
+       ctx do
+    {hex, hash, swarm} = released(ctx, ctx.ns, :crypto.strong_rand_bytes(300_000))
+    seed(ctx.ns, swarm, 2)
+    assert {:stream, _} = Recall.serve(hash)
+
+    pass = ctx.sign.(ctx.ns, %{"action" => "cas:swarm", "resource" => "*"})
+    {:ok, %{v1: v1}} = Torrent.info(ctx.ns, hash, "file.bin")
+
+    query =
+      URI.encode_query(%{
+        "info_hash" => v1,
+        "peer_id" => String.duplicate("x", 20),
+        "port" => "7000",
+        "left" => "0"
+      })
+
+    reply = call(:get, "/v1/ns/#{ctx.ns}/swarm/#{pass}/announce?#{query}")
+    {:ok, decoded} = Kitsunebi.Bencode.decode(reply.resp_body)
+    assert decoded["interval"] == 600
+    assert binary_part(decoded["peers"], 0, 6) == <<127, 0, 0, 9, 6881::16>>
+    _ = hex
+  end
+
+  test "without seeders a download waits with 503; without the node's peer it is gone", ctx do
+    {hex, _hash, _swarm} = released(ctx, ctx.ns, :crypto.strong_rand_bytes(300_000))
+    Agent.update(:fake_peer, &%{&1 | seeds: 0})
+
+    waiting = download(ctx, ctx.ns, hex)
+    assert waiting.status == 503
+    assert get_resp_header(waiting, "retry-after") == ["600"]
+    assert get_resp_header(waiting, "kitsunebi-error") == ["waiting_for_seeders"]
+
+    Application.delete_env(:kitsunebi, :peer_url)
+    gone = download(ctx, ctx.ns, hex)
+    assert {gone.status, get_resp_header(gone, "kitsunebi-error")} == {410, ["swarm_only"]}
+  end
+
+  test "probes: only people the node's peer reached count, each once a day", ctx do
+    bytes = :crypto.strong_rand_bytes(300_000)
+    token = ctx.sign.(ctx.ns, %{"action" => "cas:upload", "max_bytes" => byte_size(bytes)})
+    up = call(:put, "/v1/ns/#{ctx.ns}/blob", [{"authorization", "Bearer " <> token}], bytes)
+    hash = up.resp_body |> Jason.decode!() |> Map.fetch!("blake3") |> Base.decode16!(case: :lower)
+    ns_key = Index.ns_key(ctx.ns)
+    {:ok, _} = Store.ref(ns_key, hash)
+    {:ok, _} = Store.hold(ns_key, hash, {:until, ctx.now - 10})
+    {:ok, %{v1: swarm}} = Torrent.info(ctx.ns, hash, "file.bin")
+
+    for n <- 1..3, do: seed(ctx.ns, swarm, n)
+    seed(ctx.ns, swarm, 4, 1000)
+    Agent.update(:fake_peer, &%{&1 | reachable: ["127.0.0.1", "127.0.0.2"]})
+
+    assert Probe.run([hash]) == 3
+    assert Probe.healthy_people(hash) == 2
+
+    # Качающих не пробуют; повтор в те же сутки — тоже нет.
+    assert Probe.run([hash]) == 0
+    probed = for {:probe, ip, _} <- Agent.get(:fake_peer, & &1.calls), do: ip
+    assert Enum.sort(probed) == ["127.0.0.1", "127.0.0.2", "127.0.0.3"]
+
+    Retention.run()
+    refute on_node?(ctx.ns, hash)
+  end
+
+  test "a gathered file that is not the right content does not come back", ctx do
+    {hex, hash, _swarm} = released(ctx, ctx.ns, :crypto.strong_rand_bytes(300_000))
+    path = Path.join([ctx.recall_dir, hex, "wrong.bin"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, :crypto.strong_rand_bytes(300_000))
+    assert {:error, :mismatch} = Store.restore(hash, path)
+    refute on_node?(ctx.ns, hash)
+  end
+end

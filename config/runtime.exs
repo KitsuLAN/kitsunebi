@@ -32,6 +32,18 @@ for {env, key} <- [
   end
 end
 
+# Пир узла (Ш6д): адрес его API во внутренней сети, общий токен, адрес пира для раздающих (`ip:порт`
+# или `имя:порт`, Р244) и каталог, куда он собирает файлы (общий том).
+for {env, key} <- [
+      {"KITSUNEBI_PEER_URL", :peer_url},
+      {"KITSUNEBI_PEER_TOKEN", :peer_token},
+      {"KITSUNEBI_PEER_ADDRESS", :peer_address},
+      {"KITSUNEBI_RECALL_DIR", :recall_dir}
+    ],
+    value = System.get_env(env),
+    value not in [nil, ""],
+    do: config(:kitsunebi, [{key, value}])
+
 # Внешний адрес узла для `.torrent` (трекер и веб-сид); без него — адрес из запроса.
 if url = System.get_env("KITSUNEBI_PUBLIC_URL"), do: config(:kitsunebi, public_url: url)
 

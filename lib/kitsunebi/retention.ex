@@ -5,8 +5,9 @@ defmodule Kitsunebi.Retention do
   (`Kitsunebi.Store.hold/3`); узел решает, когда отпустить копию.
 
   - До срока и с закрепом копия держится всегда — это гарантия.
-  - После срока копия отпускается, когда рой здоров: файл раздают не меньше `healthy_seeders`
-    пиров (по трекеру узла).
+  - После срока копия отпускается, когда рой здоров: не меньше `healthy_seeders` разных людей прошли
+    пробу куска за последние сутки (Ш6д, Р235, `Kitsunebi.Probe`). Без пира узла проб нет — и рой
+    здоровым не считается.
   - Узлу нужно место — бюджет (`max_bytes`) превышен или новая загрузка в него не входит: копии после
     срока отпускаются по очереди — сначала со здоровым роем, потом самые старые.
   - Нет ни того, ни другого — копия остаётся: без нужды файл не теряется.
@@ -18,7 +19,7 @@ defmodule Kitsunebi.Retention do
   на узле: после отпуска их место освобождает компакция.
   """
 
-  alias Kitsunebi.{Native, Store, Torrent, Tracker}
+  alias Kitsunebi.{Native, Probe, Recall, Store, Torrent, Tracker}
 
   require Logger
 
@@ -49,6 +50,7 @@ defmodule Kitsunebi.Retention do
   """
   def run(now \\ System.system_time(:second)) do
     prepare(now)
+    Probe.run(Enum.map(Store.releasable(now), & &1.hash), now)
     {healthy, rest} = now |> candidates() |> Enum.split_with(& &1.healthy)
     released = Enum.count(healthy, &release/1)
     released + free(rest, over_budget(0))
@@ -77,9 +79,13 @@ defmodule Kitsunebi.Retention do
     end
   end
 
-  @doc "Состояние роя файла для клиента: есть ли копия на узле, сколько раздают и качают."
+  @doc """
+  Состояние роя файла для клиента: есть ли копия на узле, сколько раздают и качают, ход сбора из роя
+  (Ш6д) — `recall` с `progress` или `nil`.
+  """
   def swarm_status(hash, info) do
-    Map.merge(%{on_node: info.on_node}, Tracker.counts(Torrent.swarms(hash)))
+    %{on_node: info.on_node, recall: Recall.progress(hash)}
+    |> Map.merge(Tracker.counts(Torrent.swarms(hash)))
   end
 
   # Хеши торрента — до отпуска: копия без них ушла бы безвозвратно.
@@ -97,8 +103,7 @@ defmodule Kitsunebi.Retention do
     healthy = healthy_seeders()
 
     for candidate <- Store.releasable(now) do
-      seeders = Tracker.counts(Torrent.swarms(candidate.hash)).seeders
-      Map.put(candidate, :healthy, seeders >= healthy)
+      Map.put(candidate, :healthy, Probe.healthy_people(candidate.hash, now) >= healthy)
     end
   end
 
