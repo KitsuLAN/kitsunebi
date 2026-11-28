@@ -19,6 +19,19 @@ Kitsunebi (狐火, «лисьи огни») — хранилище и разда
 - **Картинки** (libvips через Vix): размеры, заглушка ThumbHash и уменьшенная копия WebP до 400×400
   — отдельным файлом; ссылки на копию идут вместе с оригиналом.
 
+## Запуск
+
+```sh
+docker build -t kitsunebi .
+docker run -p 4200:4200 -v kitsunebi:/data \
+  -e KITSUNEBI_TRUSTED_ISSUERS=kitsulan:<hex открытого ключа инстанса> \
+  -e KITSUNEBI_CORS_ORIGINS=https://chat.example \
+  kitsunebi
+```
+
+Подписантов можно брать и из файла (`KITSUNEBI_TRUSTED_ISSUERS_FILE`, по строке на подписанта): так
+его заполняет ядро KitsuLAN в Compose. Порт — `KITSUNEBI_PORT` (4200), данные — `KITSUNEBI_DATA_DIR`.
+
 ## Разработка
 
 ```sh

@@ -1,0 +1,43 @@
+# Образ узла Kitsunebi: Elixir/OTP и NIF на Rust (BLAKE3, FastCDC, ThumbHash).
+# Libvips для картинок приходит готовым вместе с Vix.
+#
+#   docker build -t kitsunebi .
+#   docker run -p 4200:4200 -e KITSUNEBI_TRUSTED_ISSUERS=kitsulan:<hex> -v kitsunebi:/data kitsunebi
+
+ARG ELIXIR_VERSION=1.20.5
+ARG OTP_VERSION=29.1.2
+ARG DEBIAN_VERSION=trixie-20261123-slim
+
+FROM docker.io/hexpm/elixir:${ELIXIR_VERSION}-erlang-${OTP_VERSION}-debian-${DEBIAN_VERSION} AS builder
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends build-essential git curl ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}" MIX_ENV=prod
+
+WORKDIR /src
+RUN mix local.hex --force && mix local.rebar --force
+COPY mix.exs mix.lock ./
+RUN mix deps.get --only prod
+COPY config config
+RUN mix deps.compile
+COPY native native
+COPY lib lib
+RUN mix compile && mix release
+
+FROM docker.io/debian:${DEBIAN_VERSION}
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends libstdc++6 openssl libncurses6 locales ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && sed -i '/en_US.UTF-8/s/^# //g' /etc/locale.gen && locale-gen
+ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 KITSUNEBI_DATA_DIR=/data
+
+WORKDIR /app
+RUN useradd --system --home /app kitsunebi && mkdir -p /data && chown kitsunebi /data
+COPY --from=builder --chown=kitsunebi /src/_build/prod/rel/kitsunebi ./
+USER kitsunebi
+VOLUME /data
+EXPOSE 4200
+CMD ["/app/bin/kitsunebi", "start"]

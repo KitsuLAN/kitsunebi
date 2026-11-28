@@ -7,7 +7,8 @@ defmodule Kitsunebi.MixProject do
       version: "0.1.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
-      deps: deps()
+      deps: deps(),
+      releases: [kitsunebi: [include_executables_for: [:unix]]]
     ]
   end
 

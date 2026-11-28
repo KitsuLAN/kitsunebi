@@ -74,7 +74,7 @@ defmodule Kitsunebi.Passport do
   end
 
   defp trusted_key("kitsulan:" <> hex = issuer) do
-    with true <- issuer in Application.get_env(:kitsunebi, :trusted_issuers, []),
+    with true <- issuer in trusted_issuers(),
          {:ok, public} when byte_size(public) == 32 <- Base.decode16(hex, case: :lower) do
       {:ok, public}
     else
@@ -114,4 +114,33 @@ defmodule Kitsunebi.Passport do
   defp resource?(_, _, _), do: false
 
   defp encode(map), do: map |> Jason.encode!() |> Base.url_encode64(padding: false)
+
+  # Подписанты — из настроек и из файла (`trusted_issuers_file`, по строке на подписанта):
+  # ядро KitsuLAN пишет туда свой `iss` при запуске, файл перечитывается, когда меняется.
+  defp trusted_issuers do
+    configured = Application.get_env(:kitsunebi, :trusted_issuers, [])
+
+    case Application.get_env(:kitsunebi, :trusted_issuers_file) do
+      nil -> configured
+      path -> configured ++ issuers_from(path)
+    end
+  end
+
+  defp issuers_from(path) do
+    case File.stat(path, time: :posix) do
+      {:ok, %{mtime: mtime}} ->
+        case :persistent_term.get({__MODULE__, path}, nil) do
+          {^mtime, issuers} ->
+            issuers
+
+          _ ->
+            issuers = path |> File.read!() |> String.split(~r/\s+/, trim: true)
+            :persistent_term.put({__MODULE__, path}, {mtime, issuers})
+            issuers
+        end
+
+      {:error, _} ->
+        []
+    end
+  end
 end
