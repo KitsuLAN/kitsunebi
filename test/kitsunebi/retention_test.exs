@@ -62,13 +62,14 @@ defmodule Kitsunebi.RetentionTest do
 
   defp swarm_pass(ctx, ns), do: ctx.sign.(ns, %{"action" => "cas:swarm", "resource" => "*"})
 
-  # Пиры, которые раздают файл под его именем в неймспейсе `ns`.
-  defp seeders(ns, hash, count) do
+  # Люди, которые раздают файл под его именем в неймспейсе `ns`, — по клиенту на человека.
+  defp seeders(ns, hash, count, person \\ nil) do
     {:ok, %{v1: swarm}} = Torrent.info(ns, hash, "file.bin")
 
     for n <- 1..count//1 do
       Tracker.announce({ns, swarm}, %{
         peer_id: String.pad_leading("#{n}", 20, "p"),
+        person: person || "person-#{n}",
         ip: {127, 0, 0, n},
         port: 6881,
         left: 0,
@@ -121,6 +122,14 @@ defmodule Kitsunebi.RetentionTest do
     assert on_node?(ctx.ns, hash)
     back = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}")
     assert {back.status, back.resp_body} == {200, bytes}
+  end
+
+  test "two clients of one person are one seeder: the copy stays", ctx do
+    {_, hash} = held(ctx, ctx.ns, data(300_000), ctx.now - 10)
+    seeders(ctx.ns, hash, 3, "same-person")
+    assert Tracker.counts(Torrent.swarms(hash)) == %{seeders: 1, leechers: 0}
+    Retention.run()
+    assert on_node?(ctx.ns, hash)
   end
 
   test "within the term or pinned the copy stays even with a healthy swarm", ctx do

@@ -21,9 +21,13 @@ defmodule Kitsunebi.Tracker do
   @doc "Интервал анонса, секунды."
   def interval, do: Application.get_env(:kitsunebi, :announce_interval, 1800)
 
-  @typedoc "Анонс пира: адрес — откуда пришёл запрос, `left` — сколько ему осталось скачать."
+  @typedoc """
+  Анонс пира: адрес — откуда пришёл запрос, `left` — сколько ему осталось скачать, `person` — чей
+  пропуск в рой (`sub`): раздающие считаются по людям, а не по клиентам (Ш6г).
+  """
   @type announce :: %{
           peer_id: binary(),
+          person: String.t(),
           ip: :inet.ip_address(),
           port: 1..65_535,
           left: non_neg_integer(),
@@ -39,14 +43,16 @@ defmodule Kitsunebi.Tracker do
     if peer.event == "stopped" do
       :ets.delete(@table, key)
     else
-      :ets.insert(@table, {key, peer.ip, peer.port, peer.left, now + 2 * interval()})
+      :ets.insert(@table, {key, peer.ip, peer.port, peer.left, now + 2 * interval(), peer.person})
     end
 
     peers =
-      :ets.match_object(@table, {{swarm, :_}, :_, :_, :_, :_})
-      |> Enum.filter(fn {{_, id}, _, _, _, expires} -> id != peer.peer_id and expires > now end)
+      :ets.match_object(@table, {{swarm, :_}, :_, :_, :_, :_, :_})
+      |> Enum.filter(fn {{_, id}, _, _, _, expires, _} ->
+        id != peer.peer_id and expires > now
+      end)
 
-    {seeders, leechers} = Enum.split_with(peers, fn {_, _, _, left, _} -> left == 0 end)
+    {seeders, leechers} = Enum.split_with(peers, fn {_, _, _, left, _, _} -> left == 0 end)
     wanted = min(peer.numwant || @default_numwant, @max_numwant)
 
     %{
@@ -54,30 +60,31 @@ defmodule Kitsunebi.Tracker do
         peers
         |> Enum.shuffle()
         |> Enum.take(wanted)
-        |> Enum.map(fn {_, ip, port, _, _} -> {ip, port} end),
+        |> Enum.map(fn {_, ip, port, _, _, _} -> {ip, port} end),
       complete: length(seeders),
       incomplete: length(leechers)
     }
   end
 
   @doc """
-  Сколько раздают и качают в роях `swarms` во всех неймспейсах (Ш6г): `%{seeders, leechers}`. Пир
-  гибрида один на два хеша, рой — один; пир в нескольких роях одного файла считается один раз.
+  Сколько людей раздают и качают в роях `swarms` во всех неймспейсах (Ш6г): `%{seeders, leechers}`.
+  Считаются люди (`sub` пропуска), а не клиенты: два клиента одного человека — одна копия, а не
+  здоровый рой. Раздаёт хоть одним клиентом — раздающий.
   """
   def counts(swarms) do
     now = System.monotonic_time(:second)
 
-    peers =
+    people =
       for swarm <- swarms,
-          {{_, id}, _, _, left, expires} <-
-            :ets.match_object(@table, {{{:_, swarm}, :_}, :_, :_, :_, :_}),
+          {_, _, _, left, expires, person} <-
+            :ets.match_object(@table, {{{:_, swarm}, :_}, :_, :_, :_, :_, :_}),
           expires > now,
           reduce: %{} do
-        acc -> Map.update(acc, id, left, &min(&1, left))
+        acc -> Map.update(acc, person, left, &min(&1, left))
       end
 
-    seeders = Enum.count(peers, fn {_, left} -> left == 0 end)
-    %{seeders: seeders, leechers: map_size(peers) - seeders}
+    seeders = Enum.count(people, fn {_, left} -> left == 0 end)
+    %{seeders: seeders, leechers: map_size(people) - seeders}
   end
 
   @impl true
@@ -97,7 +104,7 @@ defmodule Kitsunebi.Tracker do
   @impl true
   def handle_info(:sweep, state) do
     now = System.monotonic_time(:second)
-    :ets.select_delete(@table, [{{:_, :_, :_, :_, :"$1"}, [{:"=<", :"$1", now}], [true]}])
+    :ets.select_delete(@table, [{{:_, :_, :_, :_, :"$1", :_}, [{:"=<", :"$1", now}], [true]}])
     Process.send_after(self(), :sweep, @sweep_ms)
     {:noreply, state}
   end
