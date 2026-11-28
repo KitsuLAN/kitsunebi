@@ -23,6 +23,7 @@ import json
 import os
 import random
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -120,6 +121,9 @@ def forget(hexhash):
         job = recalls.pop(hexhash, None)
     if job is not None:
         session.remove_torrent(job["handle"], lt.session.delete_files)
+        # libtorrent удаляет файл сам, но не каталог сбора: убрать его, когда тот закончит.
+        directory = os.path.join(DIR, hexhash)
+        threading.Timer(5, shutil.rmtree, args=(directory,), kwargs={"ignore_errors": True}).start()
 
 
 def stream(handler, hexhash, offset):
