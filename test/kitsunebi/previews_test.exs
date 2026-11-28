@@ -62,6 +62,14 @@ defmodule Kitsunebi.PreviewsSite do
     conn |> put_resp_content_type("image/png") |> send_resp(200, picture(1600, 900))
   end
 
+  get "/busy" do
+    send_resp(conn, 503, "")
+  end
+
+  get "/gone" do
+    send_resp(conn, 404, "")
+  end
+
   get "/moved" do
     conn |> put_resp_header("location", "/page") |> send_resp(302, "")
   end
@@ -155,6 +163,21 @@ defmodule Kitsunebi.PreviewsTest do
 
     assert {:ok, %{"title" => "t", "image" => nil}} =
              Previews.preview(ctx.ns, "#{ctx.site}/svg-image?#{ctx.tag}")
+  end
+
+  test "a failure that passes by itself is remembered for minutes, a real \"no\" for an hour",
+       ctx do
+    expires = fn url ->
+      [[at]] = Index.query("SELECT expires_at FROM previews WHERE url = ?1", [url])
+      at - System.system_time(:second)
+    end
+
+    busy = "#{ctx.site}/busy?#{ctx.tag}"
+    gone = "#{ctx.site}/gone?#{ctx.tag}"
+    assert :none = Previews.preview(ctx.ns, busy)
+    assert :none = Previews.preview(ctx.ns, gone)
+    assert expires.(busy) in 295..300
+    assert expires.(gone) in 3595..3600
   end
 
   test "private and special addresses are refused; only public ones pass", ctx do
