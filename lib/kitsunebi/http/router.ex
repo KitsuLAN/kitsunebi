@@ -140,6 +140,45 @@ defmodule Kitsunebi.HTTP.Router do
     tree(conn, ns, hex, :size_proof)
   end
 
+  # Публичный неймспейс (Р307 KitsuLAN): его файлы читаются без паспорта. Ставит и снимает подписант.
+  put "/v1/ns/:ns/public" do
+    case authorize(conn, "ns:public", ns, nil) do
+      {:ok, claims} ->
+        with {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 1024),
+             {:ok, %{"public" => public?}} when is_boolean(public?) <- Jason.decode(body) do
+          :ok = Store.set_public(Index.ns_key(claims["iss"], ns), claims["iss"], ns, public?)
+          json(conn, 200, %{public: public?})
+        else
+          _ -> error(conn, 400, "bad_request")
+        end
+
+      {:error, reason} ->
+        deny(conn, reason)
+    end
+  end
+
+  # Публичное чтение (Р307): файл публичного неймспейса — по адресу, без паспорта и без неймспейса в
+  # пути: тот же путь годится любому зеркалу. Нет файла и файл не публичный — одинаковый пустой `404`.
+  get "/v1/public/:hex" do
+    serve_public(conn, hex)
+  end
+
+  head "/v1/public/:hex" do
+    serve_public(conn, hex)
+  end
+
+  get "/v1/public/:hex/outboard" do
+    tree_public(conn, hex, :outboard)
+  end
+
+  get "/v1/public/:hex/verified" do
+    tree_public(conn, hex, :verified)
+  end
+
+  get "/v1/public/:hex/size-proof" do
+    tree_public(conn, hex, :size_proof)
+  end
+
   # Состояние роя (Ш6г, Р230): есть ли копия на узле, сколько раздают и качают.
   get "/v1/ns/:ns/blob/:hex/swarm" do
     with {:ok, hash} <- parse_hash(hex),
@@ -255,30 +294,42 @@ defmodule Kitsunebi.HTTP.Router do
   defp serve(conn, ns, hex, authorized) do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorized do
-      ns_key = Index.ns_key(claims["iss"], ns)
-
-      case Store.stat(ns_key, hash) do
-        # Копию узел отпустил (Ш6г): собрать её из роя (Ш6д, Р233).
-        {:ok, %{on_node: false} = info} ->
-          from_swarm(conn, hash, info)
-
-        {:ok, info} ->
-          keep_downloaded(hash, info)
-
-          case still_for(conn, ns_key, info) || preview_for(conn, ns_key, info) do
-            {preview, preview_hex, preview_info} ->
-              send_file_range(conn, ns_key, preview, preview_hex, preview_info)
-
-            nil ->
-              send_file_range(conn, ns_key, hash, hex, info)
-          end
-
-        :not_found ->
-          conn |> secure_headers() |> send_resp(404, "")
-      end
+      serve_object(conn, Index.ns_key(claims["iss"], ns), hash, hex)
     else
       :bad_hash -> send_resp(conn, 404, "")
       {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  # Без паспорта (Р307): неймспейс — любой публичный, где есть файл; кешировать можно всем.
+  defp serve_public(conn, hex) do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, ns_key} <- Store.public_ns(hash) do
+      conn |> assign(:public, true) |> serve_object(ns_key, hash, hex)
+    else
+      _ -> conn |> secure_headers() |> send_resp(404, "")
+    end
+  end
+
+  defp serve_object(conn, ns_key, hash, hex) do
+    case Store.stat(ns_key, hash) do
+      # Копию узел отпустил (Ш6г): собрать её из роя (Ш6д, Р233).
+      {:ok, %{on_node: false} = info} ->
+        from_swarm(conn, hash, info)
+
+      {:ok, info} ->
+        keep_downloaded(hash, info)
+
+        case still_for(conn, ns_key, info) || preview_for(conn, ns_key, info) do
+          {preview, preview_hex, preview_info} ->
+            send_file_range(conn, ns_key, preview, preview_hex, preview_info)
+
+          nil ->
+            send_file_range(conn, ns_key, hash, hex, info)
+        end
+
+      :not_found ->
+        conn |> secure_headers() |> send_resp(404, "")
     end
   end
 
@@ -412,7 +463,7 @@ defmodule Kitsunebi.HTTP.Router do
       |> secure_headers()
       |> put_resp_header("etag", etag)
       |> put_resp_header("accept-ranges", "bytes")
-      |> put_resp_header("cache-control", "private, max-age=31536000, immutable")
+      |> put_resp_header("cache-control", cache_control(conn))
       |> put_resp_content_type(info.mime, nil)
       |> put_resp_header(
         "content-disposition",
@@ -551,23 +602,42 @@ defmodule Kitsunebi.HTTP.Router do
 
   defp tree(conn, ns, hex, kind) do
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, claims} <- authorize(conn, "cas:download", ns, hash),
-         ns_key = Index.ns_key(claims["iss"], ns),
-         {:ok, info} <- Store.stat(ns_key, hash) do
-      conn =
-        conn
-        |> secure_headers()
-        |> put_resp_content_type("application/octet-stream", nil)
-        |> put_resp_header("cache-control", "private, max-age=31536000, immutable")
-        |> put_resp_header("kitsunebi-blob-size", Integer.to_string(info.size))
-
-      tree_reply(conn, kind, ns_key, hash, info)
+         {:ok, claims} <- authorize(conn, "cas:download", ns, hash) do
+      tree_object(conn, Index.ns_key(claims["iss"], ns), hash, kind)
     else
       :bad_hash -> send_resp(conn, 404, "")
-      :not_found -> error(conn, 404, "not_found")
       {:error, reason} -> deny(conn, reason)
     end
   end
+
+  defp tree_public(conn, hex, kind) do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, ns_key} <- Store.public_ns(hash) do
+      conn |> assign(:public, true) |> tree_object(ns_key, hash, kind)
+    else
+      _ -> conn |> secure_headers() |> send_resp(404, "")
+    end
+  end
+
+  defp tree_object(conn, ns_key, hash, kind) do
+    case Store.stat(ns_key, hash) do
+      {:ok, info} ->
+        conn
+        |> secure_headers()
+        |> put_resp_content_type("application/octet-stream", nil)
+        |> put_resp_header("cache-control", cache_control(conn))
+        |> put_resp_header("kitsunebi-blob-size", Integer.to_string(info.size))
+        |> tree_reply(kind, ns_key, hash, info)
+
+      :not_found ->
+        error(conn, 404, "not_found")
+    end
+  end
+
+  # Файл по адресу не меняется: кешировать на год. Публичный (Р307) — всем кешам по пути, остальное —
+  # только браузеру того, кто скачал.
+  defp cache_control(%{assigns: %{public: true}}), do: "public, max-age=31536000, immutable"
+  defp cache_control(_conn), do: "private, max-age=31536000, immutable"
 
   # Дерево есть и без копии на узле: по нему проверяются куски из роя.
   defp tree_reply(conn, :outboard, _ns_key, hash, _info) do
@@ -819,6 +889,18 @@ defmodule Kitsunebi.HTTP.Router do
     conn |> put_resp_content_type("application/json") |> send_resp(status, Jason.encode!(body))
   end
 
+  @exposed_headers "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit, kitsunebi-blob-size, kitsunebi-verified-range, retry-after"
+
+  # Публичное (Р307) читает любая страница: только чтение и без учётных данных.
+  defp cors(%{path_info: ["v1", "public" | _]} = conn, _opts) do
+    conn
+    |> put_resp_header("access-control-allow-origin", "*")
+    |> put_resp_header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+    |> put_resp_header("access-control-allow-headers", "range")
+    |> put_resp_header("access-control-expose-headers", @exposed_headers)
+    |> put_resp_header("access-control-max-age", "600")
+  end
+
   # Браузерный клиент KitsuLAN грузит и читает с другого источника: только разрешённые инстансы.
   # `Vary: Origin` — на любом ответе: иначе ответ `<img>` (без Origin и CORS) из кеша браузера
   # достаётся `fetch` того же адреса, и тот падает на CORS.
@@ -837,10 +919,7 @@ defmodule Kitsunebi.HTTP.Router do
         "access-control-allow-headers",
         "authorization, content-type, kitsunebi-passport, range, upload-complete, upload-offset, upload-length, upload-draft-interop-version"
       )
-      |> put_resp_header(
-        "access-control-expose-headers",
-        "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit, kitsunebi-blob-size, kitsunebi-verified-range, retry-after"
-      )
+      |> put_resp_header("access-control-expose-headers", @exposed_headers)
       |> put_resp_header("access-control-max-age", "600")
     else
       conn

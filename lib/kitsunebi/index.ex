@@ -25,6 +25,8 @@ defmodule Kitsunebi.Index do
     объектом с таким содержимым.
   - `damaged` — куски, чьи байты на диске не сошлись с их BLAKE3 (Р301): при чтении или фоновой
     проверке (`Kitsunebi.Scrub`); когда нашли.
+  - `public_namespaces` — публичные неймспейсы (Р307 KitsuLAN): их файлы читаются без паспорта, по
+    адресу. Подписант и имя — чтобы показать и найти неймспейс по имени; с какого времени публичный.
 
   Ключ неймспейса — от подписанта паспорта и имени (`ns_key/2`, Р300), в SQLite — знаковое 64-битное. Доступ к индексу —
   через один процесс: записи упорядочены, транзакции короткие.
@@ -40,8 +42,9 @@ defmodule Kitsunebi.Index do
   # копий (Ш6г): у `objects` — срок, закрепы и есть ли копия. 6 — пробы раздающих (Ш6д). 7 — порог
   # здоровья роя у объекта (Ш6е). 8 — настройки узла (Р299): новая таблица. 9 — дерево BLAKE3
   # файла (Р301): новые таблицы. 10 — у куска манифеста его начало в файле (Р305): старые манифесты
-  # дополняются при запуске.
-  @version 10
+  # дополняются при запуске. 11 — публичные неймспейсы (Р307): новая таблица и поиск объекта по
+  # содержимому.
+  @version 11
 
   @schema [
     """
@@ -95,7 +98,13 @@ defmodule Kitsunebi.Index do
     CREATE TABLE IF NOT EXISTS shards (
       id INTEGER PRIMARY KEY, length INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0,
       retired_at INTEGER)
+    """,
     """
+    CREATE TABLE IF NOT EXISTS public_namespaces (
+      ns INTEGER NOT NULL PRIMARY KEY, issuer TEXT NOT NULL, name TEXT NOT NULL,
+      since INTEGER NOT NULL)
+    """,
+    "CREATE INDEX IF NOT EXISTS objects_by_hash ON objects (hash)"
   ]
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)

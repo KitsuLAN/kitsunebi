@@ -232,6 +232,48 @@ defmodule Kitsunebi.Store do
   end
 
   @doc """
+  Сделать неймспейс публичным или снова закрытым (Р307 KitsuLAN): файлы публичного читаются без
+  паспорта, по адресу (`public_ns/1`). Подписант и имя — чтобы показать неймспейс и найти его по имени.
+  """
+  def set_public(ns, issuer, name, true) do
+    Index.query(
+      """
+      INSERT INTO public_namespaces (ns, issuer, name, since) VALUES (?1, ?2, ?3, ?4)
+      ON CONFLICT (ns) DO NOTHING
+      """,
+      [ns, issuer, name, System.system_time(:second)]
+    )
+
+    :ok
+  end
+
+  def set_public(ns, _issuer, _name, false) do
+    Index.query("DELETE FROM public_namespaces WHERE ns = ?1", [ns])
+    :ok
+  end
+
+  @doc "Публичный ли неймспейс."
+  def public?(ns), do: Index.query("SELECT 1 FROM public_namespaces WHERE ns = ?1", [ns]) != []
+
+  @doc """
+  Неймспейс, через который файл `hash` читается без паспорта (Р307): любой публичный неймспейс узла,
+  где он есть, — с копией на узле первым. `:not_found` — и когда файла нет, и когда он лежит только в
+  закрытых: снаружи эти случаи не различить.
+  """
+  def public_ns(hash) do
+    case Index.query(
+           """
+           SELECT o.ns FROM objects o JOIN public_namespaces p ON p.ns = o.ns
+           WHERE o.hash = ?1 ORDER BY o.on_node DESC LIMIT 1
+           """,
+           [{:blob, hash}]
+         ) do
+      [[ns]] -> {:ok, ns}
+      [] -> :not_found
+    end
+  end
+
+  @doc """
   Байты файла с `first` по `last` включительно — ленивым потоком кусков. Каждый кусок читается
   целиком и сверяется со своим BLAKE3 (Р301); не сошёлся — кусок записывается в испорченные
   (`damaged/1`), и поток падает, как и когда кусок не прочитать: отдавать неверные байты хуже, чем
