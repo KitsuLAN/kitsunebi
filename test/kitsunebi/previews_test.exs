@@ -90,6 +90,9 @@ defmodule Kitsunebi.PreviewsTest do
   alias Kitsunebi.Outbound.Policy
   alias Kitsunebi.HTTP.Router
 
+  # Превью зовут с ключом неймспейса (Р300): ключ — от подписанта и имени.
+  @issuer "kitsulan:" <> String.duplicate("a", 64)
+
   setup do
     {:ok, _} = Agent.start_link(fn -> %{} end, name: :previews_site)
     {:ok, server} = Bandit.start_link(plug: Kitsunebi.PreviewsSite, port: 0, startup_log: false)
@@ -99,14 +102,15 @@ defmodule Kitsunebi.PreviewsTest do
     # Свой адрес на каждый тест: кеш превью — по адресу.
     site = "http://127.0.0.1:#{port}"
     tag = System.unique_integer([:positive])
-    %{site: site, tag: tag, ns: "kitsulan:guild:#{tag}"}
+    ns = "kitsulan:guild:#{tag}"
+    %{site: site, tag: tag, ns: ns, key: Index.ns_key(@issuer, ns)}
   end
 
   defp hits(path), do: Agent.get(:previews_site, &Map.get(&1, path, 0))
 
   test "a page gives a card with a re-encoded picture in the namespace", ctx do
     url = "#{ctx.site}/page?#{ctx.tag}"
-    assert {:ok, card} = Previews.preview(ctx.ns, url)
+    assert {:ok, card} = Previews.preview(ctx.key, url)
 
     assert %{
              "type" => "article",
@@ -126,43 +130,43 @@ defmodule Kitsunebi.PreviewsTest do
            } = card["image"]
 
     assert w <= 1200 and h <= 630 and {w, h} == {1120, 630}
-    assert {:ok, _} = Store.stat(Index.ns_key(ctx.ns), Base.decode16!(hex, case: :lower))
+    assert {:ok, _} = Store.stat(ctx.key, Base.decode16!(hex, case: :lower))
   end
 
   test "the cache answers again and copies the picture to another namespace without fetching",
        ctx do
     url = "#{ctx.site}/page?#{ctx.tag}"
-    {:ok, first} = Previews.preview(ctx.ns, url)
-    other = "kitsulan:direct:#{ctx.tag}"
+    {:ok, first} = Previews.preview(ctx.key, url)
+    other = Index.ns_key(@issuer, "kitsulan:direct:#{ctx.tag}")
     {:ok, second} = Previews.preview(other, url)
 
     assert second["image"].blake3 == first["image"].blake3
     assert {hits("/page"), hits("/picture.png")} == {1, 1}
 
     assert {:ok, _} =
-             Store.stat(Index.ns_key(other), Base.decode16!(second["image"].blake3, case: :lower))
+             Store.stat(other, Base.decode16!(second["image"].blake3, case: :lower))
   end
 
   test "a direct picture link, a title-only page, redirects; nothing to show and SVG are not cards",
        ctx do
     assert {:ok, %{"type" => "image", "image" => %{mime: "image/webp"}}} =
-             Previews.preview(ctx.ns, "#{ctx.site}/picture.png?#{ctx.tag}")
+             Previews.preview(ctx.key, "#{ctx.site}/picture.png?#{ctx.tag}")
 
     assert {:ok, %{"type" => "link", "title" => "Только заголовок", "image" => nil}} =
-             Previews.preview(ctx.ns, "#{ctx.site}/plain?#{ctx.tag}")
+             Previews.preview(ctx.key, "#{ctx.site}/plain?#{ctx.tag}")
 
     assert {:ok, %{"title" => "Kitsunebi — лисьи огни"}} =
-             Previews.preview(ctx.ns, "#{ctx.site}/moved?#{ctx.tag}")
+             Previews.preview(ctx.key, "#{ctx.site}/moved?#{ctx.tag}")
 
     assert {:ok, %{"title" => "Кириллица в пути"}} =
-             Previews.preview(ctx.ns, "#{ctx.site}/лиса?#{ctx.tag}")
+             Previews.preview(ctx.key, "#{ctx.site}/лиса?#{ctx.tag}")
 
-    assert :none = Previews.preview(ctx.ns, "#{ctx.site}/empty?#{ctx.tag}")
-    assert :none = Previews.preview(ctx.ns, "#{ctx.site}/empty?#{ctx.tag}")
+    assert :none = Previews.preview(ctx.key, "#{ctx.site}/empty?#{ctx.tag}")
+    assert :none = Previews.preview(ctx.key, "#{ctx.site}/empty?#{ctx.tag}")
     assert hits("/empty") == 1
 
     assert {:ok, %{"title" => "t", "image" => nil}} =
-             Previews.preview(ctx.ns, "#{ctx.site}/svg-image?#{ctx.tag}")
+             Previews.preview(ctx.key, "#{ctx.site}/svg-image?#{ctx.tag}")
   end
 
   test "a failure that passes by itself is remembered for minutes, a real \"no\" for an hour",
@@ -174,8 +178,8 @@ defmodule Kitsunebi.PreviewsTest do
 
     busy = "#{ctx.site}/busy?#{ctx.tag}"
     gone = "#{ctx.site}/gone?#{ctx.tag}"
-    assert :none = Previews.preview(ctx.ns, busy)
-    assert :none = Previews.preview(ctx.ns, gone)
+    assert :none = Previews.preview(ctx.key, busy)
+    assert :none = Previews.preview(ctx.key, gone)
     assert expires.(busy) in 295..300
     assert expires.(gone) in 3595..3600
   end

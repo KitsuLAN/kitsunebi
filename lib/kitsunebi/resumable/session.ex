@@ -19,7 +19,7 @@ defmodule Kitsunebi.Resumable.Session do
 
   @lifetime_s 86_400
 
-  defstruct [:id, :ns, :max, :length, :upload, :writer, :result, :deadline, offset: 0]
+  defstruct [:id, :ns_key, :max, :length, :upload, :writer, :result, :deadline, offset: 0]
 
   @registry Kitsunebi.Resumable.Registry
   @supervisor Kitsunebi.Resumable.Supervisor
@@ -36,23 +36,23 @@ defmodule Kitsunebi.Resumable.Session do
   def count, do: DynamicSupervisor.count_children(@supervisor).active
 
   @doc """
-  Новая загрузка в неймспейс `ns` (имя) не больше `max` байтов; `length` — заявленный размер или
+  Новая загрузка в неймспейс с ключом `ns_key` (`Kitsunebi.Index.ns_key/2`) не больше `max` байтов; `length` — заявленный размер или
   `nil`. Ответ — адрес (id).
   """
-  def create(ns, max, length) do
+  def create(ns_key, max, length) do
     id = :crypto.strong_rand_bytes(16) |> Base.url_encode64(padding: false)
 
     {:ok, _} =
       DynamicSupervisor.start_child(@supervisor, %{
         id: id,
-        start: {GenServer, :start_link, [__MODULE__, {id, ns, max, length}, [name: via(id)]]},
+        start: {GenServer, :start_link, [__MODULE__, {id, ns_key, max, length}, [name: via(id)]]},
         restart: :temporary
       })
 
     id
   end
 
-  @doc "Состояние: `{:ok, %{ns, offset, length, complete, max, max_age}}` или `:not_found`."
+  @doc "Состояние: `{:ok, %{ns_key, offset, length, complete, max, max_age}}` или `:not_found`."
   def info(id), do: call(id, :info)
 
   @doc """
@@ -90,17 +90,17 @@ defmodule Kitsunebi.Resumable.Session do
   # --- Процесс загрузки ---
 
   @impl true
-  def init({id, ns, max, length}) do
+  def init({id, ns_key, max, length}) do
     deadline = System.monotonic_time(:second) + @lifetime_s
     Process.send_after(self(), :expire, @lifetime_s * 1000)
 
     {:ok,
      %__MODULE__{
        id: id,
-       ns: ns,
+       ns_key: ns_key,
        max: max,
        length: length,
-       upload: Store.upload(Kitsunebi.Index.ns_key(ns), max),
+       upload: Store.upload(ns_key, max),
        deadline: deadline
      }}
   end
@@ -110,7 +110,7 @@ defmodule Kitsunebi.Resumable.Session do
     {:reply,
      {:ok,
       %{
-        ns: state.ns,
+        ns_key: state.ns_key,
         offset: state.offset,
         length: state.length,
         complete: state.result != nil,

@@ -21,7 +21,7 @@ defmodule Kitsunebi.ImagesTest do
       |> Passport.sign(private)
     end
 
-    %{ns: ns, token: token}
+    %{ns: ns, token: token, issuer: issuer}
   end
 
   # Картинка 1200×800 с градиентом — не одноцветная, чтобы ThumbHash был осмысленным.
@@ -176,7 +176,7 @@ defmodule Kitsunebi.ImagesTest do
 
   test "the still frame lives as long as the animation is referenced", ctx do
     %{"blake3" => hex, "meta" => %{"still" => still_hex}} = put(ctx, animation())
-    ns = Index.ns_key(ctx.ns)
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
     {hash, still} = {Base.decode16!(hex, case: :lower), Base.decode16!(still_hex, case: :lower)}
 
     {:ok, _} = Store.ref(ns, hash)
@@ -193,7 +193,7 @@ defmodule Kitsunebi.ImagesTest do
 
   test "the preview lives as long as the picture is referenced", ctx do
     %{"blake3" => hex, "meta" => %{"preview" => preview_hex}} = put(ctx, picture(".png"))
-    ns = Index.ns_key(ctx.ns)
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
 
     {hash, preview} =
       {Base.decode16!(hex, case: :lower), Base.decode16!(preview_hex, case: :lower)}

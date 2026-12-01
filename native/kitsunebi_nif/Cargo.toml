@@ -13,7 +13,6 @@ crate-type = ["cdylib"]
 rustler = "0.38"
 blake3 = "1.8"
 fastcdc = "5.0"
-rapidhash = "4.5"
 thumbhash = "0.1"
 sha1 = "0.10"
 sha2 = "0.10"

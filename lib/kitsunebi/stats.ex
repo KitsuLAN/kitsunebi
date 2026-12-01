@@ -53,11 +53,12 @@ defmodule Kitsunebi.Stats do
   def max_namespaces, do: @max_namespaces
 
   @doc """
-  Файлы неймспейсов по именам: `%{имя => %{files, bytes, node_bytes}}` — сколько файлов, их объём и
-  сколько из него с копией на узле. Неймспейс без файлов — нули. Не кешируется: запрос узкий.
+  Файлы неймспейсов подписанта `issuer` по именам: `%{имя => %{files, bytes, node_bytes}}` — сколько
+  файлов, их объём и сколько из него с копией на узле. Неймспейс без файлов — нули. Не кешируется:
+  запрос узкий.
   """
-  def usage(names) do
-    keys = Map.new(names, &{Index.ns_key(&1), &1})
+  def usage(issuer, names) do
+    keys = Map.new(names, &{Index.ns_key(issuer, &1), &1})
 
     found =
       for [ns, files, bytes, node_bytes] <-

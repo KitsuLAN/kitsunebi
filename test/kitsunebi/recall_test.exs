@@ -122,7 +122,8 @@ defmodule Kitsunebi.RecallTest do
       other: "kitsulan:direct:#{tag}",
       sign: sign,
       now: now,
-      recall_dir: recall_dir
+      recall_dir: recall_dir,
+      issuer: issuer
     }
   end
 
@@ -139,17 +140,17 @@ defmodule Kitsunebi.RecallTest do
     up = call(:put, "/v1/ns/#{ns}/blob", [{"authorization", "Bearer " <> token}], bytes)
     hex = Jason.decode!(up.resp_body)["blake3"]
     hash = Base.decode16!(hex, case: :lower)
-    ns_key = Index.ns_key(ns)
+    ns_key = Index.ns_key(ctx.issuer, ns)
     {:ok, _} = Store.ref(ns_key, hash)
     {:ok, _} = Store.hold(ns_key, hash, {:until, ctx.now - 10})
-    {:ok, %{v1: swarm}} = Torrent.info(ns, hash, "file.bin")
+    {:ok, %{v1: swarm}} = Torrent.info(ns_key, hash, "file.bin")
     :ok = Store.release_copy(hash)
     Agent.update(:fake_peer, &%{&1 | files: Map.put(&1.files, hex, bytes)})
     {hex, hash, swarm}
   end
 
-  defp seed(ns, swarm, n, left \\ 0) do
-    Tracker.announce({ns, swarm}, %{
+  defp seed(ns_key, swarm, n, left \\ 0) do
+    Tracker.announce({ns_key, swarm}, %{
       peer_id: String.pad_leading("s#{n}", 20, "p"),
       person: "person-#{n}",
       ip: {127, 0, 0, n},
@@ -165,7 +166,8 @@ defmodule Kitsunebi.RecallTest do
     call(:get, "/v1/ns/#{ns}/blob/#{hex}?passport=#{pass}", headers)
   end
 
-  defp on_node?(ns, hash), do: match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ns), hash))
+  defp on_node?(ctx, ns, hash),
+    do: match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ctx.issuer, ns), hash))
 
   defp eventually(fun, tries \\ 50) do
     cond do
@@ -178,7 +180,7 @@ defmodule Kitsunebi.RecallTest do
   test "a released copy streams from the swarm, then lies on the node again, kept a day", ctx do
     bytes = :crypto.strong_rand_bytes(600_000)
     {hex, hash, swarm} = released(ctx, ctx.ns, bytes)
-    seed(ctx.ns, swarm, 1)
+    seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 1)
 
     streamed = download(ctx, ctx.ns, hex)
     assert {streamed.status, streamed.resp_body} == {200, bytes}
@@ -203,8 +205,8 @@ defmodule Kitsunebi.RecallTest do
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, bytes)
     Agent.update(:fake_peer, &%{&1 | done: MapSet.put(&1.done, hex)})
-    assert eventually(fn -> on_node?(ctx.ns, hash) end)
-    {:ok, info} = Store.stat(Index.ns_key(ctx.ns), hash)
+    assert eventually(fn -> on_node?(ctx, ctx.ns, hash) end)
+    {:ok, info} = Store.stat(Index.ns_key(ctx.issuer, ctx.ns), hash)
     assert info.hold_until >= ctx.now + 86_000
     assert eventually(fn -> {:forget, hex} in Agent.get(:fake_peer, & &1.calls) end)
     refute Recall.active_swarm?(swarm)
@@ -217,11 +219,11 @@ defmodule Kitsunebi.RecallTest do
   test "the tracker gives the node's peer address and a shorter interval while a copy is gathered",
        ctx do
     {hex, hash, swarm} = released(ctx, ctx.ns, :crypto.strong_rand_bytes(300_000))
-    seed(ctx.ns, swarm, 2)
+    seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 2)
     assert {:stream, _} = Recall.serve(hash)
 
     pass = ctx.sign.(ctx.ns, %{"action" => "cas:swarm", "resource" => "*"})
-    {:ok, %{v1: v1}} = Torrent.info(ctx.ns, hash, "file.bin")
+    {:ok, %{v1: v1}} = Torrent.info(Index.ns_key(ctx.issuer, ctx.ns), hash, "file.bin")
 
     query =
       URI.encode_query(%{
@@ -257,13 +259,13 @@ defmodule Kitsunebi.RecallTest do
     token = ctx.sign.(ctx.ns, %{"action" => "cas:upload", "max_bytes" => byte_size(bytes)})
     up = call(:put, "/v1/ns/#{ctx.ns}/blob", [{"authorization", "Bearer " <> token}], bytes)
     hash = up.resp_body |> Jason.decode!() |> Map.fetch!("blake3") |> Base.decode16!(case: :lower)
-    ns_key = Index.ns_key(ctx.ns)
+    ns_key = Index.ns_key(ctx.issuer, ctx.ns)
     {:ok, _} = Store.ref(ns_key, hash)
     {:ok, _} = Store.hold(ns_key, hash, {:until, ctx.now - 10})
-    {:ok, %{v1: swarm}} = Torrent.info(ctx.ns, hash, "file.bin")
+    {:ok, %{v1: swarm}} = Torrent.info(Index.ns_key(ctx.issuer, ctx.ns), hash, "file.bin")
 
-    for n <- 1..3, do: seed(ctx.ns, swarm, n)
-    seed(ctx.ns, swarm, 4, 1000)
+    for n <- 1..3, do: seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, n)
+    seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 4, 1000)
     Agent.update(:fake_peer, &%{&1 | reachable: ["127.0.0.1", "127.0.0.2"]})
 
     assert Probe.run([hash]) == 3
@@ -275,7 +277,7 @@ defmodule Kitsunebi.RecallTest do
     assert Enum.sort(probed) == ["127.0.0.1", "127.0.0.2", "127.0.0.3"]
 
     Retention.run()
-    refute on_node?(ctx.ns, hash)
+    refute on_node?(ctx, ctx.ns, hash)
   end
 
   test "a gathered file that is not the right content does not come back", ctx do
@@ -284,6 +286,6 @@ defmodule Kitsunebi.RecallTest do
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, :crypto.strong_rand_bytes(300_000))
     assert {:error, :mismatch} = Store.restore(hash, path)
-    refute on_node?(ctx.ns, hash)
+    refute on_node?(ctx, ctx.ns, hash)
   end
 end
