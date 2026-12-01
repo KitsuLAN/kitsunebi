@@ -254,6 +254,29 @@ defmodule Kitsunebi.RecallTest do
     assert {gone.status, get_resp_header(gone, "kitsunebi-error")} == {410, ["swarm_only"]}
   end
 
+  test "a verified range of a released copy starts gathering it and asks to come back", ctx do
+    bytes = :crypto.strong_rand_bytes(300_000)
+    {hex, hash, swarm} = released(ctx, ctx.ns, bytes)
+    seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 1)
+    pass = ctx.sign.(ctx.ns, %{"action" => "cas:download", "resource" => "*"})
+
+    conn = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}/verified", [{"kitsunebi-passport", pass}])
+    assert {conn.status, get_resp_header(conn, "kitsunebi-error")} == {503, ["recalling"]}
+    assert get_resp_header(conn, "retry-after") == ["5"]
+    assert {:recall, hex, [["127.0.0.1", 6881]]} in Agent.get(:fake_peer, & &1.calls)
+
+    # Собрал — проверяемая отдача работает.
+    path = Path.join([ctx.recall_dir, hex, "file.bin"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, bytes)
+    Agent.update(:fake_peer, &%{&1 | done: MapSet.put(&1.done, hex)})
+    assert eventually(fn -> on_node?(ctx, ctx.ns, hash) end)
+
+    conn = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}/verified", [{"kitsunebi-passport", pass}])
+    assert conn.status == 200
+    assert {:ok, ^bytes} = Kitsunebi.Native.tree_decode(hash, 300_000, 0, 300_000, conn.resp_body)
+  end
+
   test "probes: only people the node's peer reached count, each once a day", ctx do
     bytes = :crypto.strong_rand_bytes(300_000)
     token = ctx.sign.(ctx.ns, %{"action" => "cas:upload", "max_bytes" => byte_size(bytes)})

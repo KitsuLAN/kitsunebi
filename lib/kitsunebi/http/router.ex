@@ -27,7 +27,8 @@ defmodule Kitsunebi.HTTP.Router do
     полученные откуда угодно.
   - `GET …/blob/{blake3}/verified` с `Range` — размер (u64, младший байт первым) и диапазон с
     доказательством в формате `bao-tree`: округлён до целых групп, не больше 64 МиБ данных за раз,
-    границы — в `Kitsunebi-Verified-Range`.
+    границы — в `Kitsunebi-Verified-Range`. Копии нет — узел собирает её из роя и отвечает `503` с
+    `Retry-After`; собирать не у кого — `410`.
   - `GET …/blob/{blake3}/size-proof` — доказательство размера (Р303): последний фрагмент и пары пути
     до корня; размер проверяется одним адресом. Паспорт трёх маршрутов — как на скачивание.
   - `GET /health` — жив ли узел, без подробностей.
@@ -59,6 +60,8 @@ defmodule Kitsunebi.HTTP.Router do
 
   # Интервал анонса роя, копию которого узел отпустил (Ш6д): раздающие приходят к пиру узла быстрее.
   @released_interval 600
+  # Через сколько секунд спросить проверяемую отдачу снова, пока копия собирается из роя (Р304).
+  @recall_retry 5
   # Собранную из роя или скачиваемую после срока копию держать сутки с последнего скачивания (Р243).
   @keep_after_download 86_400
 
@@ -575,9 +578,22 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  defp tree_reply(conn, kind, _ns_key, _hash, %{on_node: false})
-       when kind in [:verified, :size_proof],
-       do: error(conn, 410, "swarm_only")
+  # Копии нет (Ш6г): проверяемая отдача запускает сбор из роя, как обычное скачивание (Р304), и
+  # просит зайти позже — пока копия не вернётся. Собирать не у кого — `410`.
+  defp tree_reply(conn, kind, _ns_key, hash, %{on_node: false})
+       when kind in [:verified, :size_proof] do
+    case Recall.serve(hash) do
+      :unavailable ->
+        error(conn, 410, "swarm_only")
+
+      progress ->
+        code = if progress == :waiting, do: "waiting_for_seeders", else: "recalling"
+
+        conn
+        |> put_resp_header("retry-after", "#{@recall_retry}")
+        |> error(503, code)
+    end
+  end
 
   defp tree_reply(conn, :size_proof, ns_key, hash, info) do
     case Verified.size_proof(ns_key, hash, info.size) do
