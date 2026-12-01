@@ -15,6 +15,7 @@ defmodule Kitsunebi.Verified do
 
   @max_span 64 * 1024 * 1024
   @pair 64
+  @group 16 * 1024
   # Пары ближе друг к другу, чем на столько байтов, читаются одним куском дерева.
   @gap 4096
 
@@ -48,6 +49,21 @@ defmodule Kitsunebi.Verified do
         end)
 
       {:ok, %{first: from, last: to - 1, length: length, body: body}}
+    end
+  end
+
+  @doc """
+  Доказательство размера файла `hash` (Р303): последний фрагмент и пары пути до корня — размер
+  проверяется одним адресом. Строится из проверяемого ответа на последнюю группу. `{:ok, байты}`;
+  у пустого файла доказательство пустое.
+  """
+  def size_proof(_ns_key, _hash, 0), do: {:ok, <<>>}
+
+  def size_proof(ns_key, hash, size) do
+    tail = div(size - 1, @group) * @group
+
+    with {:ok, reply} <- encode(ns_key, hash, size, tail, size - 1) do
+      Native.size_proof(hash, size, reply.body |> Enum.to_list() |> IO.iodata_to_binary())
     end
   end
 

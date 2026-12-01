@@ -92,6 +92,21 @@ defmodule Kitsunebi.VerifiedTest do
     assert get(ctx, hex, "verified", [{"range", "bytes=300000-"}]).status == 416
   end
 
+  test "the size proof proves the true size by the address alone", ctx do
+    for size <- [0, 1, 1025, @group, @group + 1, 300_000] do
+      data = :crypto.strong_rand_bytes(size)
+      hex = upload(ctx, ctx.ns, data)
+      hash = Base.decode16!(hex, case: :lower)
+
+      conn = get(ctx, hex, "size-proof")
+      assert conn.status == 200
+      proof = conn.resp_body
+      assert byte_size(proof) <= 1024 + 64 * 54
+      assert Native.size_verify(hash, size, proof), "размер #{size}"
+      refute Native.size_verify(hash, size + 1, proof), "размер #{size} + 1"
+    end
+  end
+
   test "a file of one group has no tree: its address checks it", ctx do
     data = :crypto.strong_rand_bytes(@group)
     hex = upload(ctx, ctx.ns, data)
