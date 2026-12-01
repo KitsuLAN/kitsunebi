@@ -90,6 +90,11 @@ docker run -p 6881:6881 -p 6881:6881/udp -e KITSUNEBI_PEER_TOKEN=<секрет> 
 Узлу — `KITSUNEBI_PEER_URL` (адрес API пира, порт 4300), `KITSUNEBI_PEER_TOKEN`,
 `KITSUNEBI_PEER_ADDRESS` (`ip:порт` пира для раздающих) и `KITSUNEBI_RECALL_DIR` (тот же том).
 
+Когда у узла и пира общий том, токен задавать не нужно: пиру — `KITSUNEBI_PEER_TOKEN_FILE` (файл в
+томе, например `/peer-auth/token`), и при каждом запуске он пишет туда новый случайный токен — как куки
+Tor и bitcoind; узлу — тот же путь в `KITSUNEBI_PEER_TOKEN_FILE`, он читает файл при каждом обращении.
+Так пир запущен в Compose KitsuLAN. Без токена и файла пир не запускается.
+
 Подписантов можно брать и из файла (`KITSUNEBI_TRUSTED_ISSUERS_FILE`, по строке на подписанта): так
 его заполняет ядро KitsuLAN в Compose. Порт — `KITSUNEBI_PORT` (4200), данные — `KITSUNEBI_DATA_DIR`.
 

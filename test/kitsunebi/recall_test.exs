@@ -4,6 +4,7 @@ defmodule Kitsunebi.FakePeer do
   # Поддельный пир узла: файлы сбора и итог проб — из агента `:fake_peer`, запросы он помнит.
   use Plug.Router
 
+  plug(:authorize)
   plug(:match)
   plug(Plug.Parsers, parsers: [:json], json_decoder: Jason)
   plug(:dispatch)
@@ -11,7 +12,12 @@ defmodule Kitsunebi.FakePeer do
   defp note(entry), do: Agent.update(:fake_peer, &%{&1 | calls: [entry | &1.calls]})
   defp state, do: Agent.get(:fake_peer, & &1)
 
-  defp authorized?(conn), do: get_req_header(conn, "kitsunebi-peer-token") == ["secret"]
+  # Как настоящий пир: без верного токена — 401.
+  defp authorize(conn, _) do
+    if get_req_header(conn, "kitsunebi-peer-token") == ["secret"],
+      do: conn,
+      else: conn |> send_resp(401, "") |> halt()
+  end
 
   defp json(conn, body),
     do: conn |> put_resp_content_type("application/json") |> send_resp(200, Jason.encode!(body))
@@ -31,18 +37,15 @@ defmodule Kitsunebi.FakePeer do
   end
 
   post "/recall" do
-    true = authorized?(conn)
     note({:recall, conn.body_params["hash"], conn.body_params["peers"]})
     json(conn, status_of(conn.body_params["hash"]))
   end
 
   get "/recall/:hex" do
-    true = authorized?(conn)
     json(conn, status_of(hex))
   end
 
   get "/recall/:hex/stream" do
-    true = authorized?(conn)
     ["bytes=" <> spec] = get_req_header(conn, "range")
     {offset, "-"} = Integer.parse(spec)
     bytes = Map.fetch!(state().files, hex)
@@ -55,13 +58,11 @@ defmodule Kitsunebi.FakePeer do
   end
 
   delete "/recall/:hex" do
-    true = authorized?(conn)
     note({:forget, hex})
     json(conn, %{ok: true})
   end
 
   post "/probe" do
-    true = authorized?(conn)
     note({:probe, conn.body_params["ip"], conn.body_params["port"]})
     ok = conn.body_params["ip"] in state().reachable
     json(conn, %{ok: ok, reason: if(ok, do: "piece_verified", else: "unreachable")})
@@ -73,7 +74,7 @@ defmodule Kitsunebi.RecallTest do
   import Plug.Test
   import Plug.Conn
 
-  alias Kitsunebi.{Index, Passport, Probe, Recall, Retention, Store, Torrent, Tracker}
+  alias Kitsunebi.{Index, Passport, Peer, Probe, Recall, Retention, Store, Torrent, Tracker}
   alias Kitsunebi.HTTP.Router
 
   setup do
@@ -252,6 +253,35 @@ defmodule Kitsunebi.RecallTest do
     Application.delete_env(:kitsunebi, :peer_url)
     gone = download(ctx, ctx.ns, hex)
     assert {gone.status, get_resp_header(gone, "kitsunebi-error")} == {410, ["swarm_only"]}
+  end
+
+  test "without its own token the node reads the one the peer writes on start (Р306)", _ctx do
+    hex = String.duplicate("ab", 32)
+    Agent.update(:fake_peer, &%{&1 | files: Map.put(&1.files, hex, "bytes")})
+
+    file =
+      Path.join(System.tmp_dir!(), "kitsunebi-peer-token-#{System.unique_integer([:positive])}")
+
+    Application.delete_env(:kitsunebi, :peer_token)
+    Application.put_env(:kitsunebi, :peer_token_file, file)
+
+    on_exit(fn ->
+      Application.delete_env(:kitsunebi, :peer_token_file)
+      File.rm(file)
+    end)
+
+    # Пир ещё не запустился — токена нет, к пиру не ходим.
+    assert {:error, :no_token} = Peer.status(hex)
+    assert {:error, :no_token} = Peer.stream(hex, 0, fn _ -> :cont end)
+
+    File.write!(file, "secret\n")
+    assert {:ok, %{"size" => 5}} = Peer.status(hex)
+    assert :ok = Peer.stream(hex, 0, fn _ -> :cont end)
+
+    # Пир перезапустился с новым токеном — узел берёт его со следующего обращения.
+    File.write!(file, "renewed")
+    assert {:error, {:status, 401}} = Peer.status(hex)
+    assert {:error, {:status, 401}} = Peer.stream(hex, 0, fn _ -> :cont end)
   end
 
   test "a verified range of a released copy starts gathering it and asks to come back", ctx do

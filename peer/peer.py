@@ -4,8 +4,8 @@
 
 Узел — трекер и веб-сид, а этот процесс — его пир в рое: собирает отпущенную копию файла у
 раздающих и проверяет раздающих пробой куска. Сам узел (Elixir) говорит с ним по внутренней сети:
-HTTP с общим токеном в заголовке `Kitsunebi-Peer-Token`. Наружу — только порт пира (6881 TCP и
-UDP): к нему подключаются домашние раздающие за NAT, адрес им подмешивает трекер узла.
+HTTP с общим токеном в заголовке `Kitsunebi-Peer-Token` (`load_token`). Наружу — только порт пира
+(6881 TCP и UDP): к нему подключаются домашние раздающие за NAT, адрес им подмешивает трекер узла.
 
 - `POST /recall` — `{hash, torrent, peers}`: собрать файл (`torrent` — `.torrent` в base64, `peers` —
   `[[ip, port]]` раздающих из трекера). Повтор — только подключить новых раздающих.
@@ -19,10 +19,12 @@ UDP): к нему подключаются домашние раздающие �
 """
 
 import base64
+import hmac
 import json
 import os
 import random
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -31,7 +33,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import libtorrent as lt
 
-TOKEN = os.environ["KITSUNEBI_PEER_TOKEN"]
 LISTEN = os.environ.get("KITSUNEBI_PEER_LISTEN", "0.0.0.0:6881")
 API = os.environ.get("KITSUNEBI_PEER_API", "0.0.0.0:4300")
 DIR = os.environ.get("KITSUNEBI_PEER_DIR", "/recall")
@@ -41,6 +42,30 @@ STALL_TIMEOUT = 60
 # Сколько кусков вперёд потока просить срочно.
 AHEAD = 8
 HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
+def load_token():
+    """Общий токен с узлом (Р306 KitsuLAN). Задан `KITSUNEBI_PEER_TOKEN` — он: пир и узел на разных
+    машинах. Иначе пир при каждом запуске пишет новый случайный в `KITSUNEBI_PEER_TOKEN_FILE` на общем
+    с узлом томе — как куки Tor и bitcoind; узел читает его при каждом обращении. Ни того ни другого —
+    пир не запускается: API без токена открыт всем во внутренней сети."""
+    token = os.environ.get("KITSUNEBI_PEER_TOKEN", "")
+    if token:
+        return token
+    path = os.environ.get("KITSUNEBI_PEER_TOKEN_FILE", "")
+    if not path:
+        raise SystemExit("peer: нужен KITSUNEBI_PEER_TOKEN или KITSUNEBI_PEER_TOKEN_FILE")
+    token = secrets.token_urlsafe(32)
+    # Узел видит файл целиком или старый: запись рядом и замена.
+    temporary = path + ".tmp"
+    with open(temporary, "w") as file:
+        file.write(token)
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+    return token
+
+
+TOKEN = load_token().encode()
 
 
 def make_session(listen, extra=None):
@@ -204,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def authorized(self):
-        if self.headers.get("Kitsunebi-Peer-Token") == TOKEN:
+        if hmac.compare_digest(self.headers.get("Kitsunebi-Peer-Token", "").encode(), TOKEN):
             return True
         self.send_error(401)
         return False
