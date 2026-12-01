@@ -2,8 +2,12 @@
 defmodule Kitsunebi.Peer do
   @moduledoc """
   Связь с пиром узла (Ш6д, `peer/peer.py`): процесс с libtorrent рядом с узлом, во внутренней сети.
-  HTTP с общим токеном (`KITSUNEBI_PEER_TOKEN`), адрес — `KITSUNEBI_PEER_URL`. Нет адреса — пира нет:
-  отпущенные копии не возвращаются, рой не проверяется (`configured?/0`).
+  HTTP с общим токеном, адрес — `KITSUNEBI_PEER_URL`. Нет адреса — пира нет: отпущенные копии не
+  возвращаются, рой не проверяется (`configured?/0`).
+
+  Токен — `KITSUNEBI_PEER_TOKEN`, когда пир на другой машине; рядом с узлом — файл
+  `KITSUNEBI_PEER_TOKEN_FILE` на общем томе: пир пишет в него новый токен при каждом запуске, как куки
+  Tor и bitcoind (Р306 KitsuLAN), а узел читает его при каждом обращении.
 
   Пир — участник роя: собирает отпущенный файл у раздающих (`recall/3`, поток — `stream/4`) и
   проверяет раздающих пробой куска (`probe/3`). Адрес пира для раздающих — `KITSUNEBI_PEER_ADDRESS`
@@ -21,10 +25,28 @@ defmodule Kitsunebi.Peer do
 
   @doc "Отвечает ли пир (`/health`, 2 секунды) — для статистики узла (Р299)."
   def alive?,
-    do: configured?() and match?({:ok, _}, do_call("GET", "/health", nil, @health_timeout))
+    do: configured?() and match?({:ok, _}, do_call("GET", "/health", nil, nil, @health_timeout))
 
   defp url, do: Application.get_env(:kitsunebi, :peer_url)
-  defp token, do: Application.get_env(:kitsunebi, :peer_token, "")
+
+  # Задан сам — он; иначе — из файла пира, заново при каждом обращении: пир перезапустился — новый.
+  defp token do
+    case Application.get_env(:kitsunebi, :peer_token) do
+      value when is_binary(value) and value != "" -> {:ok, value}
+      _ -> token_file(Application.get_env(:kitsunebi, :peer_token_file))
+    end
+  end
+
+  defp token_file(path) when is_binary(path) do
+    with {:ok, content} <- File.read(path),
+         value when value != "" <- String.trim(content) do
+      {:ok, value}
+    else
+      _ -> {:error, :no_token}
+    end
+  end
+
+  defp token_file(_), do: {:error, :no_token}
 
   @doc "Адрес пира для раздающих — `{ip, порт}` или `nil`: имя разрешается при каждом вызове."
   def address do
@@ -78,7 +100,8 @@ defmodule Kitsunebi.Peer do
   def stream(hex, offset, on_data) do
     uri = URI.parse(url())
 
-    with {:ok, conn} <-
+    with {:ok, token} <- token(),
+         {:ok, conn} <-
            Mint.HTTP.connect(String.to_existing_atom(uri.scheme), uri.host, uri.port,
              mode: :passive,
              protocols: [:http1]
@@ -88,7 +111,7 @@ defmodule Kitsunebi.Peer do
              conn,
              "GET",
              "/recall/#{hex}/stream",
-             [{"kitsunebi-peer-token", token()}, {"range", "bytes=#{offset}-"}],
+             [{"kitsunebi-peer-token", token}, {"range", "bytes=#{offset}-"}],
              nil
            ) do
       try do
@@ -133,15 +156,22 @@ defmodule Kitsunebi.Peer do
 
   # JSON-запрос к пиру.
   defp call(method, path, body) do
-    if configured?(), do: do_call(method, path, body, @call_timeout), else: {:error, :no_peer}
+    with true <- configured?() || {:error, :no_peer},
+         {:ok, token} <- token() |> log_missing() do
+      do_call(method, path, body, token, @call_timeout)
+    end
   end
 
-  defp do_call(method, path, body, timeout) do
+  defp log_missing({:error, :no_token} = error), do: log(error)
+  defp log_missing(found), do: found
+
+  # `token` — `nil` только для `/health`: пир отвечает на него всем.
+  defp do_call(method, path, body, token, timeout) do
     uri = URI.parse(url())
     payload = if body, do: Jason.encode!(body), else: nil
 
     headers =
-      [{"kitsunebi-peer-token", token()}] ++
+      if(token, do: [{"kitsunebi-peer-token", token}], else: []) ++
         if(payload, do: [{"content-type", "application/json"}], else: [])
 
     with {:ok, conn} <-
