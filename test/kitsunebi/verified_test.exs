@@ -92,6 +92,37 @@ defmodule Kitsunebi.VerifiedTest do
     assert get(ctx, hex, "verified", [{"range", "bytes=300000-"}]).status == 416
   end
 
+  test "a range across many chunks of the store is read once and still checks", ctx do
+    # Куски хранилища (FastCDC) не совпадают с группами по 16 КиБ: группы режутся из одного потока.
+    size = 3 * 1024 * 1024 + 777
+    data = :crypto.strong_rand_bytes(size)
+    hex = upload(ctx, ctx.ns, data)
+    hash = Base.decode16!(hex, case: :lower)
+
+    [[chunks]] =
+      Index.query("SELECT count(*) FROM object_chunks WHERE ns = ?1 AND object = ?2", [
+        Index.ns_key(ctx.issuer, ctx.ns),
+        {:blob, hash}
+      ])
+
+    assert chunks > 1
+
+    for {first, last} <- [{0, size - 1}, {1_000_000, 2_500_000}, {size - 1, size - 1}] do
+      conn = get(ctx, hex, "verified", [{"range", "bytes=#{first}-#{last}"}])
+      assert conn.status == 200
+      ["bytes " <> span] = get_resp_header(conn, "kitsunebi-verified-range")
+
+      [from, to] =
+        span |> String.split("/") |> hd() |> String.split("-") |> Enum.map(&String.to_integer/1)
+
+      assert byte_size(conn.resp_body) ==
+               String.to_integer(hd(get_resp_header(conn, "content-length")))
+
+      assert {:ok, part} = Native.tree_decode(hash, size, from, to + 1, conn.resp_body)
+      assert part == binary_part(data, from, to - from + 1), "#{first}..#{last}"
+    end
+  end
+
   test "the size proof proves the true size by the address alone", ctx do
     for size <- [0, 1, 1025, @group, @group + 1, 300_000] do
       data = :crypto.strong_rand_bytes(size)
