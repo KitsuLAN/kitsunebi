@@ -19,7 +19,7 @@ pub fn meta(html: &[u8], charset: &str) -> Vec<(String, String)> {
     let title: RefCell<Option<String>> = RefCell::new(None);
     let in_title = RefCell::new(false);
     let encoding = Encoding::for_label(charset.as_bytes())
-        .and_then(|e| AsciiCompatibleEncoding::new(e))
+        .and_then(AsciiCompatibleEncoding::new)
         .unwrap_or_else(AsciiCompatibleEncoding::utf_8);
 
     {

@@ -25,7 +25,7 @@ defmodule Kitsunebi.VerifiedTest do
     %{ns: "kitsulan:guild:#{System.unique_integer([:positive])}", sign: sign, issuer: issuer}
   end
 
-  defp call(method, path, headers \\ [], body \\ "") do
+  defp call(method, path, headers, body \\ "") do
     Enum.reduce(headers, conn(method, path, body), fn {k, v}, conn ->
       put_req_header(conn, k, v)
     end)
@@ -79,7 +79,7 @@ defmodule Kitsunebi.VerifiedTest do
 
     # Подменённый байт — проверка не проходит.
     last = byte_size(body) - 1
-    <<head::binary-size(last), byte>> = body
+    <<head::binary-size(^last), byte>> = body
 
     assert {:error, _} =
              Native.tree_decode(hash, 200_000, 16_384, 81_920, head <> <<Bitwise.bxor(byte, 1)>>)

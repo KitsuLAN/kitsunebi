@@ -22,39 +22,58 @@ defmodule Kitsunebi.FakePeer do
   defp json(conn, body),
     do: conn |> put_resp_content_type("application/json") |> send_resp(200, Jason.encode!(body))
 
+  # Как настоящий пир: сбора нет — `nil`, маршрут отвечает `404`.
   defp status_of(hex) do
     s = state()
-    bytes = Map.fetch!(s.files, hex)
-    done = MapSet.member?(s.done, hex)
 
-    %{
-      progress: if(done, do: 1.0, else: 0.5),
-      done: done,
-      peers: 1,
-      seeds: s.seeds,
-      size: byte_size(bytes)
-    }
+    with {:ok, bytes} <- Map.fetch(s.files, hex) do
+      done = MapSet.member?(s.done, hex)
+
+      %{
+        progress: if(done, do: 1.0, else: 0.5),
+        done: done,
+        peers: 1,
+        seeds: s.seeds,
+        size: byte_size(bytes)
+      }
+    else
+      :error -> nil
+    end
   end
+
+  defp reply_status(conn, nil),
+    do:
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(404, ~s({"error":"not_found"}))
+
+  defp reply_status(conn, status), do: json(conn, status)
 
   post "/recall" do
     note({:recall, conn.body_params["hash"], conn.body_params["peers"]})
-    json(conn, status_of(conn.body_params["hash"]))
+    reply_status(conn, status_of(conn.body_params["hash"]))
   end
 
   get "/recall/:hex" do
-    json(conn, status_of(hex))
+    reply_status(conn, status_of(hex))
   end
 
   get "/recall/:hex/stream" do
     ["bytes=" <> spec] = get_req_header(conn, "range")
     {offset, "-"} = Integer.parse(spec)
-    bytes = Map.fetch!(state().files, hex)
-    rest = binary_part(bytes, offset, byte_size(bytes) - offset)
-    half = div(byte_size(rest), 2)
-    conn = send_chunked(conn, if(offset > 0, do: 206, else: 200))
-    {:ok, conn} = chunk(conn, binary_part(rest, 0, half))
-    {:ok, conn} = chunk(conn, binary_part(rest, half, byte_size(rest) - half))
-    conn
+
+    case Map.fetch(state().files, hex) do
+      {:ok, bytes} ->
+        rest = binary_part(bytes, offset, byte_size(bytes) - offset)
+        half = div(byte_size(rest), 2)
+        conn = send_chunked(conn, if(offset > 0, do: 206, else: 200))
+        {:ok, conn} = chunk(conn, binary_part(rest, 0, half))
+        {:ok, conn} = chunk(conn, binary_part(rest, half, byte_size(rest) - half))
+        conn
+
+      :error ->
+        reply_status(conn, nil)
+    end
   end
 
   delete "/recall/:hex" do
