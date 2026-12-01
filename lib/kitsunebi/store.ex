@@ -405,9 +405,9 @@ defmodule Kitsunebi.Store do
       end)
 
     with :ok <- result,
-         {:ok, %{meta: %{"preview" => hex}}} <- stat(to, hash),
-         {:ok, preview} <- Base.decode16(hex, case: :lower) do
-      Index.transaction(fn q -> copy_object(q, from, to, preview) end)
+         {:ok, %{meta: meta}} <- stat(to, hash) do
+      for copy <- derived(meta), do: Index.transaction(fn q -> copy_object(q, from, to, copy) end)
+      :ok
     else
       :not_found -> :not_found
       _ -> result
@@ -459,14 +459,22 @@ defmodule Kitsunebi.Store do
 
   defp with_derived(ns, hash, fun) do
     case stat(ns, hash) do
-      {:ok, %{meta: %{"preview" => hex}}} = info ->
-        {:ok, preview} = Base.decode16(hex, case: :lower)
-        fun.(ns, preview)
+      {:ok, %{meta: meta}} = info ->
+        for copy <- derived(meta), do: fun.(ns, copy)
         info
 
       other ->
         other
     end
+  end
+
+  # Производные файлы картинки: уменьшенная копия и неподвижный кадр анимации (Р292).
+  defp derived(meta) do
+    for key <- ["preview", "still"],
+        hex = meta[key],
+        is_binary(hex),
+        {:ok, copy} = Base.decode16(hex, case: :lower),
+        do: copy
   end
 
   @doc "Уточнить тип файла по его содержимому (MP4 без видео — звук)."
