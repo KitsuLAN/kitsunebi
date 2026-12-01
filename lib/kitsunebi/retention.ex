@@ -16,11 +16,12 @@ defmodule Kitsunebi.Retention do
   Отпущенный файл живёт торрентом: объект, ссылки ядра, хеши кусков и трекер остаются, поэтому
   хеши торрента считаются до того, как копия уйдёт. Файл без торрента не отпускается.
 
-  Бюджет — `KITSUNEBI_MAX_BYTES`, по умолчанию 90 % диска с данными (Р228). Считаются байты кусков
-  на узле: после отпуска их место освобождает компакция.
+  Бюджет — настройка узла (`Kitsunebi.Settings.max_bytes/0`, ставит администратор KitsuLAN из панели,
+  Р299), без неё — 90 % диска с данными (Р228). Считаются байты кусков на узле: после отпуска их место
+  освобождает компакция.
   """
 
-  alias Kitsunebi.{Native, Probe, Recall, Store, Torrent, Tracker}
+  alias Kitsunebi.{Native, Probe, Recall, Settings, Store, Torrent, Tracker}
 
   require Logger
 
@@ -30,7 +31,7 @@ defmodule Kitsunebi.Retention do
 
   @doc "Сколько байтов кусков может держать узел."
   def budget do
-    case Application.get_env(:kitsunebi, :max_bytes) do
+    case Settings.max_bytes() do
       bytes when is_integer(bytes) and bytes > 0 ->
         bytes
 

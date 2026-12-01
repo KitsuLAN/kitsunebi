@@ -32,6 +32,9 @@ defmodule Kitsunebi.Resumable.Session do
     ]
   end
 
+  @doc "Сколько загрузок по частям идёт — для статистики узла (Р299)."
+  def count, do: DynamicSupervisor.count_children(@supervisor).active
+
   @doc """
   Новая загрузка в неймспейс `ns` (имя) не больше `max` байтов; `length` — заявленный размер или
   `nil`. Ответ — адрес (id).

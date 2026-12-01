@@ -18,19 +18,6 @@ if System.get_env("KITSUNEBI_CORS_ORIGINS"),
 if port = System.get_env("KITSUNEBI_PORT"), do: config(:kitsunebi, port: String.to_integer(port))
 if dir = System.get_env("KITSUNEBI_DATA_DIR"), do: config(:kitsunebi, data_dir: dir)
 
-# Удержание больших файлов (Ш6г): бюджет узла в байтах (по умолчанию 90 % диска с данными). От скольких
-# людей рой здоров — по правилу размещения ядра (Ш6е).
-for {env, key} <- [
-      {"KITSUNEBI_MAX_BYTES", :max_bytes}
-    ],
-    value = System.get_env(env),
-    value not in [nil, ""] do
-  case Integer.parse(value) do
-    {number, ""} when number > 0 -> config :kitsunebi, [{key, number}]
-    _ -> raise "#{env} — целое больше нуля, получено: #{value}"
-  end
-end
-
 # Пир узла (Ш6д): адрес его API во внутренней сети, общий токен, адрес пира для раздающих (`ip:порт`
 # или `имя:порт`, Р244) и каталог, куда он собирает файлы (общий том).
 for {env, key} <- [

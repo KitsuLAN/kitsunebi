@@ -17,7 +17,9 @@ defmodule Kitsunebi.Application do
         Kitsunebi.HTTP.ClientAddress.Proxies,
         Kitsunebi.Tracker,
         # Возврат отпущенных копий из роя через пира узла (Ш6д).
-        Kitsunebi.Recall
+        Kitsunebi.Recall,
+        # Статистика узла для панели администратора KitsuLAN (Р299).
+        Kitsunebi.Stats
       ] ++ Kitsunebi.Resumable.child_specs() ++ http()
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: Kitsunebi.Supervisor)

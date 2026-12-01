@@ -13,10 +13,15 @@ defmodule Kitsunebi.Peer do
   require Logger
 
   @call_timeout 70_000
+  @health_timeout 2_000
   @stream_timeout 65_000
 
   @doc "Есть ли пир."
   def configured?, do: is_binary(url()) and url() != ""
+
+  @doc "Отвечает ли пир (`/health`, 2 секунды) — для статистики узла (Р299)."
+  def alive?,
+    do: configured?() and match?({:ok, _}, do_call("GET", "/health", nil, @health_timeout))
 
   defp url, do: Application.get_env(:kitsunebi, :peer_url)
   defp token, do: Application.get_env(:kitsunebi, :peer_token, "")
@@ -128,10 +133,10 @@ defmodule Kitsunebi.Peer do
 
   # JSON-запрос к пиру.
   defp call(method, path, body) do
-    if configured?(), do: do_call(method, path, body), else: {:error, :no_peer}
+    if configured?(), do: do_call(method, path, body, @call_timeout), else: {:error, :no_peer}
   end
 
-  defp do_call(method, path, body) do
+  defp do_call(method, path, body, timeout) do
     uri = URI.parse(url())
     payload = if body, do: Jason.encode!(body), else: nil
 
@@ -142,11 +147,12 @@ defmodule Kitsunebi.Peer do
     with {:ok, conn} <-
            Mint.HTTP.connect(String.to_existing_atom(uri.scheme), uri.host, uri.port,
              mode: :passive,
-             protocols: [:http1]
+             protocols: [:http1],
+             transport_opts: [timeout: timeout]
            ),
          {:ok, conn, ref} <- Mint.HTTP.request(conn, method, path, headers, payload) do
       try do
-        collect(conn, ref, %{status: nil, body: []})
+        collect(conn, ref, %{status: nil, body: []}, timeout)
       after
         Mint.HTTP.close(conn)
       end
@@ -156,8 +162,8 @@ defmodule Kitsunebi.Peer do
     end
   end
 
-  defp collect(conn, ref, acc) do
-    case Mint.HTTP.recv(conn, 0, @call_timeout) do
+  defp collect(conn, ref, acc, timeout) do
+    case Mint.HTTP.recv(conn, 0, timeout) do
       {:ok, conn, responses} ->
         acc =
           Enum.reduce(responses, acc, fn
@@ -167,7 +173,7 @@ defmodule Kitsunebi.Peer do
             _, acc -> acc
           end)
 
-        if Map.get(acc, :done), do: reply(acc), else: collect(conn, ref, acc)
+        if Map.get(acc, :done), do: reply(acc), else: collect(conn, ref, acc, timeout)
 
       {:error, _conn, reason, _} ->
         log({:error, reason})

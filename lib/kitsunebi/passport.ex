@@ -12,6 +12,9 @@ defmodule Kitsunebi.Passport do
     торрентов неймспейса, Ш6б: трекер, веб-сид, `.torrent`; открывает и скачивание); `resource` —
     `*` или `blake3:<hex>`; `max_bytes` — предел загрузки. `cas:preview` — превью ссылок (Ш6в), только
     ядру.
+  - Узел целиком (Р299, панель администратора KitsuLAN): `node:stats` — статистика, `node:settings` —
+    настройки; без неймспейса (`verify_node/2`). Узел доверяет их всякому подписанту из списка: в
+    Compose KitsuLAN он один — ядро своего инстанса.
   - `iat` и `exp` обязательны; часы сверяются с допуском. Срок проверяется только в начале запроса:
     большая загрузка может длиться дольше паспорта.
   """
@@ -35,6 +38,24 @@ defmodule Kitsunebi.Passport do
   end
 
   def verify(_token, _action, _namespace, _hash, _now), do: {:error, :invalid}
+
+  @doc """
+  Проверить паспорт на действие с узлом целиком (Р299): `node:stats` или `node:settings`, без
+  неймспейса и файла. Ошибки — как у `verify/5`.
+  """
+  def verify_node(token, action, now \\ System.system_time(:second))
+
+  def verify_node(token, action, now)
+      when is_binary(token) and action in ["node:stats", "node:settings"] do
+    with {:ok, claims} <- decode(token),
+         :ok <- check_time(claims, now) do
+      if claims["action"] == action and claims["namespace"] in [nil, ""],
+        do: {:ok, claims},
+        else: {:error, :forbidden}
+    end
+  end
+
+  def verify_node(_token, _action, _now), do: {:error, :invalid}
 
   @doc "Подписать паспорт ключом `private` (32 байта) — для тестов и инструментов."
   def sign(claims, private) do

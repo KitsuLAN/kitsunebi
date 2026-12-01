@@ -598,7 +598,8 @@ defmodule Kitsunebi.Store do
   # перестаёт действовать сама.
   @backup_hold_ttl 86_400
 
-  defp backup_hold?(now) do
+  @doc "Идёт ли бэкап: метка `.backup-hold` свежее суток (и для статистики узла, Р299)."
+  def backup_hold?(now \\ System.system_time(:second)) do
     path = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), ".backup-hold")
 
     case File.stat(path, time: :posix) do

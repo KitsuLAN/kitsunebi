@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.HTTP.Node do
+  @moduledoc """
+  Узел целиком — для ядра KitsuLAN, его панели администратора (Р299). Паспорт — без неймспейса, с
+  действием `node:stats` или `node:settings` (`Kitsunebi.Passport.verify_node/2`):
+
+  - `GET /v1/node/stats` (`node:stats`) — статистика узла (`Kitsunebi.Stats`), не старше минуты.
+  - `POST /v1/node/usage` (`node:stats`), тело `{"namespaces": [имя, …]}` — до 1000 имён: сколько
+    файлов и байтов в каждом неймспейсе.
+  - `GET /v1/node/settings` и `PUT` (`node:settings`) — настройки узла (`Kitsunebi.Settings`):
+    `{"max_bytes": байты | null}` — бюджет (`null` — 90 % диска); в ответе ещё бюджет в действии
+    (`budget_bytes`) и размер диска.
+
+  Паспорт — только в заголовке (`Authorization: Bearer` или `Kitsunebi-Passport`): из строки запроса
+  он попал бы в журналы. Край KitsuLAN эти адреса наружу не пускает — ядро ходит по внутреннему.
+  """
+
+  use Plug.Router
+
+  alias Kitsunebi.{Passport, Settings, Stats}
+
+  plug(:match)
+  plug(:dispatch)
+
+  get "/stats" do
+    with {:ok, _} <- authorize(conn, "node:stats") do
+      json(conn, 200, Stats.get())
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  post "/usage" do
+    with {:ok, _} <- authorize(conn, "node:stats"),
+         {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 300_000),
+         {:ok, %{"namespaces" => names}} when is_list(names) <- Jason.decode(body),
+         true <- length(names) <= Stats.max_namespaces(),
+         true <- Enum.all?(names, &(is_binary(&1) and &1 != "" and byte_size(&1) <= 256)) do
+      json(conn, 200, Stats.usage(Enum.uniq(names)))
+    else
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  get "/settings" do
+    with {:ok, _} <- authorize(conn, "node:settings") do
+      json(conn, 200, Stats.settings())
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  put "/settings" do
+    with {:ok, _} <- authorize(conn, "node:settings"),
+         {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 1024),
+         {:ok, %{"max_bytes" => max}} <- Jason.decode(body),
+         true <- is_nil(max) or (is_integer(max) and max > 0) do
+      :ok = Settings.put_max_bytes(max)
+      Stats.forget()
+      json(conn, 200, Stats.settings())
+    else
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  match _ do
+    send_resp(conn, 404, "")
+  end
+
+  defp authorize(conn, action) do
+    token =
+      List.first(get_req_header(conn, "kitsunebi-passport")) ||
+        case get_req_header(conn, "authorization") do
+          ["Bearer " <> token] -> token
+          _ -> nil
+        end
+
+    Passport.verify_node(token, action)
+  end
+
+  defp deny(conn, :expired), do: error(conn, 401, "passport_expired")
+  defp deny(conn, :forbidden), do: error(conn, 403, "passport_forbidden")
+  defp deny(conn, _), do: error(conn, 401, "passport_invalid")
+
+  defp error(conn, status, code),
+    do: conn |> put_resp_header("kitsunebi-error", code) |> json(status, %{error: code})
+
+  defp json(conn, status, body) do
+    conn
+    |> put_resp_content_type("application/json")
+    |> put_resp_header("cache-control", "no-store")
+    |> send_resp(status, Jason.encode!(body))
+  end
+end

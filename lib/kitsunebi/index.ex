@@ -17,6 +17,8 @@ defmodule Kitsunebi.Index do
     по содержимому, не по неймспейсу; уходят вместе с последним объектом с таким содержимым.
   - `previews` — превью ссылок по адресу (Ш6в): карточка или «превью нет», со сроком.
   - `probes` — пробы раздающих (Ш6д): файл, человек, когда, прошла ли.
+  - `settings` — настройки узла, которые меняет администратор KitsuLAN (Р299, `Kitsunebi.Settings`):
+    имя и значение в JSON.
 
   Ключ неймспейса — rapidhash v3 имени (Р17), в SQLite — знаковое 64-битное. Доступ к индексу —
   через один процесс: записи упорядочены, транзакции короткие.
@@ -30,8 +32,8 @@ defmodule Kitsunebi.Index do
   # одна, остальные байты — мусор для компакции; ссылки пересчитываются по манифестам. Версия 3 —
   # торренты (Ш6б), 4 — превью ссылок (Ш6в): новые таблицы, старые не меняются. 5 — удержание
   # копий (Ш6г): у `objects` — срок, закрепы и есть ли копия. 6 — пробы раздающих (Ш6д). 7 — порог
-  # здоровья роя у объекта (Ш6е).
-  @version 7
+  # здоровья роя у объекта (Ш6е). 8 — настройки узла (Р299): новая таблица.
+  @version 8
 
   @schema [
     """
@@ -73,6 +75,7 @@ defmodule Kitsunebi.Index do
     CREATE TABLE IF NOT EXISTS previews (
       url TEXT NOT NULL PRIMARY KEY, result TEXT NOT NULL, expires_at INTEGER NOT NULL)
     """,
+    "CREATE TABLE IF NOT EXISTS settings (name TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
     """
     CREATE TABLE IF NOT EXISTS shards (
       id INTEGER PRIMARY KEY, length INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0,
