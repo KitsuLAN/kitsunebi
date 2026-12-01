@@ -19,6 +19,9 @@ defmodule Kitsunebi.Index do
   - `probes` — пробы раздающих (Ш6д): файл, человек, когда, прошла ли.
   - `settings` — настройки узла, которые меняет администратор KitsuLAN (Р299, `Kitsunebi.Settings`):
     имя и значение в JSON.
+  - `outboards` и `outboard_chunks` — дерево BLAKE3 файла для проверяемой раздачи (Р301): размер и
+    куски, как у манифеста файла. По содержимому, не по неймспейсу; уходит вместе с последним
+    объектом с таким содержимым.
 
   Ключ неймспейса — от подписанта паспорта и имени (`ns_key/2`, Р300), в SQLite — знаковое 64-битное. Доступ к индексу —
   через один процесс: записи упорядочены, транзакции короткие.
@@ -32,8 +35,9 @@ defmodule Kitsunebi.Index do
   # одна, остальные байты — мусор для компакции; ссылки пересчитываются по манифестам. Версия 3 —
   # торренты (Ш6б), 4 — превью ссылок (Ш6в): новые таблицы, старые не меняются. 5 — удержание
   # копий (Ш6г): у `objects` — срок, закрепы и есть ли копия. 6 — пробы раздающих (Ш6д). 7 — порог
-  # здоровья роя у объекта (Ш6е). 8 — настройки узла (Р299): новая таблица.
-  @version 8
+  # здоровья роя у объекта (Ш6е). 8 — настройки узла (Р299): новая таблица. 9 — дерево BLAKE3
+  # файла (Р301): новые таблицы.
+  @version 9
 
   @schema [
     """
@@ -76,6 +80,11 @@ defmodule Kitsunebi.Index do
       url TEXT NOT NULL PRIMARY KEY, result TEXT NOT NULL, expires_at INTEGER NOT NULL)
     """,
     "CREATE TABLE IF NOT EXISTS settings (name TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS outboards (hash BLOB NOT NULL PRIMARY KEY, size INTEGER NOT NULL)",
+    """
+    CREATE TABLE IF NOT EXISTS outboard_chunks (
+      hash BLOB NOT NULL, idx INTEGER NOT NULL, chunk BLOB NOT NULL, PRIMARY KEY (hash, idx))
+    """,
     """
     CREATE TABLE IF NOT EXISTS shards (
       id INTEGER PRIMARY KEY, length INTEGER NOT NULL, sealed INTEGER NOT NULL DEFAULT 0,

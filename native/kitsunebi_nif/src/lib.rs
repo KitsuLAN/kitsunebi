@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Горячие пути Kitsunebi на Rust (Р207): BLAKE3 файла и кусков, нарезка FastCDC. Всё остальное —
-//! на BEAM. Долгие вызовы — на «грязных» планировщиках.
+//! Горячие пути Kitsunebi на Rust (Р207): BLAKE3 файла и кусков, нарезка FastCDC, дерево BLAKE3 для
+//! проверяемой раздачи (Р301). Всё остальное — на BEAM. Долгие вызовы — на «грязных» планировщиках.
 
 use rustler::{Binary, Env, NewBinary, ResourceArc};
 use std::sync::Mutex;
 
 mod page;
 mod torrent;
+mod tree;
 
 /// Кусок хранения — FastCDC от 16 до 256 КиБ, в среднем 64 КиБ (Р208).
 const CHUNK_MIN: usize = 16 * 1024;
@@ -75,6 +76,85 @@ fn fastcdc_cut(data: Binary, last: bool) -> Vec<u32> {
 #[rustler::nif(schedule = "DirtyCpu")]
 fn thumbhash<'a>(env: Env<'a>, width: usize, height: usize, rgba: Binary) -> Binary<'a> {
     to_binary(env, &thumbhash::rgba_to_thumb_hash(width, height, rgba.as_slice()))
+}
+
+rustler::atoms! {
+    parent,
+    leaf,
+}
+
+/// Строитель дерева BLAKE3 файла (Р301): адрес и дерево одним проходом.
+pub struct TreeResource(Mutex<Option<tree::TreeBuilder>>);
+
+#[rustler::resource_impl]
+impl rustler::Resource for TreeResource {}
+
+#[rustler::nif]
+fn tree_new() -> ResourceArc<TreeResource> {
+    ResourceArc::new(TreeResource(Mutex::new(Some(tree::TreeBuilder::new()))))
+}
+
+/// Подать байты; ответ — пары узлов дерева, закрывшихся за этот вызов.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn tree_update<'a>(env: Env<'a>, builder: ResourceArc<TreeResource>, data: Binary) -> Binary<'a> {
+    let pairs = builder
+        .0
+        .lock()
+        .expect("строитель отравлен")
+        .as_mut()
+        .expect("строитель уже закрыт")
+        .update(data.as_slice());
+    to_binary(env, &pairs)
+}
+
+/// `{корень, пары}`: BLAKE3 файла и пары правого края дерева. Строитель после этого пуст.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn tree_finish<'a>(env: Env<'a>, builder: ResourceArc<TreeResource>) -> (Binary<'a>, Binary<'a>) {
+    let (root, pairs) = builder
+        .0
+        .lock()
+        .expect("строитель отравлен")
+        .take()
+        .expect("строитель уже закрыт")
+        .finish();
+    (to_binary(env, &root), to_binary(env, &pairs))
+}
+
+/// План ответа на запрос байтов `start..end` файла размера `size`: `{первый, конец, шаги}`, где
+/// шаг — `{:parent, смещение в дереве}` или `{:leaf, начало, длина}`.
+#[rustler::nif]
+fn tree_plan<'a>(env: Env<'a>, size: u64, start: u64, end: u64) -> (u64, u64, Vec<rustler::Term<'a>>) {
+    use rustler::Encoder;
+    let (first, last, steps) = tree::plan(size, start, end);
+    let steps = steps
+        .into_iter()
+        .map(|step| match step {
+            tree::Step::Parent(at) => (parent(), at).encode(env),
+            tree::Step::Leaf(from, len) => (leaf(), from, len as u64).encode(env),
+        })
+        .collect();
+    (first, last, steps)
+}
+
+/// Проверить ответ на запрос байтов `start..end` по корню: `{:ok, данные групп}` или
+/// `{:error, причина}`.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn tree_decode<'a>(
+    env: Env<'a>,
+    root: Binary,
+    size: u64,
+    start: u64,
+    end: u64,
+    encoded: Binary,
+) -> rustler::Term<'a> {
+    use rustler::Encoder;
+    let Ok(root) = <[u8; 32]>::try_from(root.as_slice()) else {
+        return (rustler::types::atom::error(), "корень — не 32 байта").encode(env);
+    };
+    match tree::decode(root, size, start, end, encoded.as_slice()) {
+        Ok(data) => (rustler::types::atom::ok(), to_binary(env, &data)).encode(env),
+        Err(reason) => (rustler::types::atom::error(), reason).encode(env),
+    }
 }
 
 /// Хеши торрента файла (Ш6б): v1, v2 и v3 одним проходом.

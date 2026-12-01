@@ -12,6 +12,8 @@ crate-type = ["cdylib"]
 [dependencies]
 rustler = "0.38"
 blake3 = "1.8"
+# Дерево BLAKE3 для проверяемой раздачи (Р301): формат, план и разбор ответа.
+bao-tree = { version = "0.17", default-features = false }
 fastcdc = "5.0"
 thumbhash = "0.1"
 sha1 = "0.10"
