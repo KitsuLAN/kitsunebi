@@ -34,7 +34,7 @@ defmodule Kitsunebi.Passport do
   def verify(token, action, namespace, hash, now \\ System.system_time(:second))
 
   def verify(token, action, namespace, hash, now) when is_binary(token) do
-    with {:ok, claims} <- decode(token),
+    with {:ok, claims} <- signed(token, "JWT"),
          :ok <- check_time(claims, now) do
       check_scope(claims, action, namespace, hash)
     end
@@ -50,7 +50,7 @@ defmodule Kitsunebi.Passport do
 
   def verify_node(token, action, now)
       when is_binary(token) and action in ["node:stats", "node:settings"] do
-    with {:ok, claims} <- decode(token),
+    with {:ok, claims} <- signed(token, "JWT"),
          :ok <- check_time(claims, now) do
       if claims["action"] == action and claims["namespace"] in [nil, ""],
         do: {:ok, claims},
@@ -72,10 +72,15 @@ defmodule Kitsunebi.Passport do
   @doc "`iss` для открытого ключа."
   def issuer(public), do: "kitsulan:" <> Base.encode16(public, case: :lower)
 
-  defp decode(token) do
+  @doc """
+  Проверить подпись JWS доверенного подписанта с заголовком `typ` и вернуть поля. Общее у паспорта
+  (`JWT`) и указателя релиза (`kitsunebi-release`, `Kitsunebi.Release`): по `typ` одно не выдать за
+  другое. Ошибка — `{:error, :invalid}`.
+  """
+  def signed(token, typ) when is_binary(token) do
     with [header64, payload64, signature64] <- String.split(token, "."),
          {:ok, header} <- json(header64),
-         %{"alg" => "EdDSA"} <- header,
+         %{"alg" => "EdDSA", "typ" => ^typ} <- header,
          {:ok, claims} <- json(payload64),
          {:ok, signature} <- Base.url_decode64(signature64, padding: false),
          {:ok, public} <- trusted_key(claims["iss"]),
