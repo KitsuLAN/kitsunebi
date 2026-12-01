@@ -6,7 +6,7 @@ defmodule Kitsunebi.HTTP.Node do
 
   - `GET /v1/node/stats` (`node:stats`) — статистика узла (`Kitsunebi.Stats`), не старше минуты.
   - `POST /v1/node/usage` (`node:stats`), тело `{"namespaces": [имя, …]}` — до 1000 имён: сколько
-    файлов и байтов в каждом неймспейсе.
+    файлов и байтов в каждом неймспейсе подписанта паспорта (Р300).
   - `GET /v1/node/settings` и `PUT` (`node:settings`) — настройки узла (`Kitsunebi.Settings`):
     `{"max_bytes": байты | null}` — бюджет (`null` — 90 % диска); в ответе ещё бюджет в действии
     (`budget_bytes`) и размер диска.
@@ -31,12 +31,12 @@ defmodule Kitsunebi.HTTP.Node do
   end
 
   post "/usage" do
-    with {:ok, _} <- authorize(conn, "node:stats"),
+    with {:ok, claims} <- authorize(conn, "node:stats"),
          {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 300_000),
          {:ok, %{"namespaces" => names}} when is_list(names) <- Jason.decode(body),
          true <- length(names) <= Stats.max_namespaces(),
          true <- Enum.all?(names, &(is_binary(&1) and &1 != "" and byte_size(&1) <= 256)) do
-      json(conn, 200, Stats.usage(Enum.uniq(names)))
+      json(conn, 200, Stats.usage(claims["iss"], Enum.uniq(names)))
     else
       {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
       _ -> error(conn, 400, "bad_request")

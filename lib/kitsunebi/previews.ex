@@ -36,8 +36,9 @@ defmodule Kitsunebi.Previews do
   @pictures ~w(image/png image/jpeg image/gif image/webp image/avif)
 
   @doc """
-  Превью ссылки для неймспейса `ns` (имя): `{:ok, карточка}` или `:none`. В карточке `image` — файл
-  неймспейса `{blake3, size, mime, meta}` или `nil`.
+  Превью ссылки для неймспейса с ключом `ns` (`Index.ns_key/2`): `{:ok, карточка}` или `:none`. В
+  карточке `image` — файл неймспейса `{blake3, size, mime, meta}` или `nil`. Кеш — по адресу на весь
+  узел (страница публичная); где лежит картинка из кеша, он помнит ключом неймспейса.
   """
   def preview(ns, url) do
     case cached(url) do
@@ -81,15 +82,14 @@ defmodule Kitsunebi.Previews do
   end
 
   # Картинка карточки из кеша могла лечь в другой неймспейс или уйти со сборщиком.
-  defp with_image_in(ns, url, %{"image" => %{"blake3" => hex, "ns" => from}} = card) do
+  defp with_image_in(ns, url, %{"image" => %{"blake3" => hex, "ns_key" => from}} = card) do
     hash = Base.decode16!(hex, case: :lower)
-    to = Index.ns_key(ns)
 
     cond do
-      match?({:ok, _}, Store.stat(to, hash)) ->
+      match?({:ok, _}, Store.stat(ns, hash)) ->
         {:ok, reply(ns, card)}
 
-      Store.copy(Index.ns_key(from), to, hash) == :ok ->
+      Store.copy(from, ns, hash) == :ok ->
         {:ok, reply(ns, card)}
 
       true ->
@@ -103,7 +103,7 @@ defmodule Kitsunebi.Previews do
   defp reply(ns, card) do
     image =
       with %{"blake3" => hex} <- card["image"],
-           {:ok, info} <- Store.stat(Index.ns_key(ns), Base.decode16!(hex, case: :lower)) do
+           {:ok, info} <- Store.stat(ns, Base.decode16!(hex, case: :lower)) do
         %{blake3: hex, size: info.size, mime: info.mime, meta: info.meta}
       else
         _ -> nil
@@ -123,8 +123,11 @@ defmodule Kitsunebi.Previews do
             case store_image(ns, body) do
               {:ok, hex} ->
                 {{:ok,
-                  %{"type" => "image", "url" => url, "image" => %{"blake3" => hex, "ns" => ns}}},
-                 @success_ttl}
+                  %{
+                    "type" => "image",
+                    "url" => url,
+                    "image" => %{"blake3" => hex, "ns_key" => ns}
+                  }}, @success_ttl}
 
               :none ->
                 {:none, @failure_ttl}
@@ -193,7 +196,7 @@ defmodule Kitsunebi.Previews do
       with url when is_binary(url) <- image_url && absolute(final, image_url),
            {:ok, %{body: bytes}} <- Outbound.get(url, max_bytes: @fetch_bytes, accept: "image/*"),
            {:ok, hex} <- store_image(ns, bytes) do
-        {%{"blake3" => hex, "ns" => ns}, @success_ttl}
+        {%{"blake3" => hex, "ns_key" => ns}, @success_ttl}
       else
         {:error, reason} -> {nil, if(fetch_failed(reason), do: @retry_ttl, else: @success_ttl)}
         _ -> {nil, @success_ttl}
@@ -283,11 +286,10 @@ defmodule Kitsunebi.Previews do
              size: :VIPS_SIZE_DOWN
            ),
          {:ok, webp} <- Image.write_to_buffer(small, ".webp[Q=82,strip]") do
-      ns_key = Index.ns_key(ns)
-      {:ok, up} = Store.feed(Store.upload(ns_key, byte_size(webp)), webp)
+      {:ok, up} = Store.feed(Store.upload(ns, byte_size(webp)), webp)
 
       with {:ok, info} <- Store.finish(up) do
-        Kitsunebi.Images.process(ns_key, info.hash, info.mime)
+        Kitsunebi.Images.process(ns, info.hash, info.mime)
         {:ok, Base.encode16(info.hash, case: :lower)}
       end
     else

@@ -93,7 +93,7 @@ defmodule Kitsunebi.Retention do
   # Хеши торрента — до отпуска: копия без них ушла бы безвозвратно.
   defp prepare(now) do
     for {ns, hash} <- Store.without_torrent(now) do
-      case Torrent.hashes_in(ns, hash) do
+      case Torrent.hashes(ns, hash) do
         {:ok, _} -> :ok
         other -> Logger.warning("удержание: торрент не посчитан — #{inspect(other)}")
       end

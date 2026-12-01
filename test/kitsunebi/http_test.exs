@@ -127,6 +127,67 @@ defmodule Kitsunebi.HTTPTest do
     assert call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{token}").status == 401
   end
 
+  test "a namespace belongs to its signer: another instance's namespace of the same name is apart",
+       ctx do
+    {public, private} = :crypto.generate_key(:eddsa, :ed25519)
+    other = Passport.issuer(public)
+
+    Application.put_env(
+      :kitsunebi,
+      :trusted_issuers,
+      Application.get_env(:kitsunebi, :trusted_issuers) ++ [other]
+    )
+
+    now = System.system_time(:second)
+
+    # Второй инстанс — тот же неймспейс по имени, свой ключ.
+    theirs = fn claims ->
+      %{"iss" => other, "sub" => "1", "namespace" => ctx.ns, "iat" => now, "exp" => now + 300}
+      |> Map.merge(claims)
+      |> Passport.sign(private)
+    end
+
+    data = :crypto.strong_rand_bytes(90_000)
+    %{"blake3" => hex} = Jason.decode!(upload(ctx, data).resp_body)
+    assert call(:get, download_url(ctx, hex)).status == 200
+
+    their_download = theirs.(%{"action" => "cas:download", "resource" => "*"})
+    assert call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{their_download}").status == 404
+
+    their_upload = theirs.(%{"action" => "cas:upload", "max_bytes" => 10_000_000})
+
+    head =
+      call(:head, "/v1/ns/#{ctx.ns}/blob/#{hex}", "", [
+        {"authorization", "Bearer " <> their_upload}
+      ])
+
+    assert head.status == 404
+
+    their_ref = theirs.(%{"action" => "cas:ref", "resource" => "blake3:" <> hex})
+
+    assert call(:post, "/v1/ns/#{ctx.ns}/blob/#{hex}/ref", "", [{"kitsunebi-passport", their_ref}]).status ==
+             404
+
+    usage = fn sign ->
+      token = sign.(%{"action" => "node:stats", "namespace" => nil})
+      body = Jason.encode!(%{namespaces: [ctx.ns]})
+      conn = call(:post, "/v1/node/usage", body, [{"authorization", "Bearer " <> token}])
+      Jason.decode!(conn.resp_body)[ctx.ns]["files"]
+    end
+
+    assert usage.(&ctx.passport.(&1, nil)) == 1
+    assert usage.(theirs) == 0
+
+    # Их загрузка тех же байтов — их файл; наш от этого не меняется.
+    assert call(:put, "/v1/ns/#{ctx.ns}/blob", data, [
+             {"authorization", "Bearer " <> their_upload}
+           ]).status == 201
+
+    assert call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{their_download}").status == 200
+    assert usage.(theirs) == 1
+    assert usage.(&ctx.passport.(&1, nil)) == 1
+  end
+
   test "references from the core: ref and unref of one file", ctx do
     %{"blake3" => hex} = Jason.decode!(upload(ctx, "attachment").resp_body)
     ref = ctx.passport.(%{"action" => "cas:ref", "resource" => "blake3:" <> hex}, nil)

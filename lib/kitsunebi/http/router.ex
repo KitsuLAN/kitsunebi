@@ -78,8 +78,10 @@ defmodule Kitsunebi.HTTP.Router do
     with {:ok, claims} <- authorize(conn, "cas:upload", ns, nil),
          max when is_integer(max) and max > 0 <- claims["max_bytes"] || :no_limit,
          :ok <- Retention.make_room(max) do
-      case Resumable.create(conn, ns, max) do
-        :plain -> upload(conn, Index.ns_key(ns), max)
+      ns_key = Index.ns_key(claims["iss"], ns)
+
+      case Resumable.create(conn, ns_key, max) do
+        :plain -> upload(conn, ns_key, max)
         conn -> conn
       end
     else
@@ -95,10 +97,12 @@ defmodule Kitsunebi.HTTP.Router do
 
   head "/v1/ns/:ns/blob/:hex" do
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, _} <- authorize(conn, "cas:upload", ns, nil) do
+         {:ok, claims} <- authorize(conn, "cas:upload", ns, nil) do
       # Без копии на узле (Ш6г) — «нет»: файл загрузят заново, копия вернётся.
       status =
-        if match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ns), hash)), do: 204, else: 404
+        if match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(claims["iss"], ns), hash)),
+          do: 204,
+          else: 404
 
       send_resp(conn, status, "")
     else
@@ -115,8 +119,8 @@ defmodule Kitsunebi.HTTP.Router do
   # Состояние роя (Ш6г, Р230): есть ли копия на узле, сколько раздают и качают.
   get "/v1/ns/:ns/blob/:hex/swarm" do
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, _claims} <- authorize(conn, "cas:swarm", ns, hash),
-         {:ok, info} <- Store.stat(Index.ns_key(ns), hash) do
+         {:ok, claims} <- authorize(conn, "cas:swarm", ns, hash),
+         {:ok, info} <- Store.stat(Index.ns_key(claims["iss"], ns), hash) do
       json(conn, 200, Retention.swarm_status(hash, info))
     else
       :bad_hash -> send_resp(conn, 404, "")
@@ -138,10 +142,10 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   post "/v1/ns/:ns/previews" do
-    with {:ok, _} <- authorize(conn, "cas:preview", ns, nil),
+    with {:ok, claims} <- authorize(conn, "cas:preview", ns, nil),
          {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 16_384),
          {:ok, %{"url" => url}} when is_binary(url) <- Jason.decode(body) do
-      case Previews.preview(ns, url) do
+      case Previews.preview(Index.ns_key(claims["iss"], ns), url) do
         {:ok, card} -> json(conn, 200, card)
         :none -> send_resp(conn, 204, "")
       end
@@ -226,8 +230,8 @@ defmodule Kitsunebi.HTTP.Router do
 
   defp serve(conn, ns, hex, authorized) do
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, _claims} <- authorized do
-      ns_key = Index.ns_key(ns)
+         {:ok, claims} <- authorized do
+      ns_key = Index.ns_key(claims["iss"], ns)
 
       case Store.stat(ns_key, hash) do
         # Копию узел отпустил (Ш6г): собрать её из роя (Ш6д, Р233).
@@ -463,8 +467,8 @@ defmodule Kitsunebi.HTTP.Router do
 
   defp reference(conn, ns, hex, action, fun) do
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, _claims} <- authorize(conn, action, ns, hash) do
-      case fun.(Index.ns_key(ns), hash) do
+         {:ok, claims} <- authorize(conn, action, ns, hash) do
+      case fun.(Index.ns_key(claims["iss"], ns), hash) do
         {:ok, info} ->
           json(conn, 200, %{
             size: info.size,
@@ -525,11 +529,19 @@ defmodule Kitsunebi.HTTP.Router do
     conn = fetch_query_params(conn)
 
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, _claims} <- authorize(conn, "cas:swarm", ns, hash),
-         {:ok, info} <- Store.stat(Index.ns_key(ns), hash),
+         {:ok, claims} <- authorize(conn, "cas:swarm", ns, hash),
+         ns_key = Index.ns_key(claims["iss"], ns),
+         {:ok, info} <- Store.stat(ns_key, hash),
          name = Torrent.clean_name(conn.query_params["name"] || hex),
          {:ok, torrent} <-
-           Torrent.file(ns, hash, name, passport(conn), Address.base_url(conn), info.on_node) do
+           Torrent.file(
+             {ns, ns_key},
+             hash,
+             name,
+             passport(conn),
+             Address.base_url(conn),
+             info.on_node
+           ) do
       conn
       |> secure_headers()
       |> put_resp_content_type("application/x-bittorrent", nil)
@@ -550,11 +562,13 @@ defmodule Kitsunebi.HTTP.Router do
     query = raw_query(conn.query_string)
 
     with {:ok, claims} <- Passport.verify(token, "cas:swarm", ns, nil),
+         ns_key = Index.ns_key(claims["iss"], ns),
          {:ok, peer} <- announced_peer(conn, query),
-         {:ok, hash, swarm} <- swarm_of(ns, query["info_hash"]) do
-      # Чей пропуск — тот человек; без `sub` — каждый клиент сам по себе.
+         {:ok, hash, swarm} <- swarm_of(ns_key, query["info_hash"]) do
+      # Чей пропуск — тот человек; без `sub` — каждый клиент сам по себе. Рой — по ключу неймспейса:
+      # у неймспейсов двух инстансов с одним именем рои разные (Р300).
       result =
-        Tracker.announce({ns, swarm}, Map.put(peer, :person, claims["sub"] || peer.peer_id))
+        Tracker.announce({ns_key, swarm}, Map.put(peer, :person, claims["sub"] || peer.peer_id))
 
       {v4, v6} =
         result.peers
@@ -618,9 +632,7 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   # Рой — только торрента файла, который есть в неймспейсе пропуска.
-  defp swarm_of(ns, info_hash) when is_binary(info_hash) do
-    ns_key = Index.ns_key(ns)
-
+  defp swarm_of(ns_key, info_hash) when is_binary(info_hash) do
     info_hash
     |> Torrent.by_info_hash()
     |> Enum.find_value({:error, :unknown_torrent}, fn {hash, swarm} ->
@@ -628,7 +640,7 @@ defmodule Kitsunebi.HTTP.Router do
     end)
   end
 
-  defp swarm_of(_ns, _info_hash), do: {:error, :bad_request}
+  defp swarm_of(_ns_key, _info_hash), do: {:error, :bad_request}
 
   # Пока узел собирает файл роя (Ш6д), раздающие получают и адрес его пира: за NAT они подключаются к
   # нему сами (Р244).

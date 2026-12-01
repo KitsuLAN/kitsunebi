@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Горячие пути Kitsunebi на Rust (Р207): BLAKE3 файла и кусков, нарезка FastCDC, rapidhash v3
-//! имени неймспейса. Всё остальное — на BEAM. Долгие вызовы — на «грязных» планировщиках.
+//! Горячие пути Kitsunebi на Rust (Р207): BLAKE3 файла и кусков, нарезка FastCDC. Всё остальное —
+//! на BEAM. Долгие вызовы — на «грязных» планировщиках.
 
 use rustler::{Binary, Env, NewBinary, ResourceArc};
 use std::sync::Mutex;
@@ -69,12 +69,6 @@ fn fastcdc_cut(data: Binary, last: bool) -> Vec<u32> {
         chunks.pop();
     }
     chunks
-}
-
-/// rapidhash v3 имени неймспейса — ключ хранения (Р17). Доступ сверяется по имени, не по хешу.
-#[rustler::nif]
-fn namespace_key(name: Binary) -> u64 {
-    rapidhash::v3::rapidhash_v3(name.as_slice())
 }
 
 /// Заглушка картинки — ThumbHash (около 25 байтов) по RGBA не больше 100×100.

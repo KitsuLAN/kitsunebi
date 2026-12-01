@@ -17,7 +17,7 @@ defmodule Kitsunebi.Resumable.HTTP do
 
   use Plug.Router
 
-  alias Kitsunebi.{Index, Ingest, Torrent}
+  alias Kitsunebi.{Ingest, Torrent}
   alias Kitsunebi.HTTP.Address
   alias Kitsunebi.Resumable.Session, as: Uploads
 
@@ -45,7 +45,7 @@ defmodule Kitsunebi.Resumable.HTTP do
   end
 
   @doc "Ветка `PUT …/blob`: создание загрузки, если есть `Upload-Complete`; иначе `:plain`."
-  def create(conn, ns, max) do
+  def create(conn, ns_key, max) do
     with {:ok, complete} <- field(conn, "upload-complete", &boolean/1),
          {:ok, length} <- optional(conn, "upload-length") do
       if length != nil and length > max do
@@ -55,11 +55,11 @@ defmodule Kitsunebi.Resumable.HTTP do
         |> put_resp_header("kitsunebi-error", "too_large")
         |> json(413, %{error: "too_large"})
       else
-        id = Uploads.create(ns, max, length)
+        id = Uploads.create(ns_key, max, length)
         location = "#{Address.base_url(conn)}/v1/uploads/#{id}"
         conn = inform_created(conn, location, max)
         :ok = Uploads.begin(id, 0, self())
-        receive_part(conn, id, ns, complete, location)
+        receive_part(conn, id, ns_key, complete, location)
       end
     else
       :absent -> :plain
@@ -94,8 +94,8 @@ defmodule Kitsunebi.Resumable.HTTP do
          {:ok, complete} <- required(conn, "upload-complete", &boolean/1) do
       case Uploads.begin(id, offset, self()) do
         :ok ->
-          {:ok, %{ns: ns}} = Uploads.info(id)
-          receive_part(conn, id, ns, complete, nil)
+          {:ok, %{ns_key: ns_key}} = Uploads.info(id)
+          receive_part(conn, id, ns_key, complete, nil)
 
         {:conflict, expected} ->
           conn
@@ -135,13 +135,13 @@ defmodule Kitsunebi.Resumable.HTTP do
 
   # --- Приём байтов ---
 
-  defp receive_part(conn, id, ns, complete, location) do
+  defp receive_part(conn, id, ns_key, complete, location) do
     case pump(conn, id) do
       {:ok, conn} when complete ->
-        case Uploads.finish(id, self(), &Ingest.finish(Index.ns_key(ns), &1)) do
+        case Uploads.finish(id, self(), &Ingest.finish(ns_key, &1)) do
           {:ok, result} ->
             # Торрент большого файла считается сразу: первый `.torrent` не будет ждать.
-            Task.start(fn -> Torrent.hashes(ns, result.hash) end)
+            Task.start(fn -> Torrent.hashes(ns_key, result.hash) end)
             conn |> put_resp_header("upload-complete", "?1") |> json(201, Ingest.reply(result))
 
           {:error, :inconsistent_length} ->

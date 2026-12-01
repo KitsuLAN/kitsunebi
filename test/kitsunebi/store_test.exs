@@ -5,7 +5,7 @@ defmodule Kitsunebi.StoreTest do
   alias Kitsunebi.{Index, Native, Shards, Store}
 
   # Каждый тест — свой неймспейс: хранилище общее на прогон.
-  defp ns, do: Index.ns_key("test:#{System.unique_integer([:positive])}")
+  defp ns, do: Index.ns_key("kitsulan:test", "test:#{System.unique_integer([:positive])}")
 
   defp put(ns, data, part \\ 100_000, max \\ 1_000_000_000) do
     up = Store.upload(ns, max)

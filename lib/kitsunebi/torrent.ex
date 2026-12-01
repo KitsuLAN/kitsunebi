@@ -32,16 +32,11 @@ defmodule Kitsunebi.Torrent do
   defp next_power_of_two(n), do: Integer.pow(2, ceil(:math.log2(n)))
 
   @doc """
-  Хеши кусков файла `hash` неймспейса с именем `ns`: из индекса, иначе — проходом по файлу. Нет
-  файла — `:not_found`.
+  Хеши кусков файла `hash` неймспейса с ключом `ns_key` (`Index.ns_key/2`): из индекса, иначе —
+  проходом по файлу. Нет файла — `:not_found`. Узел считает хеши и прежде, чем отпустить копию
+  (Ш6г): без них файл после этого не скачать никому.
   """
-  def hashes(ns, hash), do: hashes_in(Index.ns_key(ns), hash)
-
-  @doc """
-  То же по ключу неймспейса. Узел считает хеши и прежде, чем отпустить копию (Ш6г): без них файл
-  после этого не скачать никому.
-  """
-  def hashes_in(ns_key, hash) do
+  def hashes(ns_key, hash) do
     case Index.query(
            "SELECT piece_length, size, v1, v3, layer, root FROM torrents WHERE hash = ?1",
            [{:blob, hash}]
@@ -84,7 +79,7 @@ defmodule Kitsunebi.Torrent do
   @doc """
   Словарь `info` файла под именем `name`: `{:ok, %{info: байты, v1: 20 байтов, v2: 32 байта}}`.
   """
-  def info(ns, hash, name) do
+  def info(ns_key, hash, name) do
     name = clean_name(name)
 
     case Index.query("SELECT info, v1, v2 FROM torrent_infos WHERE hash = ?1 AND name = ?2", [
@@ -95,7 +90,7 @@ defmodule Kitsunebi.Torrent do
         {:ok, %{info: info, v1: v1, v2: v2}}
 
       [] ->
-        with {:ok, hashes} <- hashes(ns, hash), do: build_info(hash, name, hashes)
+        with {:ok, hashes} <- hashes(ns_key, hash), do: build_info(hash, name, hashes)
     end
   end
 
@@ -137,9 +132,9 @@ defmodule Kitsunebi.Torrent do
   `piece layers` — у файла больше одного куска. Копии на узле нет (Ш6г) — `web_seed?` ложно, веб-сида
   в файле нет: качать только у раздающих.
   """
-  def file(ns, hash, name, passport, base_url, web_seed? \\ true) do
-    with {:ok, %{info: info}} <- info(ns, hash, name),
-         {:ok, %{layer: layer, root: root}} <- hashes(ns, hash) do
+  def file({ns, ns_key}, hash, name, passport, base_url, web_seed? \\ true) do
+    with {:ok, %{info: info}} <- info(ns_key, hash, name),
+         {:ok, %{layer: layer, root: root}} <- hashes(ns_key, hash) do
       hex = Base.encode16(hash, case: :lower)
 
       # Имя неймспейса — латиница, цифры и `:`: в пути как есть.

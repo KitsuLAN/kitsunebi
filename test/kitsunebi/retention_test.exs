@@ -21,7 +21,13 @@ defmodule Kitsunebi.RetentionTest do
       |> Passport.sign(private)
     end
 
-    %{ns: "kitsulan:guild:#{tag}", other: "kitsulan:direct:#{tag}", sign: sign, now: now}
+    %{
+      ns: "kitsulan:guild:#{tag}",
+      other: "kitsulan:direct:#{tag}",
+      sign: sign,
+      now: now,
+      issuer: issuer
+    }
   end
 
   defp call(method, path, headers \\ [], body \\ "") do
@@ -64,13 +70,14 @@ defmodule Kitsunebi.RetentionTest do
 
   # Люди, которые раздают файл под его именем в неймспейсе `ns`, — по клиенту на человека; пробу
   # куска они прошли (Ш6д: здоровье — по пробам, а не по словам анонса).
-  defp seeders(ns, hash, count, person \\ nil) do
-    {:ok, %{v1: swarm}} = Torrent.info(ns, hash, "file.bin")
+  defp seeders(ctx, ns, hash, count, person \\ nil) do
+    key = Index.ns_key(ctx.issuer, ns)
+    {:ok, %{v1: swarm}} = Torrent.info(key, hash, "file.bin")
 
     for n <- 1..count//1 do
       Kitsunebi.Probe.record(hash, person || "person-#{n}", true)
 
-      Tracker.announce({ns, swarm}, %{
+      Tracker.announce({key, swarm}, %{
         peer_id: String.pad_leading("#{n}", 20, "p"),
         person: person || "person-#{n}",
         ip: {127, 0, 0, n},
@@ -83,15 +90,17 @@ defmodule Kitsunebi.RetentionTest do
   end
 
   defp data(size), do: :crypto.strong_rand_bytes(size)
-  defp on_node?(ns, hash), do: match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ns), hash))
+
+  defp on_node?(ctx, ns, hash),
+    do: match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ctx.issuer, ns), hash))
 
   test "after the term a healthy swarm lets the copy go; the file lives on as a torrent", ctx do
     bytes = data(700_000)
     {hex, hash} = held(ctx, ctx.ns, bytes, ctx.now - 10)
-    seeders(ctx.ns, hash, 2)
+    seeders(ctx, ctx.ns, hash, 2)
 
     Retention.run()
-    refute on_node?(ctx.ns, hash)
+    refute on_node?(ctx, ctx.ns, hash)
 
     # Скачать с узла — нельзя; «файл уже есть» — нет; торрент — без веб-сида.
     download = ctx.sign.(ctx.ns, %{"action" => "cas:download", "resource" => "*"})
@@ -123,14 +132,14 @@ defmodule Kitsunebi.RetentionTest do
 
     # Загрузили снова — копия вернулась, байты те же.
     assert upload(ctx, ctx.ns, bytes).status == 201
-    assert on_node?(ctx.ns, hash)
+    assert on_node?(ctx, ctx.ns, hash)
     back = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}")
     assert {back.status, back.resp_body} == {200, bytes}
   end
 
   test "seeders who did not pass a probe do not make a swarm healthy", ctx do
     {_, hash} = held(ctx, ctx.ns, data(300_000), ctx.now - 10)
-    {:ok, %{v1: swarm}} = Torrent.info(ctx.ns, hash, "file.bin")
+    {:ok, %{v1: swarm}} = Torrent.info(Index.ns_key(ctx.issuer, ctx.ns), hash, "file.bin")
 
     for n <- 1..3 do
       Tracker.announce({ctx.ns, swarm}, %{
@@ -146,7 +155,7 @@ defmodule Kitsunebi.RetentionTest do
 
     Kitsunebi.Probe.record(hash, "unprobed-1", false)
     Retention.run()
-    assert on_node?(ctx.ns, hash)
+    assert on_node?(ctx, ctx.ns, hash)
   end
 
   test "the rule's threshold travels with the term: three people needed, two are not enough",
@@ -157,21 +166,21 @@ defmodule Kitsunebi.RetentionTest do
     assert %{"hold_until" => _} =
              core(ctx, ctx.ns, hex, "hold", %{until: ctx.now - 10, healthy: 3})
 
-    seeders(ctx.ns, hash, 2)
+    seeders(ctx, ctx.ns, hash, 2)
     Retention.run()
-    assert on_node?(ctx.ns, hash)
+    assert on_node?(ctx, ctx.ns, hash)
 
-    seeders(ctx.ns, hash, 3)
+    seeders(ctx, ctx.ns, hash, 3)
     Retention.run()
-    refute on_node?(ctx.ns, hash)
+    refute on_node?(ctx, ctx.ns, hash)
   end
 
   test "two clients of one person are one seeder: the copy stays", ctx do
     {_, hash} = held(ctx, ctx.ns, data(300_000), ctx.now - 10)
-    seeders(ctx.ns, hash, 3, "same-person")
+    seeders(ctx, ctx.ns, hash, 3, "same-person")
     assert Tracker.counts(Torrent.swarms(hash)) == %{seeders: 1, leechers: 0}
     Retention.run()
-    assert on_node?(ctx.ns, hash)
+    assert on_node?(ctx, ctx.ns, hash)
   end
 
   test "within the term or pinned the copy stays even with a healthy swarm", ctx do
@@ -180,30 +189,30 @@ defmodule Kitsunebi.RetentionTest do
     assert %{"pins" => 1} = core(ctx, ctx.ns, pinned_hex, "hold", %{pin: true})
 
     for hash <- [young, pinned] do
-      Torrent.hashes(ctx.ns, hash)
-      seeders(ctx.ns, hash, 3)
+      Torrent.hashes(Index.ns_key(ctx.issuer, ctx.ns), hash)
+      seeders(ctx, ctx.ns, hash, 3)
     end
 
     Retention.run()
-    assert on_node?(ctx.ns, young) and on_node?(ctx.ns, pinned)
+    assert on_node?(ctx, ctx.ns, young) and on_node?(ctx, ctx.ns, pinned)
 
     # Закреп снят — копию можно отпустить.
     assert %{"pins" => 0} = core(ctx, ctx.ns, pinned_hex, "hold", %{pin: false})
     Retention.run()
-    refute on_node?(ctx.ns, pinned)
+    refute on_node?(ctx, ctx.ns, pinned)
   end
 
   test "after the term without seeders the copy stays until the node needs room", ctx do
     {_, hash} = held(ctx, ctx.ns, data(400_000), ctx.now - 1_000_000)
     Retention.run()
-    assert on_node?(ctx.ns, hash)
+    assert on_node?(ctx, ctx.ns, hash)
 
     # Хеши торрента посчитаны до отпуска: без них файл пропал бы.
-    assert {:ok, _} = Torrent.hashes(ctx.ns, hash)
+    assert {:ok, _} = Torrent.hashes(Index.ns_key(ctx.issuer, ctx.ns), hash)
 
     Settings.put_max_bytes(Store.live_bytes() - 1)
     Retention.run()
-    refute on_node?(ctx.ns, hash)
+    refute on_node?(ctx, ctx.ns, hash)
   end
 
   test "an upload over the budget is refused unless copies past their term make room", ctx do
@@ -221,7 +230,7 @@ defmodule Kitsunebi.RetentionTest do
     {_, old} = held(ctx, ctx.other, data(300_000), ctx.now - 2_000_000)
     Settings.put_max_bytes(Store.live_bytes() + 100_000)
     assert upload(ctx, ctx.ns, data(200_000)).status == 201
-    refute on_node?(ctx.other, old)
+    refute on_node?(ctx, ctx.other, old)
   end
 
   test "the same content in two namespaces: the copy goes for both and comes back for both",
@@ -229,12 +238,12 @@ defmodule Kitsunebi.RetentionTest do
     bytes = data(500_000)
     {hex, hash} = held(ctx, ctx.ns, bytes, ctx.now - 10)
     {^hex, ^hash} = held(ctx, ctx.other, bytes, ctx.now - 10)
-    seeders(ctx.other, hash, 2)
+    seeders(ctx, ctx.other, hash, 2)
 
     Retention.run()
-    refute on_node?(ctx.ns, hash) or on_node?(ctx.other, hash)
+    refute on_node?(ctx, ctx.ns, hash) or on_node?(ctx, ctx.other, hash)
 
     assert upload(ctx, ctx.other, bytes).status == 201
-    assert on_node?(ctx.ns, hash) and on_node?(ctx.other, hash)
+    assert on_node?(ctx, ctx.ns, hash) and on_node?(ctx, ctx.other, hash)
   end
 end

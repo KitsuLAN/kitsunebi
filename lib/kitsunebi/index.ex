@@ -20,7 +20,7 @@ defmodule Kitsunebi.Index do
   - `settings` — настройки узла, которые меняет администратор KitsuLAN (Р299, `Kitsunebi.Settings`):
     имя и значение в JSON.
 
-  Ключ неймспейса — rapidhash v3 имени (Р17), в SQLite — знаковое 64-битное. Доступ к индексу —
+  Ключ неймспейса — от подписанта паспорта и имени (`ns_key/2`, Р300), в SQLite — знаковое 64-битное. Доступ к индексу —
   через один процесс: записи упорядочены, транзакции короткие.
   """
 
@@ -85,10 +85,16 @@ defmodule Kitsunebi.Index do
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
-  @doc "Ключ неймспейса для SQLite: rapidhash v3 без знака → со знаком."
-  def ns_key(name) do
-    <<signed::signed-64>> = <<Kitsunebi.Native.namespace_key(name)::unsigned-64>>
-    signed
+  @doc """
+  Ключ неймспейса для SQLite (Р300): первые 8 байтов BLAKE3 от подписанта паспорта и имени, со
+  знаком. Неймспейс привязан к подписанту: у двух инстансов с одним именем — разные неймспейсы, и
+  паспорт одного не открывает файлы другого. Хеш криптографический: граница между инстансами не
+  зависит от того, подберут ли имя под чужой ключ. Подписант — `kitsulan:<hex>` без нулевого байта,
+  разделитель однозначен.
+  """
+  def ns_key(issuer, name) when is_binary(issuer) and is_binary(name) do
+    <<key::signed-64, _::binary>> = Kitsunebi.Native.blake3_hash(issuer <> <<0>> <> name)
+    key
   end
 
   @doc "Строки запроса: список списков значений."
