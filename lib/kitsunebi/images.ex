@@ -10,6 +10,8 @@ defmodule Kitsunebi.Images do
   Размеры читаются из заголовка без распаковки; картинки больше 100 мегапикселей не обрабатываются —
   защита от «бомб». Копия — без метаданных (EXIF снимает и клиент, Р200), с учётом поворота из EXIF.
   У анимации (GIF, анимированный WebP) копии нет: неподвижный первый кадр подменил бы её в ленте.
+  Этот кадр хранится отдельно (`still`, тоже до 800×800 и тоже производный файл) — его отдают по
+  `?still=1`, когда клиент не хочет движения: окно не в фокусе, анимация выключена (Р292).
   Размеры — как картинку покажут: при повороте из EXIF на четверть оборота ширина и высота меняются
   местами, как и у копии.
   """
@@ -29,9 +31,12 @@ defmodule Kitsunebi.Images do
     with {:ok, %{meta: meta, size: size}} when meta == %{} <- Store.stat(ns, hash),
          data = ns |> Store.stream(hash, 0, size - 1) |> Enum.join(),
          {:ok, described} <- describe(data),
-         {:ok, preview} <- store_preview(ns, described.preview) do
+         {:ok, preview} <- store_copy(ns, "preview", described.preview),
+         {:ok, still} <- store_copy(ns, "still", described.still) do
       meta =
-        Map.merge(preview, %{
+        preview
+        |> Map.merge(still)
+        |> Map.merge(%{
           "width" => described.width,
           "height" => described.height,
           "thumbhash" => Base.encode64(described.thumbhash)
@@ -46,33 +51,36 @@ defmodule Kitsunebi.Images do
 
   def process(_ns, _hash, _mime), do: :skip
 
-  @doc "Размеры, ThumbHash и WebP-копия картинки из байтов; у анимации копия — `nil`."
+  @doc """
+  Размеры, ThumbHash и WebP-копия картинки из байтов. У анимации копии нет (`preview` — `nil`), зато
+  есть её неподвижный первый кадр (`still`); у неподвижной картинки — наоборот.
+  """
   def describe(data) do
     with {:ok, image} <- Image.new_from_buffer(data),
          {width, height} = shown_size(image),
          true <- width * height <= @max_pixels or {:error, :too_many_pixels},
-         {:ok, preview} <- preview(data, image),
+         {:ok, copy} <- copy(data),
          {:ok, tiny} <- Operation.thumbnail_buffer(data, @hash_side, height: @hash_side),
          {:ok, rgba} <- rgba(tiny) do
+      animated = animated?(image)
+
       {:ok,
        %{
          width: width,
          height: height,
-         preview: preview,
+         preview: if(animated, do: nil, else: copy),
+         still: if(animated, do: copy),
          thumbhash: Native.thumbhash(Image.width(tiny), Image.height(tiny), rgba)
        }}
     end
   end
 
-  defp preview(data, image) do
-    if animated?(image) do
-      {:ok, nil}
-    else
-      with {:ok, preview} <-
-             Operation.thumbnail_buffer(data, @preview, height: @preview, size: :VIPS_SIZE_DOWN),
-           {:ok, webp} <- Image.write_to_buffer(preview, ".webp[Q=80,strip]") do
-        {:ok, %{data: webp, width: Image.width(preview), height: Image.height(preview)}}
-      end
+  # Уменьшенная WebP-копия; у анимации `thumbnail` берёт первый кадр — он и есть неподвижный кадр.
+  defp copy(data) do
+    with {:ok, copy} <-
+           Operation.thumbnail_buffer(data, @preview, height: @preview, size: :VIPS_SIZE_DOWN),
+         {:ok, webp} <- Image.write_to_buffer(copy, ".webp[Q=80,strip]") do
+      {:ok, %{data: webp, width: Image.width(copy), height: Image.height(copy)}}
     end
   end
 
@@ -106,17 +114,18 @@ defmodule Kitsunebi.Images do
     end
   end
 
-  defp store_preview(_ns, nil), do: {:ok, %{}}
+  # Производный файл — `preview` или `still`: его хеш и размеры под этим ключом в сведениях оригинала.
+  defp store_copy(_ns, _key, nil), do: {:ok, %{}}
 
-  defp store_preview(ns, preview) do
-    {:ok, up} = Store.feed(Store.upload(ns, byte_size(preview.data)), preview.data)
+  defp store_copy(ns, key, copy) do
+    {:ok, up} = Store.feed(Store.upload(ns, byte_size(copy.data)), copy.data)
 
     with {:ok, stored} <- Store.finish(up) do
       {:ok,
        %{
-         "preview" => Base.encode16(stored.hash, case: :lower),
-         "preview_width" => preview.width,
-         "preview_height" => preview.height
+         key => Base.encode16(stored.hash, case: :lower),
+         (key <> "_width") => copy.width,
+         (key <> "_height") => copy.height
        }}
     end
   end

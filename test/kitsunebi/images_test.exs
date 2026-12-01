@@ -122,8 +122,8 @@ defmodule Kitsunebi.ImagesTest do
     assert {meta["preview_width"], meta["preview_height"]} == {120, 90}
   end
 
-  test "an animation keeps its size and placeholder but gets no still preview", ctx do
-    # Кадры разные: одинаковые GIF склеивает в один.
+  # Три разных кадра 64×48: одинаковые GIF склеивает в один.
+  defp animation do
     {:ok, xyz} = Operation.xyz(64, 3 * 48)
     {:ok, frames} = Operation.extract_band(xyz, 1)
     {:ok, frames} = Operation.cast(frames, :VIPS_FORMAT_UCHAR)
@@ -134,9 +134,56 @@ defmodule Kitsunebi.ImagesTest do
       end)
 
     {:ok, gif} = Image.write_to_buffer(frames, ".gif")
-    %{"mime" => "image/gif", "meta" => meta} = put(ctx, gif)
-    assert %{"width" => 64, "thumbhash" => _} = meta
+    gif
+  end
+
+  test "an animation keeps its size and placeholder, gets no preview but a still first frame",
+       ctx do
+    %{"mime" => "image/gif", "blake3" => hex, "meta" => meta} = put(ctx, animation())
+    assert %{"width" => 64, "height" => 48, "thumbhash" => _} = meta
     refute Map.has_key?(meta, "preview")
+    assert %{"still" => still_hex, "still_width" => 64, "still_height" => 48} = meta
+
+    download = ctx.token.(%{"action" => "cas:download", "resource" => "blake3:" <> hex})
+
+    get = fn query ->
+      Router.call(
+        conn(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}" <> query),
+        Router.init([])
+      )
+    end
+
+    # Кадр — по `still=1` и тем же паспортом; с подсказкой размера и без неё — анимация как есть.
+    still = get.("&still=1&width=128&height=128")
+    assert get_resp_header(still, "content-type") == ["image/webp"]
+    assert get_resp_header(still, "etag") == [~s("#{still_hex}")]
+
+    for query <- ["", "&width=128&height=128", "&still=0"] do
+      assert get_resp_header(get.(query), "content-type") == ["image/gif"], query
+    end
+  end
+
+  test "still=1 on a picture without animation is ignored", ctx do
+    %{"blake3" => hex, "meta" => meta} = put(ctx, picture(".png"))
+    refute Map.has_key?(meta, "still")
+    download = ctx.token.(%{"action" => "cas:download", "resource" => "blake3:" <> hex})
+    path = "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}&still=1"
+
+    assert get_resp_header(Router.call(conn(:get, path), Router.init([])), "content-type") == [
+             "image/png"
+           ]
+  end
+
+  test "the still frame lives as long as the animation is referenced", ctx do
+    %{"blake3" => hex, "meta" => %{"still" => still_hex}} = put(ctx, animation())
+    ns = Index.ns_key(ctx.ns)
+    {hash, still} = {Base.decode16!(hex, case: :lower), Base.decode16!(still_hex, case: :lower)}
+
+    {:ok, _} = Store.ref(ns, hash)
+    assert {:ok, %{refs: 1}} = Store.stat(ns, still)
+    {:ok, _} = Store.unref(ns, hash)
+    Store.collect(-1)
+    assert :not_found = Store.stat(ns, still)
   end
 
   test "a broken picture is stored without a preview", ctx do

@@ -234,7 +234,7 @@ defmodule Kitsunebi.HTTP.Router do
         {:ok, info} ->
           keep_downloaded(hash, info)
 
-          case preview_for(conn, ns_key, info) do
+          case still_for(conn, ns_key, info) || preview_for(conn, ns_key, info) do
             {preview, preview_hex, preview_info} ->
               send_file_range(conn, ns_key, preview, preview_hex, preview_info)
 
@@ -248,6 +248,21 @@ defmodule Kitsunebi.HTTP.Router do
     else
       :bad_hash -> send_resp(conn, 404, "")
       {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  # Неподвижный первый кадр анимации (Р292) — по `?still=1`: клиент не хочет движения. У неподвижной
+  # картинки его нет — дальше решает подсказка размера.
+  defp still_for(conn, ns, info) do
+    conn = fetch_query_params(conn)
+
+    with "1" <- conn.query_params["still"],
+         %{"still" => still_hex} <- info.meta,
+         {:ok, still} <- parse_hash(still_hex),
+         {:ok, still_info} <- Store.stat(ns, still) do
+      {still, still_hex, still_info}
+    else
+      _ -> nil
     end
   end
 
