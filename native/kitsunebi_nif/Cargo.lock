@@ -303,7 +303,7 @@ dependencies = [
 [[package]]
 name = "kitsunebi-core"
 version = "0.1.0"
-source = "git+https://github.com/KitsuLAN/kitsunebi-core?rev=a527330673b2bb611106010ac7a2d890e1ee8510#a527330673b2bb611106010ac7a2d890e1ee8510"
+source = "git+https://github.com/KitsuLAN/kitsunebi-core?rev=70be4f649e7ef84440b84aa1ad0046f35c6fb885#70be4f649e7ef84440b84aa1ad0046f35c6fb885"
 dependencies = [
  "bao-tree",
  "blake3",
