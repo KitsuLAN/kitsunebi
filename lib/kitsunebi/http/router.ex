@@ -24,9 +24,12 @@ defmodule Kitsunebi.HTTP.Router do
     карточка или `204` — превью нет.
   - `GET …/blob/{blake3}/outboard` — дерево BLAKE3 файла (Р301): пары узлов по 64 байта в порядке
     post-order, группы по 16 КиБ; файл до 16 КиБ — пустое тело. По дереву клиент проверяет диапазоны,
-    полученные откуда угодно. `GET …/blob/{blake3}/verified` с `Range` — размер (u64, младший байт первым) и диапазон
-    с доказательством в формате `bao-tree`: округлён до целых групп, не больше 64 МиБ данных за раз, границы — в
-    `Kitsunebi-Verified-Range`. Паспорт — как на скачивание.
+    полученные откуда угодно.
+  - `GET …/blob/{blake3}/verified` с `Range` — размер (u64, младший байт первым) и диапазон с
+    доказательством в формате `bao-tree`: округлён до целых групп, не больше 64 МиБ данных за раз,
+    границы — в `Kitsunebi-Verified-Range`.
+  - `GET …/blob/{blake3}/size-proof` — доказательство размера (Р303): последний фрагмент и пары пути
+    до корня; размер проверяется одним адресом. Паспорт трёх маршрутов — как на скачивание.
   - `GET /health` — жив ли узел, без подробностей.
   - `/v1/node/…` — статистика и настройки узла для ядра (Р299, `Kitsunebi.HTTP.Node`).
 
@@ -128,6 +131,10 @@ defmodule Kitsunebi.HTTP.Router do
 
   get "/v1/ns/:ns/blob/:hex/verified" do
     tree(conn, ns, hex, :verified)
+  end
+
+  get "/v1/ns/:ns/blob/:hex/size-proof" do
+    tree(conn, ns, hex, :size_proof)
   end
 
   # Состояние роя (Ш6г, Р230): есть ли копия на узле, сколько раздают и качают.
@@ -568,8 +575,17 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  defp tree_reply(conn, :verified, _ns_key, _hash, %{on_node: false}),
-    do: error(conn, 410, "swarm_only")
+  defp tree_reply(conn, kind, _ns_key, _hash, %{on_node: false})
+       when kind in [:verified, :size_proof],
+       do: error(conn, 410, "swarm_only")
+
+  defp tree_reply(conn, :size_proof, ns_key, hash, info) do
+    case Verified.size_proof(ns_key, hash, info.size) do
+      {:ok, proof} -> send_resp(conn, 200, proof)
+      {:error, :no_tree} -> error(conn, 404, "tree_missing")
+      {:error, _reason} -> error(conn, 500, "size_proof_failed")
+    end
+  end
 
   defp tree_reply(conn, :verified, _ns_key, _hash, %{size: 0}),
     do: send_resp(conn, 200, <<0::little-64>>)

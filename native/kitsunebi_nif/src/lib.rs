@@ -8,7 +8,7 @@ use std::sync::Mutex;
 mod page;
 mod torrent;
 
-use kitsunebi_core::tree;
+use kitsunebi_core::{size, tree};
 
 /// Кусок хранения — FastCDC от 16 до 256 КиБ, в среднем 64 КиБ (Р208).
 const CHUNK_MIN: usize = 16 * 1024;
@@ -156,6 +156,28 @@ fn tree_decode<'a>(
         Ok(data) => (rustler::types::atom::ok(), to_binary(env, &data)).encode(env),
         Err(reason) => (rustler::types::atom::error(), reason).encode(env),
     }
+}
+
+/// Доказательство размера (Р303) из ответа `…/verified` на последнюю группу файла:
+/// `{:ok, доказательство}` или `{:error, причина}`.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn size_proof<'a>(env: Env<'a>, root: Binary, size: u64, answer: Binary) -> rustler::Term<'a> {
+    use rustler::Encoder;
+    let Ok(root) = <[u8; 32]>::try_from(root.as_slice()) else {
+        return (rustler::types::atom::error(), "корень — не 32 байта").encode(env);
+    };
+    match size::proof_from_answer(root, size, answer.as_slice()) {
+        Ok(proof) => (rustler::types::atom::ok(), to_binary(env, &proof)).encode(env),
+        Err(reason) => (rustler::types::atom::error(), reason).encode(env),
+    }
+}
+
+/// Доказывает ли `proof`, что файл с адресом `root` длиной ровно `size` байтов.
+#[rustler::nif]
+fn size_verify(root: Binary, size: u64, proof: Binary) -> bool {
+    <[u8; 32]>::try_from(root.as_slice())
+        .map(|root| size::verify(root, size, proof.as_slice()))
+        .unwrap_or(false)
 }
 
 /// Хеши торрента файла (Ш6б): v1, v2 и v3 одним проходом.

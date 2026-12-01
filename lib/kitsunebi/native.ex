@@ -47,6 +47,15 @@ defmodule Kitsunebi.Native do
   @doc "Проверить ответ по корню: `{:ok, данные групп}` или `{:error, причина}`."
   def tree_decode(_root, _size, _start, _end, _encoded), do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc """
+  Доказательство размера (Р303) из ответа `…/verified` на последнюю группу файла:
+  `{:ok, доказательство}` или `{:error, причина}`.
+  """
+  def size_proof(_root, _size, _answer), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "Доказывает ли `proof`, что файл с адресом `root` длиной ровно `size` байтов."
+  def size_verify(_root, _size, _proof), do: :erlang.nif_error(:nif_not_loaded)
+
   @doc "ThumbHash по RGBA (`width`×`height`, не больше 100×100)."
   def thumbhash(_width, _height, _rgba), do: :erlang.nif_error(:nif_not_loaded)
 
