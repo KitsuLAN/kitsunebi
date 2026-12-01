@@ -10,7 +10,8 @@
 //! - **План** (`plan`) — что отдать на запрос диапазона: пары узлов из дерева и целые группы данных
 //!   в порядке обхода pre-order, как их кодирует `bao-tree` (`io::sync::encode_ranges`). Диапазон
 //!   округляется до целых групп — тогда внутри групп кодировать нечего.
-//! - **Разбор** (`decode`) — проверка ответа по корню: что пришло не то — ошибка.
+//! - **Разбор** (`decode`) — проверка ответа по корню: что пришло не то — ошибка. Ответ начинается с
+//!   размера файла (u64, младший байт первым), как у iroh-blobs.
 //!
 //! Слияние узлов — `blake3::hazmat` по образцу эталонного потокового хешера BLAKE3; что строитель
 //! совпадает с `bao-tree` байт в байт, проверяют тесты внизу.
@@ -159,8 +160,13 @@ pub fn plan(size: u64, start: u64, end: u64) -> (u64, u64, Vec<Step>) {
 }
 
 /// Проверить ответ на запрос байтов `start..end` по корню `root`: данные групп по порядку или
-/// ошибка.
+/// ошибка. Ответ начинается с размера файла (u64, младший байт первым — как у iroh-blobs); он
+/// должен совпасть с `size`, который клиент знает от ядра.
 pub fn decode(root: [u8; 32], size: u64, start: u64, end: u64, encoded: &[u8]) -> Result<Vec<u8>, String> {
+    let (prefix, encoded) = encoded.split_at_checked(8).ok_or("нет размера в начале ответа")?;
+    if u64::from_le_bytes(prefix.try_into().expect("8 байтов")) != size {
+        return Err("размер в ответе не тот".into());
+    }
     let tree = BaoTree::new(size, BLOCK);
     let ranges = ranges(size, start, end);
     let mut data = Vec::new();
@@ -245,7 +251,7 @@ mod tests {
             for (start, end) in [(0, len), (0, 1), (len / 3, len / 2 + 1), (len.saturating_sub(1), len), (0, 0)]
             {
                 let (first, last, steps) = plan(len, start, end);
-                let mut encoded = Vec::new();
+                let mut encoded = len.to_le_bytes().to_vec();
                 for step in &steps {
                     match *step {
                         Step::Parent(at) => {
@@ -257,7 +263,7 @@ mod tests {
                     }
                 }
 
-                let mut expected = Vec::new();
+                let mut expected = len.to_le_bytes().to_vec();
                 encode_ranges(&data[..], &reference, &ranges(len, start, end), &mut expected).unwrap();
                 assert_eq!(encoded, expected, "кодирование, размер {size}, {start}..{end}");
 
@@ -273,7 +279,7 @@ mod tests {
         let data = bytes(5 * GROUP + 3);
         let (root, outboard) = build(&data, 4096);
         let (_, _, steps) = plan(data.len() as u64, GROUP as u64, 2 * GROUP as u64);
-        let mut encoded = Vec::new();
+        let mut encoded = (data.len() as u64).to_le_bytes().to_vec();
         for step in &steps {
             match *step {
                 Step::Parent(at) => encoded.extend_from_slice(&outboard[at as usize..at as usize + 64]),
@@ -282,6 +288,10 @@ mod tests {
         }
         let last = encoded.len() - 1;
         encoded[last] ^= 1;
+        assert!(decode(root, data.len() as u64, GROUP as u64, 2 * GROUP as u64, &encoded).is_err());
+
+        encoded[last] ^= 1;
+        encoded[0] ^= 1;
         assert!(decode(root, data.len() as u64, GROUP as u64, 2 * GROUP as u64, &encoded).is_err());
     }
 }

@@ -24,8 +24,8 @@ defmodule Kitsunebi.HTTP.Router do
     карточка или `204` — превью нет.
   - `GET …/blob/{blake3}/outboard` — дерево BLAKE3 файла (Р301): пары узлов по 64 байта в порядке
     post-order, группы по 16 КиБ; файл до 16 КиБ — пустое тело. По дереву клиент проверяет диапазоны,
-    полученные откуда угодно. `GET …/blob/{blake3}/verified` с `Range` — диапазон с доказательством
-    в формате `bao-tree`: округлён до целых групп, не больше 64 МиБ данных за раз, границы — в
+    полученные откуда угодно. `GET …/blob/{blake3}/verified` с `Range` — размер (u64, младший байт первым) и диапазон
+    с доказательством в формате `bao-tree`: округлён до целых групп, не больше 64 МиБ данных за раз, границы — в
     `Kitsunebi-Verified-Range`. Паспорт — как на скачивание.
   - `GET /health` — жив ли узел, без подробностей.
   - `/v1/node/…` — статистика и настройки узла для ядра (Р299, `Kitsunebi.HTTP.Node`).
@@ -571,7 +571,8 @@ defmodule Kitsunebi.HTTP.Router do
   defp tree_reply(conn, :verified, _ns_key, _hash, %{on_node: false}),
     do: error(conn, 410, "swarm_only")
 
-  defp tree_reply(conn, :verified, _ns_key, _hash, %{size: 0}), do: send_resp(conn, 200, "")
+  defp tree_reply(conn, :verified, _ns_key, _hash, %{size: 0}),
+    do: send_resp(conn, 200, <<0::little-64>>)
 
   defp tree_reply(conn, :verified, ns_key, hash, info) do
     case range(get_req_header(conn, "range"), info.size) do

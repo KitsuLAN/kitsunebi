@@ -101,7 +101,7 @@ defmodule Kitsunebi.VerifiedTest do
     assert {conn.status, conn.resp_body} == {200, ""}
 
     conn = get(ctx, hex, "verified")
-    assert conn.resp_body == data
+    assert conn.resp_body == <<@group::little-64>> <> data
     assert {:ok, ^data} = Native.tree_decode(hash, @group, 0, @group, conn.resp_body)
   end
 

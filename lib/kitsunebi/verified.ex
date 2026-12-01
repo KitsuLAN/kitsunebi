@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 defmodule Kitsunebi.Verified do
   @moduledoc """
-  Проверяемая отдача (Р301): диапазон файла с доказательством — пары узлов дерева BLAKE3 и целые
-  группы данных по 16 КиБ в порядке кодирования `bao-tree`. Клиент проверяет ответ одним корнем —
+  Проверяемая отдача (Р301): диапазон файла с доказательством — размер файла (u64, младший байт
+  первым, как у iroh-blobs), затем пары узлов дерева BLAKE3 и целые группы данных по 16 КиБ в
+  порядке кодирования `bao-tree`. Клиент проверяет ответ одним корнем —
   адресом файла (`Kitsunebi.Native.tree_decode/5` — то же на стороне узла).
 
   Запрос округляется до целых групп, за раз — не больше 64 МиБ данных: следующий кусок клиент
@@ -32,13 +33,16 @@ defmodule Kitsunebi.Verified do
 
     with {:ok, pairs} <- pairs(hash, parents) do
       body =
-        Stream.flat_map(steps, fn
-          {:parent, at} -> [Map.fetch!(pairs, at)]
-          {:leaf, start, len} -> Store.stream(ns_key, hash, start, start + len - 1)
-        end)
+        Stream.concat(
+          [<<size::little-64>>],
+          Stream.flat_map(steps, fn
+            {:parent, at} -> [Map.fetch!(pairs, at)]
+            {:leaf, start, len} -> Store.stream(ns_key, hash, start, start + len - 1)
+          end)
+        )
 
       length =
-        Enum.reduce(steps, 0, fn
+        Enum.reduce(steps, 8, fn
           {:parent, _}, sum -> sum + @pair
           {:leaf, _, len}, sum -> sum + len
         end)

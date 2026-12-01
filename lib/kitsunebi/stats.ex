@@ -12,6 +12,7 @@ defmodule Kitsunebi.Stats do
   - `swarm` — рои, люди в них и раздающие (`Kitsunebi.Tracker`), пробы раздающих за сутки, пир узла
     (`off`, `available`, `unavailable`) и сборы из роя;
   - `maintenance` — последний проход сборщика и следующий, идёт ли бэкап;
+  - `integrity` — проверка диска (Р301, `Kitsunebi.Scrub`): круги и испорченные куски и файлы;
   - `uploads` — загрузки по частям, `previews` — превью ссылок в кеше, `version` — сборка узла;
   - `config` — окружение узла, только для показа: внешний адрес, источники браузера, доверенные
     прокси, сколько подписантов, есть ли пир и его адрес для раздающих. Без секретов: токена пира нет.
@@ -31,6 +32,7 @@ defmodule Kitsunebi.Stats do
     Peer,
     Recall,
     Retention,
+    Scrub,
     Settings,
     Store,
     Tracker
@@ -111,6 +113,7 @@ defmodule Kitsunebi.Stats do
       large: large(now),
       swarm: swarm(now),
       maintenance: Map.put(Collector.info(), :backup_hold, Store.backup_hold?(now)),
+      integrity: Scrub.info(),
       config: config(),
       uploads: Session.count(),
       previews: one("SELECT COUNT(*) FROM previews WHERE expires_at > ?1", [now])

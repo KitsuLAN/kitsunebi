@@ -27,6 +27,8 @@ defmodule Kitsunebi.Store do
 
   alias Kitsunebi.{Index, Mime, Native, Shards}
 
+  require Logger
+
   # Буфер нарезки: два самых крупных куска (256 КиБ, Р208).
   @buffer 512 * 1024
   @sniff 512
@@ -110,6 +112,8 @@ defmodule Kitsunebi.Store do
                {:blob, hash}
              ]) do
           [[size, existing, 1]] ->
+            # Такой файл есть; свежими в этой загрузке бывают только испорченные куски — на место.
+            insert_chunks(q, up.fresh)
             %{hash: hash, size: size, mime: existing}
 
           [[size, existing, 0]] ->
@@ -168,12 +172,19 @@ defmodule Kitsunebi.Store do
     :ok
   end
 
+  # Испорченный кусок, пришедший снова, встаёт на место свежих байтов (Р301): загрузка его чинит.
   defp insert_chunks(q, fresh) do
     for {chunk, shard, offset, size} <- fresh do
       q.(
-        "INSERT OR IGNORE INTO chunks (hash, shard, offset, size) VALUES (?1, ?2, ?3, ?4)",
+        """
+        INSERT INTO chunks (hash, shard, offset, size) VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT (hash) DO UPDATE SET shard = excluded.shard, offset = excluded.offset
+        WHERE chunks.hash IN (SELECT chunk FROM damaged)
+        """,
         [{:blob, chunk}, shard, offset, size]
       )
+
+      q.("DELETE FROM damaged WHERE chunk = ?1", [{:blob, chunk}])
     end
   end
 
@@ -217,14 +228,16 @@ defmodule Kitsunebi.Store do
   end
 
   @doc """
-  Байты файла с `first` по `last` включительно — ленивым потоком кусков. Прочитать кусок не вышло
-  (порча, нет шарда) — поток падает: отдавать неверные байты хуже, чем оборвать ответ.
+  Байты файла с `first` по `last` включительно — ленивым потоком кусков. Каждый кусок читается
+  целиком и сверяется со своим BLAKE3 (Р301); не сошёлся — кусок записывается в испорченные
+  (`damaged/1`), и поток падает, как и когда кусок не прочитать: отдавать неверные байты хуже, чем
+  оборвать ответ.
   """
   def stream(ns, hash, first, last) do
     rows =
       Index.query(
         """
-        SELECT c.shard, c.offset, c.size FROM object_chunks m
+        SELECT c.hash, c.shard, c.offset, c.size FROM object_chunks m
         JOIN chunks c ON c.hash = m.chunk
         WHERE m.ns = ?1 AND m.object = ?2 ORDER BY m.idx
         """,
@@ -234,20 +247,56 @@ defmodule Kitsunebi.Store do
     span(rows, first, last)
   end
 
-  # Байты с `first` по `last` из кусков `[шард, смещение, размер]` по порядку.
+  # Байты с `first` по `last` из кусков `[хеш, шард, смещение, размер]` по порядку.
   defp span(rows, first, last) do
     rows
-    |> Enum.map_reduce(0, fn [shard, offset, size], start ->
-      {{shard, offset, size, start}, start + size}
+    |> Enum.map_reduce(0, fn [chunk, shard, offset, size], start ->
+      {{chunk, shard, offset, size, start}, start + size}
     end)
     |> elem(0)
-    |> Stream.filter(fn {_, _, size, start} -> start + size > first and start <= last end)
-    |> Stream.map(fn {shard, offset, size, start} ->
+    |> Stream.filter(fn {_, _, _, size, start} -> start + size > first and start <= last end)
+    |> Stream.map(fn {chunk, shard, offset, size, start} ->
+      data = verified_chunk!(chunk, shard, offset, size)
       from = max(first - start, 0)
       to = min(last - start, size - 1)
-      {:ok, data} = Shards.read(shard, offset + from, to - from + 1)
-      data
+      binary_part(data, from, to - from + 1)
     end)
+  end
+
+  @doc """
+  Кусок `chunk` целиком, сверенный со своим BLAKE3: `{:ok, байты}`, `{:error, :damaged}` — байты не
+  те (кусок записан в испорченные) или `{:error, причина}` — не прочитать.
+  """
+  def read_chunk(chunk, shard, offset, size) do
+    with {:ok, data} <- Shards.read(shard, offset, size) do
+      if Native.blake3_hash(data) == chunk do
+        {:ok, data}
+      else
+        damaged(chunk)
+        {:error, :damaged}
+      end
+    end
+  end
+
+  defp verified_chunk!(chunk, shard, offset, size) do
+    case read_chunk(chunk, shard, offset, size) do
+      {:ok, data} -> data
+      {:error, reason} -> raise "кусок #{Base.encode16(chunk, case: :lower)}: #{inspect(reason)}"
+    end
+  end
+
+  @doc "Записать кусок в испорченные (Р301): его байты на диске не сходятся с его BLAKE3."
+  def damaged(chunk) do
+    Logger.error(
+      "кусок #{Base.encode16(chunk, case: :lower)} испорчен: байты не сходятся с BLAKE3"
+    )
+
+    Index.query("INSERT OR IGNORE INTO damaged (chunk, found_at) VALUES (?1, ?2)", [
+      {:blob, chunk},
+      System.system_time(:second)
+    ])
+
+    :ok
   end
 
   @doc """
@@ -265,7 +314,7 @@ defmodule Kitsunebi.Store do
   def outboard_stream(hash, first, last) do
     Index.query(
       """
-      SELECT c.shard, c.offset, c.size FROM outboard_chunks m
+      SELECT c.hash, c.shard, c.offset, c.size FROM outboard_chunks m
       JOIN chunks c ON c.hash = m.chunk
       WHERE m.hash = ?1 ORDER BY m.idx
       """,
@@ -370,6 +419,7 @@ defmodule Kitsunebi.Store do
       end
 
       q.("DELETE FROM chunks WHERE refs <= 0", [])
+      q.("DELETE FROM damaged WHERE chunk NOT IN (SELECT hash FROM chunks)", [])
       :ok
     end)
   end
@@ -608,6 +658,7 @@ defmodule Kitsunebi.Store do
       q.("DELETE FROM outboard_chunks WHERE hash NOT IN (SELECT hash FROM objects)", [])
       q.("DELETE FROM outboards WHERE hash NOT IN (SELECT hash FROM objects)", [])
       q.("DELETE FROM chunks WHERE refs <= 0", [])
+      q.("DELETE FROM damaged WHERE chunk NOT IN (SELECT hash FROM chunks)", [])
 
       # Торрент — по содержимому: живёт, пока файл с ним есть хоть в одном неймспейсе.
       q.("DELETE FROM torrents WHERE hash NOT IN (SELECT hash FROM objects)", [])
@@ -643,6 +694,9 @@ defmodule Kitsunebi.Store do
         for [hash, offset, size] <-
               Index.query("SELECT hash, offset, size FROM chunks WHERE shard = ?1", [shard]) do
           {:ok, data} = Shards.read(shard, offset, size)
+
+          # Переезд — тоже чтение: испорченный кусок записывается, байты переезжают как есть.
+          if Native.blake3_hash(data) != hash, do: damaged(hash)
           {new_shard, new_offset} = Shards.append(data)
           {hash, new_shard, new_offset}
         end
@@ -712,8 +766,10 @@ defmodule Kitsunebi.Store do
 
     fresh? =
       not MapSet.member?(up.seen, hash) and
-        Index.query("SELECT 1 FROM chunks WHERE hash = ?1", [{:blob, hash}]) ==
-          []
+        Index.query(
+          "SELECT 1 FROM chunks WHERE hash = ?1 AND hash NOT IN (SELECT chunk FROM damaged)",
+          [{:blob, hash}]
+        ) == []
 
     up = %{up | manifest: [hash | up.manifest]}
 

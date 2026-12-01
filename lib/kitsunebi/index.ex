@@ -22,6 +22,8 @@ defmodule Kitsunebi.Index do
   - `outboards` и `outboard_chunks` — дерево BLAKE3 файла для проверяемой раздачи (Р301): размер и
     куски, как у манифеста файла. По содержимому, не по неймспейсу; уходит вместе с последним
     объектом с таким содержимым.
+  - `damaged` — куски, чьи байты на диске не сошлись с их BLAKE3 (Р301): при чтении или фоновой
+    проверке (`Kitsunebi.Scrub`); когда нашли.
 
   Ключ неймспейса — от подписанта паспорта и имени (`ns_key/2`, Р300), в SQLite — знаковое 64-битное. Доступ к индексу —
   через один процесс: записи упорядочены, транзакции короткие.
@@ -81,6 +83,7 @@ defmodule Kitsunebi.Index do
     """,
     "CREATE TABLE IF NOT EXISTS settings (name TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS outboards (hash BLOB NOT NULL PRIMARY KEY, size INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS damaged (chunk BLOB NOT NULL PRIMARY KEY, found_at INTEGER NOT NULL)",
     """
     CREATE TABLE IF NOT EXISTS outboard_chunks (
       hash BLOB NOT NULL, idx INTEGER NOT NULL, chunk BLOB NOT NULL, PRIMARY KEY (hash, idx))
