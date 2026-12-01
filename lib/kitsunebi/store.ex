@@ -17,6 +17,12 @@ defmodule Kitsunebi.Store do
   Большой файл (Ш6г) держится до срока и по закрепам (`hold/3`); копию, которую узел отпускает
   (`release_copy/1`, решает `Kitsunebi.Retention`), он снимает: куски уходят, объект, ссылки и
   торрент остаются. Тот же файл, загруженный снова, возвращает копию.
+
+  Дерево BLAKE3 файла (Р301, группы по 16 КиБ) строится тем же проходом, что и адрес
+  (`Kitsunebi.Native.tree_*`), и хранится так же — кусками в шардах (`outboards`,
+  `outboard_chunks`): по нему клиент проверяет любой диапазон из любого источника. Оно по
+  содержимому и остаётся, пока есть хоть один объект с таким содержимым, — и без копии на узле:
+  по нему же проверяются куски из роя.
   """
 
   alias Kitsunebi.{Index, Mime, Native, Shards}
@@ -30,7 +36,8 @@ defmodule Kitsunebi.Store do
     defstruct [
       :ns,
       :max,
-      :hasher,
+      :tree,
+      :outboard,
       buffer: <<>>,
       total: 0,
       head: <<>>,
@@ -40,8 +47,9 @@ defmodule Kitsunebi.Store do
     ]
   end
 
-  @doc "Начать загрузку в неймспейс `ns` (ключ, см. `Index.ns_key/1`) не больше `max` байтов."
-  def upload(ns, max), do: %Upload{ns: ns, max: max, hasher: Native.blake3_new()}
+  @doc "Начать загрузку в неймспейс `ns` (ключ, см. `Index.ns_key/2`) не больше `max` байтов."
+  def upload(ns, max),
+    do: %Upload{ns: ns, max: max, tree: Native.tree_new(), outboard: %Upload{}}
 
   @doc "Очередные байты. Превышен предел — `{:error, :too_large}`: загрузка обрывается."
   def feed(%Upload{} = up, data) do
@@ -50,7 +58,7 @@ defmodule Kitsunebi.Store do
     if total > up.max do
       {:error, :too_large}
     else
-      Native.blake3_update(up.hasher, data)
+      up = add_outboard(up, Native.tree_update(up.tree, data))
 
       head =
         if byte_size(up.head) < @sniff,
@@ -68,13 +76,24 @@ defmodule Kitsunebi.Store do
   """
   def finish(%Upload{} = up, opts \\ []) do
     up = cut(up, true)
+    {hash, pairs} = Native.tree_finish(up.tree)
+    up = add_outboard(up, pairs)
+    up = %{up | outboard: cut(up.outboard, true)}
     :ok = Shards.sync()
-    hash = Native.blake3_finalize(up.hasher)
 
     case Keyword.get(opts, :expect) do
       expected when is_binary(expected) and expected != hash -> {:error, :mismatch}
       _ -> commit(up, hash)
     end
+  end
+
+  # Пары дерева — своей нарезкой на куски, как байты файла.
+  defp add_outboard(up, <<>>), do: up
+
+  defp add_outboard(up, pairs) do
+    ob = up.outboard
+    ob = %{ob | total: ob.total + byte_size(pairs), buffer: ob.buffer <> pairs}
+    %{up | outboard: if(byte_size(ob.buffer) >= @buffer, do: cut(ob, false), else: ob)}
   end
 
   defp commit(up, hash) do
@@ -84,6 +103,8 @@ defmodule Kitsunebi.Store do
 
     result =
       Index.transaction(fn q ->
+        insert_outboard(q, hash, up.outboard)
+
         case q.("SELECT size, mime, on_node FROM objects WHERE ns = ?1 AND hash = ?2", [
                up.ns,
                {:blob, hash}
@@ -121,6 +142,30 @@ defmodule Kitsunebi.Store do
       {:error, error} -> {:error, error}
       info -> {:ok, info}
     end
+  end
+
+  # Дерево — по содержимому, одно на узел: уже есть — свежие куски этой загрузки остаются мусором.
+  # Строка есть у каждого файла, у файла в одну группу — с размером 0: дерево ему не нужно.
+  defp insert_outboard(q, hash, ob) do
+    if q.("SELECT 1 FROM outboards WHERE hash = ?1", [{:blob, hash}]) == [] do
+      insert_chunks(q, ob.fresh)
+      q.("INSERT INTO outboards (hash, size) VALUES (?1, ?2)", [{:blob, hash}, ob.total])
+
+      ob.manifest
+      |> Enum.reverse()
+      |> Enum.with_index()
+      |> Enum.each(fn {chunk, idx} ->
+        q.("INSERT INTO outboard_chunks (hash, idx, chunk) VALUES (?1, ?2, ?3)", [
+          {:blob, hash},
+          idx,
+          {:blob, chunk}
+        ])
+
+        q.("UPDATE chunks SET refs = refs + 1 WHERE hash = ?1", [{:blob, chunk}])
+      end)
+    end
+
+    :ok
   end
 
   defp insert_chunks(q, fresh) do
@@ -186,6 +231,11 @@ defmodule Kitsunebi.Store do
         [ns, {:blob, hash}]
       )
 
+    span(rows, first, last)
+  end
+
+  # Байты с `first` по `last` из кусков `[шард, смещение, размер]` по порядку.
+  defp span(rows, first, last) do
     rows
     |> Enum.map_reduce(0, fn [shard, offset, size], start ->
       {{shard, offset, size, start}, start + size}
@@ -198,6 +248,30 @@ defmodule Kitsunebi.Store do
       {:ok, data} = Shards.read(shard, offset + from, to - from + 1)
       data
     end)
+  end
+
+  @doc """
+  Дерево BLAKE3 содержимого `hash` (Р301): `{:ok, размер}` — пар узлов на `размер / 64`; `{:ok, 0}`
+  — у файла одна группа (до 16 КиБ включительно) и дерево не нужно; `:not_found` — дерева нет.
+  """
+  def outboard(hash) do
+    case Index.query("SELECT size FROM outboards WHERE hash = ?1", [{:blob, hash}]) do
+      [[size]] -> {:ok, size}
+      [] -> :not_found
+    end
+  end
+
+  @doc "Байты дерева содержимого `hash` с `first` по `last` включительно — потоком кусков."
+  def outboard_stream(hash, first, last) do
+    Index.query(
+      """
+      SELECT c.shard, c.offset, c.size FROM outboard_chunks m
+      JOIN chunks c ON c.hash = m.chunk
+      WHERE m.hash = ?1 ORDER BY m.idx
+      """,
+      [{:blob, hash}]
+    )
+    |> span(first, last)
   end
 
   @doc "Ядро сослалось на файл (сообщение отправлено). Возвращает сведения о нём."
@@ -519,6 +593,20 @@ defmodule Kitsunebi.Store do
         q.("DELETE FROM objects WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
       end
 
+      # Дерево — по содержимому: уходит с последним объектом, куски — вместе с ним.
+      q.(
+        """
+        UPDATE chunks SET refs = refs - (
+          SELECT COUNT(*) FROM outboard_chunks o
+          WHERE o.chunk = chunks.hash AND o.hash NOT IN (SELECT hash FROM objects))
+        WHERE hash IN (
+          SELECT chunk FROM outboard_chunks WHERE hash NOT IN (SELECT hash FROM objects))
+        """,
+        []
+      )
+
+      q.("DELETE FROM outboard_chunks WHERE hash NOT IN (SELECT hash FROM objects)", [])
+      q.("DELETE FROM outboards WHERE hash NOT IN (SELECT hash FROM objects)", [])
       q.("DELETE FROM chunks WHERE refs <= 0", [])
 
       # Торрент — по содержимому: живёт, пока файл с ним есть хоть в одном неймспейсе.

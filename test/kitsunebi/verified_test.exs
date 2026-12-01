@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.VerifiedTest do
+  @moduledoc "Р301: дерево BLAKE3 файла и проверяемая отдача диапазонов."
+  use ExUnit.Case, async: false
+  import Plug.Test
+  import Plug.Conn
+
+  alias Kitsunebi.{Index, Native, Passport, Store}
+  alias Kitsunebi.HTTP.Router
+
+  @group 16 * 1024
+
+  setup do
+    {public, private} = :crypto.generate_key(:eddsa, :ed25519)
+    issuer = Passport.issuer(public)
+    Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
+    now = System.system_time(:second)
+
+    sign = fn ns, claims ->
+      %{"iss" => issuer, "sub" => "1", "namespace" => ns, "iat" => now, "exp" => now + 300}
+      |> Map.merge(claims)
+      |> Passport.sign(private)
+    end
+
+    %{ns: "kitsulan:guild:#{System.unique_integer([:positive])}", sign: sign, issuer: issuer}
+  end
+
+  defp call(method, path, headers \\ [], body \\ "") do
+    Enum.reduce(headers, conn(method, path, body), fn {k, v}, conn ->
+      put_req_header(conn, k, v)
+    end)
+    |> Router.call(Router.init([]))
+  end
+
+  defp upload(ctx, ns, data) do
+    token = ctx.sign.(ns, %{"action" => "cas:upload", "max_bytes" => 10_000_000})
+    conn = call(:put, "/v1/ns/#{ns}/blob", [{"authorization", "Bearer " <> token}], data)
+    assert conn.status == 201
+    Jason.decode!(conn.resp_body)["blake3"]
+  end
+
+  defp get(ctx, hex, what, headers \\ []) do
+    token = ctx.sign.(ctx.ns, %{"action" => "cas:download", "resource" => "*"})
+    call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}/#{what}", [{"kitsunebi-passport", token} | headers])
+  end
+
+  defp tree_of(data) do
+    builder = Native.tree_new()
+
+    pairs =
+      for <<part::binary-size(10_000) <- data>>, into: <<>>, do: Native.tree_update(builder, part)
+
+    rest = binary_part(data, div(byte_size(data), 10_000) * 10_000, rem(byte_size(data), 10_000))
+    pairs = pairs <> Native.tree_update(builder, rest)
+    {root, tail} = Native.tree_finish(builder)
+    {root, pairs <> tail}
+  end
+
+  test "the tree comes with the upload; verified ranges check by the file's address", ctx do
+    data = :crypto.strong_rand_bytes(200_000)
+    hex = upload(ctx, ctx.ns, data)
+    hash = Base.decode16!(hex, case: :lower)
+    {root, outboard} = tree_of(data)
+    assert root == hash
+
+    # 13 групп — 12 пар по 64 байта.
+    conn = get(ctx, hex, "outboard")
+    assert conn.status == 200
+    assert conn.resp_body == outboard
+    assert byte_size(outboard) == 12 * 64
+    assert get_resp_header(conn, "kitsunebi-blob-size") == ["200000"]
+
+    conn = get(ctx, hex, "verified", [{"range", "bytes=20000-70000"}])
+    assert conn.status == 200
+    assert get_resp_header(conn, "kitsunebi-verified-range") == ["bytes 16384-81919/200000"]
+    body = conn.resp_body
+    assert {:ok, part} = Native.tree_decode(hash, 200_000, 16_384, 81_920, body)
+    assert part == binary_part(data, 16_384, 65_536)
+
+    # Подменённый байт — проверка не проходит.
+    last = byte_size(body) - 1
+    <<head::binary-size(last), byte>> = body
+
+    assert {:error, _} =
+             Native.tree_decode(hash, 200_000, 16_384, 81_920, head <> <<Bitwise.bxor(byte, 1)>>)
+
+    # Без Range — весь файл.
+    conn = get(ctx, hex, "verified")
+    assert get_resp_header(conn, "kitsunebi-verified-range") == ["bytes 0-199999/200000"]
+    assert {:ok, ^data} = Native.tree_decode(hash, 200_000, 0, 200_000, conn.resp_body)
+
+    assert get(ctx, hex, "verified", [{"range", "bytes=300000-"}]).status == 416
+  end
+
+  test "a file of one group has no tree: its address checks it", ctx do
+    data = :crypto.strong_rand_bytes(@group)
+    hex = upload(ctx, ctx.ns, data)
+    hash = Base.decode16!(hex, case: :lower)
+
+    conn = get(ctx, hex, "outboard")
+    assert {conn.status, conn.resp_body} == {200, ""}
+
+    conn = get(ctx, hex, "verified")
+    assert conn.resp_body == data
+    assert {:ok, ^data} = Native.tree_decode(hash, @group, 0, @group, conn.resp_body)
+  end
+
+  test "the tree is per content: one for two namespaces, gone with the last object", ctx do
+    data = :crypto.strong_rand_bytes(100_000)
+    other = "kitsulan:direct:#{System.unique_integer([:positive])}"
+    hex = upload(ctx, ctx.ns, data)
+    ^hex = upload(ctx, other, data)
+    hash = Base.decode16!(hex, case: :lower)
+
+    assert [[1]] = Index.query("SELECT COUNT(*) FROM outboards WHERE hash = ?1", [{:blob, hash}])
+    assert Store.outboard(hash) == {:ok, 6 * 64}
+
+    # Ни одной ссылки ядра — сборщик убирает оба объекта, а с ними и дерево.
+    Store.collect(-1)
+    assert :not_found = Store.outboard(hash)
+
+    assert [[0]] =
+             Index.query("SELECT COUNT(*) FROM outboard_chunks WHERE hash = ?1", [{:blob, hash}])
+
+    assert [[0]] = Index.query("SELECT COUNT(*) FROM chunks WHERE refs < 0")
+  end
+
+  test "a released copy keeps its tree; verified data is then only in the swarm", ctx do
+    data = :crypto.strong_rand_bytes(60_000)
+    hex = upload(ctx, ctx.ns, data)
+    hash = Base.decode16!(hex, case: :lower)
+    {:ok, _} = Store.ref(Index.ns_key(ctx.issuer, ctx.ns), hash)
+    :ok = Store.release_copy(hash)
+
+    assert get(ctx, hex, "outboard").status == 200
+    conn = get(ctx, hex, "verified")
+    assert {conn.status, get_resp_header(conn, "kitsunebi-error")} == {410, ["swarm_only"]}
+  end
+
+  test "another instance's passport sees no tree of ours", ctx do
+    hex = upload(ctx, ctx.ns, :crypto.strong_rand_bytes(40_000))
+    {public, private} = :crypto.generate_key(:eddsa, :ed25519)
+    other = Passport.issuer(public)
+    Application.put_env(:kitsunebi, :trusted_issuers, [ctx.issuer, other])
+    now = System.system_time(:second)
+
+    token =
+      %{
+        "iss" => other,
+        "namespace" => ctx.ns,
+        "action" => "cas:download",
+        "resource" => "*",
+        "iat" => now,
+        "exp" => now + 60
+      }
+      |> Passport.sign(private)
+
+    conn = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}/outboard", [{"kitsunebi-passport", token}])
+    assert conn.status == 404
+  end
+end

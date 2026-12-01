@@ -22,6 +22,11 @@ defmodule Kitsunebi.HTTP.Router do
     строкой запроса (защита от SSRF), а KitsuLAN часто живёт в LAN.
   - `POST /v1/ns/{неймспейс}/previews` — превью ссылки `{url}` для ядра (`cas:preview`, Ш6в): `200` и
     карточка или `204` — превью нет.
+  - `GET …/blob/{blake3}/outboard` — дерево BLAKE3 файла (Р301): пары узлов по 64 байта в порядке
+    post-order, группы по 16 КиБ; файл до 16 КиБ — пустое тело. По дереву клиент проверяет диапазоны,
+    полученные откуда угодно. `GET …/blob/{blake3}/verified` с `Range` — диапазон с доказательством
+    в формате `bao-tree`: округлён до целых групп, не больше 64 МиБ данных за раз, границы — в
+    `Kitsunebi-Verified-Range`. Паспорт — как на скачивание.
   - `GET /health` — жив ли узел, без подробностей.
   - `/v1/node/…` — статистика и настройки узла для ядра (Р299, `Kitsunebi.HTTP.Node`).
 
@@ -45,7 +50,8 @@ defmodule Kitsunebi.HTTP.Router do
     Retention,
     Store,
     Torrent,
-    Tracker
+    Tracker,
+    Verified
   }
 
   # Интервал анонса роя, копию которого узел отпустил (Ш6д): раздающие приходят к пиру узла быстрее.
@@ -114,6 +120,14 @@ defmodule Kitsunebi.HTTP.Router do
 
   get "/v1/ns/:ns/blob/:hex/torrent" do
     torrent_file(conn, ns, hex)
+  end
+
+  get "/v1/ns/:ns/blob/:hex/outboard" do
+    tree(conn, ns, hex, :outboard)
+  end
+
+  get "/v1/ns/:ns/blob/:hex/verified" do
+    tree(conn, ns, hex, :verified)
   end
 
   # Состояние роя (Ш6г, Р230): есть ли копия на узле, сколько раздают и качают.
@@ -523,6 +537,84 @@ defmodule Kitsunebi.HTTP.Router do
       end
   end
 
+  # --- Проверяемая отдача (Р301) ---
+
+  defp tree(conn, ns, hex, kind) do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, claims} <- authorize(conn, "cas:download", ns, hash),
+         ns_key = Index.ns_key(claims["iss"], ns),
+         {:ok, info} <- Store.stat(ns_key, hash) do
+      conn =
+        conn
+        |> secure_headers()
+        |> put_resp_content_type("application/octet-stream", nil)
+        |> put_resp_header("cache-control", "private, max-age=31536000, immutable")
+        |> put_resp_header("kitsunebi-blob-size", Integer.to_string(info.size))
+
+      tree_reply(conn, kind, ns_key, hash, info)
+    else
+      :bad_hash -> send_resp(conn, 404, "")
+      :not_found -> error(conn, 404, "not_found")
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  # Дерево есть и без копии на узле: по нему проверяются куски из роя.
+  defp tree_reply(conn, :outboard, _ns_key, hash, _info) do
+    case Store.outboard(hash) do
+      {:ok, 0} -> send_resp(conn, 200, "")
+      {:ok, size} -> stream_chunks(conn, 200, size, Store.outboard_stream(hash, 0, size - 1))
+      :not_found -> error(conn, 404, "tree_missing")
+    end
+  end
+
+  defp tree_reply(conn, :verified, _ns_key, _hash, %{on_node: false}),
+    do: error(conn, 410, "swarm_only")
+
+  defp tree_reply(conn, :verified, _ns_key, _hash, %{size: 0}), do: send_resp(conn, 200, "")
+
+  defp tree_reply(conn, :verified, ns_key, hash, info) do
+    case range(get_req_header(conn, "range"), info.size) do
+      :unsatisfiable ->
+        conn |> put_resp_header("content-range", "bytes */#{info.size}") |> send_resp(416, "")
+
+      :all ->
+        verified(conn, ns_key, hash, info, 0, info.size - 1)
+
+      {first, last} ->
+        verified(conn, ns_key, hash, info, first, last)
+    end
+  end
+
+  defp verified(conn, ns_key, hash, info, first, last) do
+    case Verified.encode(ns_key, hash, info.size, first, last) do
+      {:ok, reply} ->
+        conn
+        |> put_resp_header(
+          "kitsunebi-verified-range",
+          "bytes #{reply.first}-#{reply.last}/#{info.size}"
+        )
+        |> stream_chunks(200, reply.length, reply.body)
+
+      {:error, :no_tree} ->
+        error(conn, 404, "tree_missing")
+    end
+  end
+
+  defp stream_chunks(conn, status, length, body) do
+    conn =
+      conn
+      |> put_resp_header("content-length", Integer.to_string(length))
+      |> send_chunked(status)
+
+    Enum.reduce_while(body, conn, fn data, conn ->
+      case chunk(conn, data) do
+        {:ok, conn} -> {:cont, conn}
+        {:error, _closed} -> {:halt, conn}
+      end
+    end)
+  end
+
   # --- Торренты (Ш6б) ---
 
   defp torrent_file(conn, ns, hex) do
@@ -714,7 +806,7 @@ defmodule Kitsunebi.HTTP.Router do
       )
       |> put_resp_header(
         "access-control-expose-headers",
-        "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit"
+        "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit, kitsunebi-blob-size, kitsunebi-verified-range"
       )
       |> put_resp_header("access-control-max-age", "600")
     else

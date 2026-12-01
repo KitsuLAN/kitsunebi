@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 defmodule Kitsunebi.Native do
   @moduledoc """
-  Горячие пути на Rust (Р207): BLAKE3, нарезка FastCDC (16/64/256 КиБ, Р208). Остальное — на BEAM.
+  Горячие пути на Rust (Р207): BLAKE3, нарезка FastCDC (16/64/256 КиБ, Р208), дерево BLAKE3 для
+  проверяемой раздачи (Р301). Остальное — на BEAM.
   """
 
   use Rustler, otp_app: :kitsunebi, crate: "kitsunebi_nif"
@@ -23,6 +24,28 @@ defmodule Kitsunebi.Native do
   отдаётся: его байты остаются в начале следующего буфера.
   """
   def fastcdc_cut(_data, _last), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  Строитель дерева BLAKE3 файла (Р301): группы по 16 КиБ, порядок post-order. Корень — BLAKE3 всего
+  содержимого.
+  """
+  def tree_new, do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "Подать байты; ответ — пары узлов дерева (по 64 байта), закрывшихся за этот вызов."
+  def tree_update(_builder, _data), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "`{корень, пары}` — адрес файла и пары правого края дерева. Строитель после этого пуст."
+  def tree_finish(_builder), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc """
+  План ответа на запрос байтов `start..end` файла размера `size`, округлённый до целых групп:
+  `{первый байт, конец, шаги}`; шаг — `{:parent, смещение пары в дереве}` или `{:leaf, начало,
+  длина}`, в порядке кодирования `bao-tree`.
+  """
+  def tree_plan(_size, _start, _end), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "Проверить ответ по корню: `{:ok, данные групп}` или `{:error, причина}`."
+  def tree_decode(_root, _size, _start, _end, _encoded), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc "ThumbHash по RGBA (`width`×`height`, не больше 100×100)."
   def thumbhash(_width, _height, _rgba), do: :erlang.nif_error(:nif_not_loaded)
