@@ -839,7 +839,7 @@ defmodule Kitsunebi.HTTP.Router do
       )
       |> put_resp_header(
         "access-control-expose-headers",
-        "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit, kitsunebi-blob-size, kitsunebi-verified-range"
+        "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit, kitsunebi-blob-size, kitsunebi-verified-range, retry-after"
       )
       |> put_resp_header("access-control-max-age", "600")
     else
