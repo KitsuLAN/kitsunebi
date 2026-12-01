@@ -21,7 +21,9 @@ defmodule Kitsunebi.Application do
         # Фоновая проверка диска (Р301).
         Kitsunebi.Scrub,
         # Статистика узла для панели администратора KitsuLAN (Р299).
-        Kitsunebi.Stats
+        Kitsunebi.Stats,
+        # Зеркало публичного (Р307, В3): за кем следит — `Kitsunebi.Follow`.
+        Kitsunebi.Mirror
       ] ++ Kitsunebi.Resumable.child_specs() ++ http()
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: Kitsunebi.Supervisor)

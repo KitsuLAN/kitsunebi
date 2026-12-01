@@ -37,6 +37,9 @@ for {env, key} <- [
 if System.get_env("KITSUNEBI_FOLLOW", "") != "",
   do: config(:kitsunebi, follow: list.("KITSUNEBI_FOLLOW"))
 
+if seconds = System.get_env("KITSUNEBI_MIRROR_INTERVAL"),
+  do: config(:kitsunebi, mirror_interval_ms: String.to_integer(seconds) * 1000)
+
 # Внешний адрес узла для `.torrent` (трекер и веб-сид); без него — адрес из запроса.
 if url = System.get_env("KITSUNEBI_PUBLIC_URL"), do: config(:kitsunebi, public_url: url)
 
