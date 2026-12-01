@@ -33,14 +33,8 @@ defmodule Kitsunebi.Verified do
     parents = for {:parent, at} <- steps, do: at
 
     with {:ok, pairs} <- pairs(hash, parents) do
-      body =
-        Stream.concat(
-          [<<size::little-64>>],
-          Stream.flat_map(steps, fn
-            {:parent, at} -> [Map.fetch!(pairs, at)]
-            {:leaf, start, len} -> Store.stream(ns_key, hash, start, start + len - 1)
-          end)
-        )
+      data = if to > from, do: Store.stream(ns_key, hash, from, to - 1), else: []
+      body = Stream.concat([<<size::little-64>>], interleave(steps, pairs, data))
 
       length =
         Enum.reduce(steps, 8, fn
@@ -65,6 +59,36 @@ defmodule Kitsunebi.Verified do
     with {:ok, reply} <- encode(ns_key, hash, size, tail, size - 1) do
       Native.size_proof(hash, size, reply.body |> Enum.to_list() |> IO.iodata_to_binary())
     end
+  end
+
+  # Группы диапазона идут подряд, поэтому данные читаются одним потоком: кусок хранилища — один раз
+  # (с его сверкой), а не на каждую группу заново. Пары дерева встают между группами по плану.
+  defp interleave(steps, pairs, data) do
+    Stream.transform(
+      data,
+      fn -> {steps, <<>>} end,
+      fn bytes, {steps, buffer} -> cut(steps, buffer <> bytes, pairs, []) end,
+      fn {steps, buffer} -> {parents(steps, pairs), {[], buffer}} end,
+      fn _ -> :ok end
+    )
+  end
+
+  defp cut([{:parent, at} | steps], buffer, pairs, out),
+    do: cut(steps, buffer, pairs, [Map.fetch!(pairs, at) | out])
+
+  defp cut([{:leaf, _start, len} | steps], buffer, pairs, out) when byte_size(buffer) >= len do
+    <<leaf::binary-size(^len), rest::binary>> = buffer
+    cut(steps, rest, pairs, [leaf | out])
+  end
+
+  defp cut(steps, buffer, _pairs, out), do: {Enum.reverse(out), {steps, buffer}}
+
+  # Данные кончились: остались только пары (у пустого диапазона — все). Группа без данных — ответ
+  # обрывается, клиент спросит остаток снова.
+  defp parents(steps, pairs) do
+    steps
+    |> Enum.take_while(&match?({:parent, _}, &1))
+    |> Enum.map(fn {:parent, at} -> Map.fetch!(pairs, at) end)
   end
 
   defp pairs(_hash, []), do: {:ok, %{}}
