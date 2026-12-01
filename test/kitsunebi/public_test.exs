@@ -38,6 +38,12 @@ defmodule Kitsunebi.PublicTest do
     Jason.decode!(conn.resp_body)["blake3"]
   end
 
+  defp ref(ctx, ns, hex, action \\ "ref") do
+    token = ctx.sign.(ns, %{"action" => "cas:" <> action, "resource" => "blake3:" <> hex})
+    conn = call(:post, "/v1/ns/#{ns}/blob/#{hex}/#{action}", [{"kitsunebi-passport", token}])
+    assert conn.status == 200
+  end
+
   defp set_public(ctx, ns, public?, action \\ "ns:public") do
     token = ctx.sign.(ns, %{"action" => action})
 
@@ -58,9 +64,12 @@ defmodule Kitsunebi.PublicTest do
     data = :crypto.strong_rand_bytes(100_000)
     hex = upload(ctx, ctx.public_ns, data)
 
-    # Пока неймспейс не публичный — как будто файла нет.
+    # Пока неймспейс не публичный — как будто файла нет; публичный, но файл без ссылки (только
+    # загружен) — тоже.
     assert call(:get, "/v1/public/#{hex}").status == 404
     assert set_public(ctx, ctx.public_ns, true).status == 200
+    assert call(:get, "/v1/public/#{hex}").status == 404
+    ref(ctx, ctx.public_ns, hex)
 
     conn = call(:get, "/v1/public/#{hex}", [{"origin", "https://elsewhere.example"}])
     assert conn.status == 200
@@ -84,6 +93,11 @@ defmodule Kitsunebi.PublicTest do
     # По паспорту — как прежде, только браузеру.
     conn = passport_get(ctx, ctx.public_ns, hex, "")
     assert get_resp_header(conn, "cache-control") == ["private, max-age=31536000, immutable"]
+
+    # Ссылку сняли (релиз снят) — файл больше не публичный, хоть сборщик его ещё не убрал.
+    ref(ctx, ctx.public_ns, hex, "unref")
+    assert call(:get, "/v1/public/#{hex}").status == 404
+    ref(ctx, ctx.public_ns, hex)
 
     # Снова закрытый — снова нет.
     assert set_public(ctx, ctx.public_ns, false).status == 200
@@ -110,6 +124,7 @@ defmodule Kitsunebi.PublicTest do
     data = :crypto.strong_rand_bytes(30_000)
     hex = upload(ctx, ctx.private_ns, data)
     assert ^hex = upload(ctx, ctx.public_ns, data)
+    ref(ctx, ctx.public_ns, hex)
     assert set_public(ctx, ctx.public_ns, true).status == 200
     assert call(:get, "/v1/public/#{hex}").resp_body == data
 
