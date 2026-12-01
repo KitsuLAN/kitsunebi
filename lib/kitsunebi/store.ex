@@ -257,14 +257,15 @@ defmodule Kitsunebi.Store do
 
   @doc """
   Неймспейс, через который файл `hash` читается без паспорта (Р307): любой публичный неймспейс узла,
-  где он есть, — с копией на узле первым. `:not_found` — и когда файла нет, и когда он лежит только в
-  закрытых: снаружи эти случаи не различить.
+  где на файл стоит ссылка подписанта, — с копией на узле первым. Без ссылки файл не публичный: ещё не
+  опубликован (только загружен) или уже снят — до сборщика его не отдают. `:not_found` — и когда файла
+  нет, и когда он лежит только в закрытых: снаружи эти случаи не различить.
   """
   def public_ns(hash) do
     case Index.query(
            """
            SELECT o.ns FROM objects o JOIN public_namespaces p ON p.ns = o.ns
-           WHERE o.hash = ?1 ORDER BY o.on_node DESC LIMIT 1
+           WHERE o.hash = ?1 AND o.refs > 0 ORDER BY o.on_node DESC LIMIT 1
            """,
            [{:blob, hash}]
          ) do
