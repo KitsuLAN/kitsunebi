@@ -18,6 +18,8 @@ defmodule Kitsunebi.Application do
         Kitsunebi.Tracker,
         # Возврат отпущенных копий из роя через пира узла (Ш6д).
         Kitsunebi.Recall,
+        # Фоновая проверка диска (Р301).
+        Kitsunebi.Scrub,
         # Статистика узла для панели администратора KitsuLAN (Р299).
         Kitsunebi.Stats
       ] ++ Kitsunebi.Resumable.child_specs() ++ http()
