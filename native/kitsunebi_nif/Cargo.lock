@@ -301,13 +301,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "kitsunebi_nif"
+name = "kitsunebi-core"
 version = "0.1.0"
+source = "git+https://github.com/KitsuLAN/kitsunebi-core?rev=9d06e039ae06e5133f9317c378491f26818e52f8#9d06e039ae06e5133f9317c378491f26818e52f8"
 dependencies = [
  "bao-tree",
  "blake3",
+]
+
+[[package]]
+name = "kitsunebi_nif"
+version = "0.1.0"
+dependencies = [
+ "blake3",
  "encoding_rs",
  "fastcdc",
+ "kitsunebi-core",
  "libc",
  "lol_html",
  "rustler",

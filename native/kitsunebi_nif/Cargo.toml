@@ -12,8 +12,8 @@ crate-type = ["cdylib"]
 [dependencies]
 rustler = "0.38"
 blake3 = "1.8"
-# Дерево BLAKE3 для проверяемой раздачи (Р301): формат, план и разбор ответа.
-bao-tree = { version = "0.17", default-features = false }
+# Дерево BLAKE3 для проверяемой раздачи (Р301) — общая библиотека с ядром клиента KitsuLAN (Р302).
+kitsunebi-core = { git = "https://github.com/KitsuLAN/kitsunebi-core", rev = "9d06e039ae06e5133f9317c378491f26818e52f8" }
 fastcdc = "5.0"
 thumbhash = "0.1"
 sha1 = "0.10"
