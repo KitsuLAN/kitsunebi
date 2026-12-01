@@ -45,6 +45,67 @@ defmodule Kitsunebi.StoreTest do
     assert read(ns, hash, 2_999_990, 2_999_999) == binary_part(data, 2_999_990, 10)
   end
 
+  test "a range is read by the starts of manifest chunks, across their borders" do
+    ns = ns()
+    data = :crypto.strong_rand_bytes(2_000_000)
+    {:ok, %{hash: hash}} = put(ns, data)
+
+    rows =
+      Index.query(
+        """
+        SELECT m.start, c.size FROM object_chunks m JOIN chunks c ON c.hash = m.chunk
+        WHERE m.ns = ?1 AND m.object = ?2 ORDER BY m.idx
+        """,
+        [ns, {:blob, hash}]
+      )
+
+    assert length(rows) > 2
+    # Начало куска — сумма размеров кусков перед ним.
+    assert Enum.map(rows, &hd/1) ==
+             Enum.scan([0 | Enum.map(Enum.drop(rows, -1), &List.last/1)], &+/2)
+
+    for [start, _size] <- tl(rows),
+        {first, last} <- [{start - 1, start}, {start, start}, {start - 5, start + 70_000}] do
+      last = min(last, byte_size(data) - 1)
+      assert read(ns, hash, first, last) == binary_part(data, first, last - first + 1)
+    end
+  end
+
+  test "an index of version 9 gets the starts of manifest chunks when the node starts (Р305)" do
+    path =
+      Path.join(System.tmp_dir!(), "kitsunebi-index-#{System.unique_integer([:positive])}.db")
+
+    {:ok, conn} = Exqlite.Sqlite3.open(path)
+
+    for sql <- [
+          """
+          CREATE TABLE object_chunks (ns INTEGER NOT NULL, object BLOB NOT NULL, idx INTEGER NOT NULL,
+            chunk BLOB NOT NULL, PRIMARY KEY (ns, object, idx))
+          """,
+          """
+          CREATE TABLE chunks (hash BLOB NOT NULL PRIMARY KEY, shard INTEGER NOT NULL,
+            offset INTEGER NOT NULL, size INTEGER NOT NULL, refs INTEGER NOT NULL DEFAULT 0)
+          """,
+          "INSERT INTO chunks VALUES (x'01', 1, 0, 100, 1), (x'02', 1, 100, 250, 2), (x'03', 1, 350, 7, 1)",
+          "INSERT INTO object_chunks VALUES (1, x'aa', 0, x'01'), (1, x'aa', 1, x'02'), (1, x'aa', 2, x'03'), (2, x'bb', 0, x'02')",
+          "PRAGMA user_version = 9"
+        ],
+        do: :ok = Exqlite.Sqlite3.execute(conn, sql)
+
+    :ok = Exqlite.Sqlite3.close(conn)
+
+    {:ok, conn} = Index.init(path: path)
+
+    {:ok, statement} =
+      Exqlite.Sqlite3.prepare(conn, "SELECT ns, idx, start FROM object_chunks ORDER BY ns, idx")
+
+    assert {:ok, [[1, 0, 0], [1, 1, 100], [1, 2, 350], [2, 0, 0]]} =
+             Exqlite.Sqlite3.fetch_all(conn, statement)
+
+    :ok = Exqlite.Sqlite3.release(conn, statement)
+    :ok = Exqlite.Sqlite3.close(conn)
+  end
+
   test "the file address does not depend on how the bytes arrived" do
     ns = ns()
     data = :crypto.strong_rand_bytes(700_000)

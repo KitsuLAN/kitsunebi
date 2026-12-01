@@ -158,7 +158,7 @@ defmodule Kitsunebi.Store do
       ob.manifest
       |> Enum.reverse()
       |> Enum.with_index()
-      |> Enum.each(fn {chunk, idx} ->
+      |> Enum.each(fn {{chunk, _size}, idx} ->
         q.("INSERT INTO outboard_chunks (hash, idx, chunk) VALUES (?1, ?2, ?3)", [
           {:blob, hash},
           idx,
@@ -188,17 +188,21 @@ defmodule Kitsunebi.Store do
     end
   end
 
+  # Кусок манифеста — по порядку и с началом в файле (Р305): диапазон читается по индексу.
   defp insert_manifest(q, ns, hash, manifest) do
     manifest
     |> Enum.with_index()
-    |> Enum.each(fn {chunk, idx} ->
+    |> Enum.reduce(0, fn {{chunk, size}, idx}, start ->
       q.(
-        "INSERT INTO object_chunks (ns, object, idx, chunk) VALUES (?1, ?2, ?3, ?4)",
-        [ns, {:blob, hash}, idx, {:blob, chunk}]
+        "INSERT INTO object_chunks (ns, object, idx, chunk, start) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [ns, {:blob, hash}, idx, {:blob, chunk}, start]
       )
 
       q.("UPDATE chunks SET refs = refs + 1 WHERE hash = ?1", [{:blob, chunk}])
+      start + size
     end)
+
+    :ok
   end
 
   @doc """
@@ -234,28 +238,28 @@ defmodule Kitsunebi.Store do
   оборвать ответ.
   """
   def stream(ns, hash, first, last) do
+    # Только куски диапазона, по индексу (Р305): от куска, в котором `first`, до куска с `last`.
     rows =
       Index.query(
         """
-        SELECT c.hash, c.shard, c.offset, c.size FROM object_chunks m
+        SELECT c.hash, c.shard, c.offset, c.size, m.start FROM object_chunks m
         JOIN chunks c ON c.hash = m.chunk
-        WHERE m.ns = ?1 AND m.object = ?2 ORDER BY m.idx
+        WHERE m.ns = ?1 AND m.object = ?2 AND m.start <= ?4
+          AND m.start >= (SELECT coalesce(max(start), 0) FROM object_chunks
+                          WHERE ns = ?1 AND object = ?2 AND start <= ?3)
+        ORDER BY m.start
         """,
-        [ns, {:blob, hash}]
+        [ns, {:blob, hash}, first, last]
       )
 
     span(rows, first, last)
   end
 
-  # Байты с `first` по `last` из кусков `[хеш, шард, смещение, размер]` по порядку.
+  # Байты с `first` по `last` из кусков `[хеш, шард, смещение, размер, начало]` по порядку.
   defp span(rows, first, last) do
     rows
-    |> Enum.map_reduce(0, fn [chunk, shard, offset, size], start ->
-      {{chunk, shard, offset, size, start}, start + size}
-    end)
-    |> elem(0)
-    |> Stream.filter(fn {_, _, _, size, start} -> start + size > first and start <= last end)
-    |> Stream.map(fn {chunk, shard, offset, size, start} ->
+    |> Stream.filter(fn [_, _, _, size, start] -> start + size > first and start <= last end)
+    |> Stream.map(fn [chunk, shard, offset, size, start] ->
       data = verified_chunk!(chunk, shard, offset, size)
       from = max(first - start, 0)
       to = min(last - start, size - 1)
@@ -320,6 +324,11 @@ defmodule Kitsunebi.Store do
       """,
       [{:blob, hash}]
     )
+    # Дерево в 256 раз меньше файла: начала кусков досчитываются по порядку.
+    |> Enum.map_reduce(0, fn [chunk, shard, offset, size], start ->
+      {[chunk, shard, offset, size, start], start + size}
+    end)
+    |> elem(0)
     |> span(first, last)
   end
 
@@ -558,17 +567,15 @@ defmodule Kitsunebi.Store do
               [to, {:blob, hash}, size, mime, meta, System.system_time(:second)]
             )
 
-            for [idx, chunk] <-
-                  q.("SELECT idx, chunk FROM object_chunks WHERE ns = ?1 AND object = ?2", [
-                    from,
-                    {:blob, hash}
-                  ]) do
-              q.("INSERT INTO object_chunks (ns, object, idx, chunk) VALUES (?1, ?2, ?3, ?4)", [
-                to,
-                {:blob, hash},
-                idx,
-                {:blob, chunk}
-              ])
+            for [idx, chunk, start] <-
+                  q.(
+                    "SELECT idx, chunk, start FROM object_chunks WHERE ns = ?1 AND object = ?2",
+                    [from, {:blob, hash}]
+                  ) do
+              q.(
+                "INSERT INTO object_chunks (ns, object, idx, chunk, start) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [to, {:blob, hash}, idx, {:blob, chunk}, start]
+              )
 
               q.("UPDATE chunks SET refs = refs + 1 WHERE hash = ?1", [{:blob, chunk}])
             end
@@ -771,7 +778,7 @@ defmodule Kitsunebi.Store do
           [{:blob, hash}]
         ) == []
 
-    up = %{up | manifest: [hash | up.manifest]}
+    up = %{up | manifest: [{hash, byte_size(data)} | up.manifest]}
 
     if fresh? do
       {shard, offset} = Shards.append(data)
