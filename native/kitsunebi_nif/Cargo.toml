@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 rustler = "0.38"
 blake3 = "1.8"
 # Дерево BLAKE3 для проверяемой раздачи (Р301) — общая библиотека с ядром клиента KitsuLAN (Р302).
-kitsunebi-core = { git = "https://github.com/KitsuLAN/kitsunebi-core", rev = "a527330673b2bb611106010ac7a2d890e1ee8510" }
+kitsunebi-core = { git = "https://github.com/KitsuLAN/kitsunebi-core", rev = "70be4f649e7ef84440b84aa1ad0046f35c6fb885" }
 fastcdc = "5.0"
 thumbhash = "0.1"
 sha1 = "0.10"
