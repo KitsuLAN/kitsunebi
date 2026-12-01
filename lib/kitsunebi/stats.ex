@@ -12,7 +12,9 @@ defmodule Kitsunebi.Stats do
   - `swarm` — рои, люди в них и раздающие (`Kitsunebi.Tracker`), пробы раздающих за сутки, пир узла
     (`off`, `available`, `unavailable`) и сборы из роя;
   - `maintenance` — последний проход сборщика и следующий, идёт ли бэкап;
-  - `uploads` — загрузки по частям, `previews` — превью ссылок в кеше, `version` — сборка узла.
+  - `uploads` — загрузки по частям, `previews` — превью ссылок в кеше, `version` — сборка узла;
+  - `config` — окружение узла, только для показа: внешний адрес, источники браузера, доверенные
+    прокси, сколько подписантов, есть ли пир и его адрес для раздающих. Без секретов: токена пира нет.
 
   Счёт проходит по всей таблице файлов, а доступ к индексу у узла один, поэтому итог держится минуту:
   чаще статистику не считают. Новая настройка бюджета сбрасывает его (`forget/0`).
@@ -25,6 +27,7 @@ defmodule Kitsunebi.Stats do
     Collector,
     Index,
     Native,
+    Passport,
     Peer,
     Recall,
     Retention,
@@ -107,6 +110,7 @@ defmodule Kitsunebi.Stats do
       large: large(now),
       swarm: swarm(now),
       maintenance: Map.put(Collector.info(), :backup_hold, Store.backup_hold?(now)),
+      config: config(),
       uploads: Session.count(),
       previews: one("SELECT COUNT(*) FROM previews WHERE expires_at > ?1", [now])
     }
@@ -196,6 +200,17 @@ defmodule Kitsunebi.Stats do
       peer: peer,
       recalls: Recall.jobs()
     })
+  end
+
+  defp config do
+    %{
+      public_url: Application.get_env(:kitsunebi, :public_url),
+      cors_origins: Application.get_env(:kitsunebi, :cors_origins, []),
+      trusted_proxies: Application.get_env(:kitsunebi, :trusted_proxies, []),
+      trusted_issuers: length(Passport.trusted_issuers()),
+      peer: Peer.configured?(),
+      peer_address: Application.get_env(:kitsunebi, :peer_address)
+    }
   end
 
   defp budget do

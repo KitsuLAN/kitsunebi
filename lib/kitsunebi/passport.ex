@@ -144,9 +144,11 @@ defmodule Kitsunebi.Passport do
 
   defp encode(map), do: map |> Jason.encode!() |> Base.url_encode64(padding: false)
 
-  # Подписанты — из настроек и из файла (`trusted_issuers_file`, по строке на подписанта):
-  # ядро KitsuLAN пишет туда свой `iss` при запуске, файл перечитывается, когда меняется.
-  defp trusted_issuers do
+  @doc """
+  Подписанты — из настроек и из файла (`trusted_issuers_file`, по строке на подписанта): ядро
+  KitsuLAN пишет туда свой `iss` при запуске, файл перечитывается, когда меняется.
+  """
+  def trusted_issuers do
     configured = Application.get_env(:kitsunebi, :trusted_issuers, [])
 
     case Application.get_env(:kitsunebi, :trusted_issuers_file) do

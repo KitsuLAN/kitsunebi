@@ -64,6 +64,11 @@ defmodule Kitsunebi.NodeTest do
     assert is_integer(next_at)
     assert %{"version" => "0.1.0", "commit" => _, "built_at" => _} = stats["version"]
 
+    assert %{"trusted_issuers" => 1, "peer" => false, "cors_origins" => _, "public_url" => _} =
+             stats["config"]
+
+    refute stats["config"] |> Map.keys() |> Enum.any?(&String.contains?(&1, "token"))
+
     # Новый файл виден не сразу: итог держится минуту.
     upload(ctx, :crypto.strong_rand_bytes(70_000))
     assert body(call(:get, "/v1/node/stats", node(ctx, "node:stats")))["files"]["files"] == files
