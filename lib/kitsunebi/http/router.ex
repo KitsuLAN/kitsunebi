@@ -174,6 +174,40 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
+  # Списки источников неймспейса (В3): как указатели — принимает от кого угодно, отдаёт как есть.
+  put "/v1/public/sources" do
+    with {:ok, token, conn} <- Plug.Conn.read_body(conn, length: 4096),
+         {:ok, seq} <- Release.put_sources(String.trim(token)) do
+      json(conn, 200, %{seq: seq})
+    else
+      {:error, :invalid} -> error(conn, 400, "sources_invalid")
+      {:error, :not_public} -> error(conn, 409, "not_public")
+      {:error, :stale} -> error(conn, 409, "stale")
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  get "/v1/public/sources/:namespace" do
+    conn
+    |> secure_headers()
+    |> put_resp_header("cache-control", "public, max-age=30")
+    |> json(200, %{sources: Release.sources(namespace)})
+  end
+
+  # Публичные неймспейсы узла (В3): что брать зеркалу; `?issuer=` — только этого подписанта.
+  get "/v1/public/namespaces" do
+    conn = fetch_query_params(conn)
+
+    namespaces =
+      for {issuer, name} <- Release.namespaces(conn.query_params["issuer"]),
+          do: %{issuer: issuer, name: name}
+
+    conn
+    |> secure_headers()
+    |> put_resp_header("cache-control", "public, max-age=30")
+    |> json(200, %{namespaces: namespaces})
+  end
+
   get "/v1/public/releases/:namespace/:name" do
     case Release.find(namespace, name) do
       [] -> conn |> secure_headers() |> send_resp(404, "")

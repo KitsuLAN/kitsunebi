@@ -73,17 +73,20 @@ defmodule Kitsunebi.Passport do
   def issuer(public), do: "kitsulan:" <> Base.encode16(public, case: :lower)
 
   @doc """
-  Проверить подпись JWS доверенного подписанта с заголовком `typ` и вернуть поля. Общее у паспорта
-  (`JWT`) и указателя релиза (`kitsunebi-release`, `Kitsunebi.Release`): по `typ` одно не выдать за
-  другое. Ошибка — `{:error, :invalid}`.
+  Проверить подпись JWS подписанта из `issuers` (по умолчанию — доверенных) с заголовком `typ` и
+  вернуть поля. Общее у паспорта (`JWT`), указателя релиза (`kitsunebi-release`) и списка источников
+  (`kitsunebi-sources`, `Kitsunebi.Release`): по `typ` одно не выдать за другое. Ошибка —
+  `{:error, :invalid}`.
   """
-  def signed(token, typ) when is_binary(token) do
+  def signed(token, typ, issuers \\ trusted_issuers())
+
+  def signed(token, typ, issuers) when is_binary(token) do
     with [header64, payload64, signature64] <- String.split(token, "."),
          {:ok, header} <- json(header64),
          %{"alg" => "EdDSA", "typ" => ^typ} <- header,
          {:ok, claims} <- json(payload64),
          {:ok, signature} <- Base.url_decode64(signature64, padding: false),
-         {:ok, public} <- trusted_key(claims["iss"]),
+         {:ok, public} <- trusted_key(claims["iss"], issuers),
          true <-
            :crypto.verify(:eddsa, :none, header64 <> "." <> payload64, signature, [
              public,
@@ -95,6 +98,8 @@ defmodule Kitsunebi.Passport do
     end
   end
 
+  def signed(_token, _typ, _issuers), do: {:error, :invalid}
+
   defp json(part) do
     with {:ok, raw} <- Base.url_decode64(part, padding: false),
          {:ok, %{} = map} <- Jason.decode(raw) do
@@ -104,8 +109,8 @@ defmodule Kitsunebi.Passport do
     end
   end
 
-  defp trusted_key("kitsulan:" <> hex = issuer) do
-    with true <- issuer in trusted_issuers(),
+  defp trusted_key("kitsulan:" <> hex = issuer, issuers) do
+    with true <- issuer in issuers,
          {:ok, public} when byte_size(public) == 32 <- Base.decode16(hex, case: :lower) do
       {:ok, public}
     else
@@ -113,7 +118,7 @@ defmodule Kitsunebi.Passport do
     end
   end
 
-  defp trusted_key(_), do: :error
+  defp trusted_key(_issuer, _issuers), do: :error
 
   defp check_time(%{"exp" => exp, "iat" => iat}, now) when is_integer(exp) and is_integer(iat) do
     cond do
