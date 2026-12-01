@@ -13,6 +13,8 @@ defmodule Kitsunebi.Passport do
     торрентов неймспейса, Ш6б: трекер, веб-сид, `.torrent`; открывает и скачивание); `resource` —
     `*` или `blake3:<hex>`; `max_bytes` — предел загрузки. `cas:preview` — превью ссылок (Ш6в), только
     ядру.
+  - `ns:public` — сделать неймспейс публичным или снова закрытым (Р307 KitsuLAN): его файлы читаются
+    без паспорта. Только подписанту неймспейса, без файла.
   - Узел целиком (Р299, панель администратора KitsuLAN): `node:stats` — статистика, `node:settings` —
     настройки; без неймспейса (`verify_node/2`). Узел доверяет их всякому подписанту из списка: в
     Compose KitsuLAN он один — ядро своего инстанса; объём неймспейсов — только своих.
@@ -134,6 +136,7 @@ defmodule Kitsunebi.Passport do
   defp granted?(given, wanted), do: given == wanted
 
   defp resource?(resource, "cas:upload", _hash), do: resource in [nil, ""]
+  defp resource?(resource, "ns:public", _hash), do: resource in [nil, ""]
   defp resource?("*", "cas:swarm", _hash), do: true
   defp resource?("*", "cas:preview", _hash), do: true
   defp resource?("*", "cas:download", _hash), do: true
