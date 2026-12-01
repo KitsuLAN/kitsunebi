@@ -8,7 +8,8 @@ defmodule Kitsunebi.Index do
     какого срока держать копию (`hold_until`), сколько закрепов (`pins`) и есть ли копия на узле
     (`on_node`): отпущенный файл живёт торрентом, его манифест пуст. Порог здоровья роя — по правилу
     размещения ядра (`healthy_people`, Ш6е).
-  - `object_chunks` — манифест: куски файла по порядку.
+  - `object_chunks` — манифест: куски файла по порядку и с какого байта файла каждый (`start`): диапазон
+    читается по индексу, не перебором всего манифеста.
   - `chunks` — кусок, один на весь узел (Р214): где лежит в шардах и сколько манифестов любых
     неймспейсов на него ссылается. Неймспейсы делят байты, но не файлы: файл и доступ к нему — по
     неймспейсу, загружают его всегда целиком.
@@ -38,8 +39,9 @@ defmodule Kitsunebi.Index do
   # торренты (Ш6б), 4 — превью ссылок (Ш6в): новые таблицы, старые не меняются. 5 — удержание
   # копий (Ш6г): у `objects` — срок, закрепы и есть ли копия. 6 — пробы раздающих (Ш6д). 7 — порог
   # здоровья роя у объекта (Ш6е). 8 — настройки узла (Р299): новая таблица. 9 — дерево BLAKE3
-  # файла (Р301): новые таблицы.
-  @version 9
+  # файла (Р301): новые таблицы. 10 — у куска манифеста его начало в файле (Р305): старые манифесты
+  # дополняются при запуске.
+  @version 10
 
   @schema [
     """
@@ -52,8 +54,9 @@ defmodule Kitsunebi.Index do
     """
     CREATE TABLE IF NOT EXISTS object_chunks (
       ns INTEGER NOT NULL, object BLOB NOT NULL, idx INTEGER NOT NULL, chunk BLOB NOT NULL,
-      PRIMARY KEY (ns, object, idx))
+      start INTEGER NOT NULL, PRIMARY KEY (ns, object, idx))
     """,
+    "CREATE INDEX IF NOT EXISTS object_chunks_by_start ON object_chunks (ns, object, start)",
     """
     CREATE TABLE IF NOT EXISTS chunks (
       hash BLOB NOT NULL PRIMARY KEY, shard INTEGER NOT NULL, offset INTEGER NOT NULL,
@@ -132,6 +135,7 @@ defmodule Kitsunebi.Index do
   defp upgrade(conn) do
     :ok = shared_chunks(conn)
     :ok = retention(conn)
+    :ok = chunk_starts(conn)
 
     :ok =
       add_column(
@@ -140,6 +144,33 @@ defmodule Kitsunebi.Index do
         "healthy_people",
         "ALTER TABLE objects ADD COLUMN healthy_people INTEGER"
       )
+  end
+
+  # Версия 10: начало каждого куска в файле — сумма размеров кусков перед ним.
+  defp chunk_starts(conn) do
+    with [[version]] when version < 10 <- run(conn, "PRAGMA user_version", []),
+         [_ | _] <- run(conn, "SELECT 1 FROM pragma_table_info('object_chunks')", []),
+         [] <-
+           run(conn, "SELECT 1 FROM pragma_table_info('object_chunks') WHERE name = 'start'", []) do
+      for statement <- [
+            "BEGIN IMMEDIATE",
+            "ALTER TABLE object_chunks ADD COLUMN start INTEGER NOT NULL DEFAULT 0",
+            """
+            UPDATE object_chunks SET start = w.start
+            FROM (SELECT m.ns, m.object, m.idx,
+                    SUM(c.size) OVER (PARTITION BY m.ns, m.object ORDER BY m.idx) - c.size AS start
+                  FROM object_chunks m JOIN chunks c ON c.hash = m.chunk) AS w
+            WHERE object_chunks.ns = w.ns AND object_chunks.object = w.object
+              AND object_chunks.idx = w.idx
+            """,
+            "COMMIT"
+          ],
+          do: :ok = Sqlite3.execute(conn, statement)
+
+      :ok
+    else
+      _ -> :ok
+    end
   end
 
   # Столбец у уже существующей таблицы `objects`, если версия старше `version`.
