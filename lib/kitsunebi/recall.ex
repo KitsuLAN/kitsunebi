@@ -33,6 +33,9 @@ defmodule Kitsunebi.Recall do
   @doc "Идёт ли сбор в рое `swarm`: трекер узла подмешивает в ответы адрес пира узла."
   def active_swarm?(swarm), do: :ets.member(@table, {:swarm, swarm})
 
+  @doc "Сколько файлов собирается из роя сейчас — для статистики узла (Р299)."
+  def jobs, do: :ets.select_count(@table, [{{{:job, :_}, :_}, [], [true]}])
+
   @doc "Ход сбора файла `hash`: `%{progress, peers}` или `nil`."
   def progress(hash) do
     case :ets.lookup(@table, {:job, hash}) do

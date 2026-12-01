@@ -88,6 +88,34 @@ defmodule Kitsunebi.Tracker do
   end
 
   @doc """
+  Сводка по всем роям узла для статистики (Р299): `%{swarms, people, seeders}` — сколько роёв с живыми
+  пирами, сколько в них людей и сколько из них раздают хоть один файл.
+  """
+  def summary do
+    now = System.monotonic_time(:second)
+
+    {swarms, people} =
+      :ets.foldl(
+        fn
+          {{swarm, _peer_id}, _ip, _port, left, expires, person}, {swarms, people}
+          when expires > now ->
+            {MapSet.put(swarms, swarm), Map.update(people, person, left, &min(&1, left))}
+
+          _, acc ->
+            acc
+        end,
+        {MapSet.new(), %{}},
+        @table
+      )
+
+    %{
+      swarms: MapSet.size(swarms),
+      people: map_size(people),
+      seeders: Enum.count(people, fn {_, left} -> left == 0 end)
+    }
+  end
+
+  @doc """
   Живые пиры роёв `swarms` во всех неймспейсах (Ш6д): `[%{swarm, ip, port, left, person}]` — кого
   звать в сбор копии и кого пробовать.
   """

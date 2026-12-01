@@ -24,6 +24,13 @@ COPY config config
 RUN mix deps.compile
 COPY native native
 COPY lib lib
+# Версия сборки для статистики узла (Р299): коммит и время коммита передаёт deploy/build.sh KitsuLAN.
+ARG KITSUNEBI_COMMIT=unknown
+ARG KITSUNEBI_COMMIT_TIME=unknown
+ARG KITSUNEBI_DIRTY=false
+ENV KITSUNEBI_COMMIT=${KITSUNEBI_COMMIT} \
+    KITSUNEBI_COMMIT_TIME=${KITSUNEBI_COMMIT_TIME} \
+    KITSUNEBI_DIRTY=${KITSUNEBI_DIRTY}
 RUN mix compile && mix release
 
 FROM docker.io/debian:${DEBIAN_VERSION}

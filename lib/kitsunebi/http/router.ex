@@ -23,6 +23,7 @@ defmodule Kitsunebi.HTTP.Router do
   - `POST /v1/ns/{неймспейс}/previews` — превью ссылки `{url}` для ядра (`cas:preview`, Ш6в): `200` и
     карточка или `204` — превью нет.
   - `GET /health` — жив ли узел, без подробностей.
+  - `/v1/node/…` — статистика и настройки узла для ядра (Р299, `Kitsunebi.HTTP.Node`).
 
   Отдача безопасна для браузера (Р129): `nosniff`, `CSP: default-src 'none'; sandbox`, `no-referrer`;
   на месте показываются только «пассивные» типы, остальное — скачиванием. Кеш — только частный:
@@ -170,6 +171,8 @@ defmodule Kitsunebi.HTTP.Router do
       _ -> error(conn, 400, "bad_request")
     end
   end
+
+  forward("/v1/node", to: Kitsunebi.HTTP.Node)
 
   match _ do
     send_resp(conn, 404, "")

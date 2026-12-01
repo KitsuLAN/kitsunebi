@@ -4,14 +4,14 @@ defmodule Kitsunebi.RetentionTest do
   import Plug.Test
   import Plug.Conn
 
-  alias Kitsunebi.{Bencode, Index, Passport, Retention, Store, Torrent, Tracker}
+  alias Kitsunebi.{Bencode, Index, Passport, Retention, Settings, Store, Torrent, Tracker}
   alias Kitsunebi.HTTP.Router
 
   setup do
     {public, private} = :crypto.generate_key(:eddsa, :ed25519)
     issuer = Passport.issuer(public)
     Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
-    on_exit(fn -> Application.delete_env(:kitsunebi, :max_bytes) end)
+    on_exit(fn -> Settings.put_max_bytes(nil) end)
     tag = System.unique_integer([:positive])
     now = System.system_time(:second)
 
@@ -201,25 +201,25 @@ defmodule Kitsunebi.RetentionTest do
     # Хеши торрента посчитаны до отпуска: без них файл пропал бы.
     assert {:ok, _} = Torrent.hashes(ctx.ns, hash)
 
-    Application.put_env(:kitsunebi, :max_bytes, Store.live_bytes() - 1)
+    Settings.put_max_bytes(Store.live_bytes() - 1)
     Retention.run()
     refute on_node?(ctx.ns, hash)
   end
 
   test "an upload over the budget is refused unless copies past their term make room", ctx do
     # Копии после срока от других тестов — прочь: место должно найтись только в этом.
-    Application.put_env(:kitsunebi, :max_bytes, 1)
+    Settings.put_max_bytes(1)
     Retention.run()
-    Application.put_env(:kitsunebi, :max_bytes, Store.live_bytes() + 100_000)
+    Settings.put_max_bytes(Store.live_bytes() + 100_000)
     assert upload(ctx, ctx.ns, data(50_000)).status == 201
     refused = upload(ctx, ctx.ns, data(200_000))
 
     assert {refused.status, get_resp_header(refused, "kitsunebi-error")} ==
              {507, ["insufficient_storage"]}
 
-    Application.delete_env(:kitsunebi, :max_bytes)
+    Settings.put_max_bytes(nil)
     {_, old} = held(ctx, ctx.other, data(300_000), ctx.now - 2_000_000)
-    Application.put_env(:kitsunebi, :max_bytes, Store.live_bytes() + 100_000)
+    Settings.put_max_bytes(Store.live_bytes() + 100_000)
     assert upload(ctx, ctx.ns, data(200_000)).status == 201
     refute on_node?(ctx.other, old)
   end
