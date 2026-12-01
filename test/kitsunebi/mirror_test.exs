@@ -44,8 +44,9 @@ defmodule Kitsunebi.MirrorTest do
   setup do
     {public, private} = :crypto.generate_key(:eddsa, :ed25519)
     issuer = Passport.issuer(public)
-    tag = System.unique_integer([:positive])
-    ns = "kitsulan:public:mirror#{tag}"
+
+    # Каталог данных тестов переживает прогоны: имена и содержимое — случайные, не счётчик.
+    ns = "kitsulan:public:mirror" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
 
     {:ok, _} =
       Agent.start_link(
@@ -119,10 +120,12 @@ defmodule Kitsunebi.MirrorTest do
 
   defp public(bytes), do: call(:get, "/v1/public/#{hex(bytes)}")
 
+  defp unique(text), do: text <> " " <> Base.encode16(:crypto.strong_rand_bytes(8))
+
   defp release_path(ctx), do: "/v1/public/releases/#{ctx.ns}/#{URI.encode("Сборка")}"
 
   test "a mirror takes a release with its files and serves it like the instance's node", ctx do
-    {a, b} = {:crypto.strong_rand_bytes(70_000), "config v1"}
+    {a, b} = {:crypto.strong_rand_bytes(70_000), unique("config v1")}
     pointer = publish(ctx, 1, [{"mods/a.jar", a}, {"config/b.toml", b}])
 
     sources =
@@ -156,7 +159,7 @@ defmodule Kitsunebi.MirrorTest do
   end
 
   test "a new version replaces the old one on the mirror, a withdrawal clears it", ctx do
-    {a, b, c} = {"mod a", "config v1", "config v2"}
+    {a, b, c} = {unique("mod a"), unique("config v1"), unique("config v2")}
     publish(ctx, 1, [{"a", a}, {"b", b}])
     Mirror.sync_all()
 
@@ -191,7 +194,7 @@ defmodule Kitsunebi.MirrorTest do
   end
 
   test "bytes that do not match their address are not taken; the version waits", ctx do
-    good = "the right bytes"
+    good = unique("the right bytes")
     publish(ctx, 1, [{"a", good}])
     Agent.update(:fake_origin, &%{&1 | blobs: Map.put(&1.blobs, hex(good), "wrong bytes!!")})
 
@@ -206,10 +209,11 @@ defmodule Kitsunebi.MirrorTest do
 
   test "a pointer signed by someone the mirror does not follow is ignored", ctx do
     {_, stranger} = :crypto.generate_key(:eddsa, :ed25519)
-    publish(%{ctx | private: stranger}, 1, [{"a", "stranger's file"}])
+    file = unique("stranger's file")
+    publish(%{ctx | private: stranger}, 1, [{"a", file}])
 
     Mirror.sync_all()
-    assert public("stranger's file").status == 404
+    assert public(file).status == 404
     assert call(:get, release_path(ctx)).status == 404
   end
 end
