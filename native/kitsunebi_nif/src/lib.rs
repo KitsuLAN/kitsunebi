@@ -7,7 +7,8 @@ use std::sync::Mutex;
 
 mod page;
 mod torrent;
-mod tree;
+
+use kitsunebi_core::tree;
 
 /// Кусок хранения — FastCDC от 16 до 256 КиБ, в среднем 64 КиБ (Р208).
 const CHUNK_MIN: usize = 16 * 1024;
