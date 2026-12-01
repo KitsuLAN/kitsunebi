@@ -13,7 +13,10 @@ defmodule Kitsunebi.ReleaseTest do
   @vector_issuer "kitsulan:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
   @vector_token "eyJhbGciOiJFZERTQSIsInR5cCI6ImtpdHN1bmViaS1yZWxlYXNlIn0.eyJpYXQiOjE3OTYwODMyMDAsImlzcyI6ImtpdHN1bGFuOmVhNGE2YzYzZTI5YzUyMGFiZWY1NTA3YjEzMmVjNWY5OTU0Nzc2YWViZWJlN2I5MjQyMWVlYTY5MTQ0NmQyMmMiLCJtYW5pZmVzdCI6IjVhOGJlMmVjNTZmOWYyNGM3YzFhNGNkNTVhNWE4ZTNhOGExYzNhMmJlMWU1M2UxYmQzYTBiNmRiZTdlNThjMjIiLCJuYW1lIjoi0KHQsdC-0YDQutCwIFdvVyIsIm5hbWVzcGFjZSI6ImtpdHN1bGFuOnB1YmxpYzoxIiwic2VxIjozLCJ3aXRoZHJhd24iOmZhbHNlfQ.eo8wXDXQj__LRJq3JlILHAOLwbDOl10T2x7sh5CRt9OYjtKbi03-G-w-uQg7Qwdi5GjA25n3zSrEVcpTwFxHAg"
 
+  @sources_token "eyJhbGciOiJFZERTQSIsInR5cCI6ImtpdHN1bmViaS1zb3VyY2VzIn0.eyJpYXQiOjE3OTYwODMyMDAsImlzcyI6ImtpdHN1bGFuOmVhNGE2YzYzZTI5YzUyMGFiZWY1NTA3YjEzMmVjNWY5OTU0Nzc2YWViZWJlN2I5MjQyMWVlYTY5MTQ0NmQyMmMiLCJuYW1lc3BhY2UiOiJraXRzdWxhbjpwdWJsaWM6MSIsInNlcSI6Miwic291cmNlcyI6WyJodHRwczovL2NoYXQuZXhhbXBsZS9maWxlcyIsImh0dHBzOi8vbWlycm9yLmV4YW1wbGUiXX0.OB37PKng5KgQPv4fOHG1HGV8M5DcJiOXBQpTYU3auQXzbZJDMGPfpxgCf5EO_IkElRc61a3QSu-kQPv1x5XKBw"
+
   setup do
+    on_exit(fn -> Application.delete_env(:kitsunebi, :follow) end)
     {public, private} = :crypto.generate_key(:eddsa, :ed25519)
     issuer = Passport.issuer(public)
     Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
@@ -218,5 +221,114 @@ defmodule Kitsunebi.ReleaseTest do
 
     assert jws(%{"alg" => "EdDSA", "typ" => "kitsunebi-release"}, claims, private) ==
              @vector_token
+  end
+
+  defp sources(ctx, fields) do
+    %{
+      "iss" => ctx.issuer,
+      "namespace" => ctx.ns,
+      "sources" => ["https://chat.example/files", "https://mirror.example"],
+      "seq" => 1,
+      "iat" => ctx.now
+    }
+    |> Map.merge(fields)
+    |> then(&jws(%{"alg" => "EdDSA", "typ" => "kitsunebi-sources"}, &1, ctx.private))
+  end
+
+  test "a list of sources is kept per public namespace and given back as it came", ctx do
+    first = sources(ctx, %{})
+    assert error_of(call(:put, "/v1/public/sources", [], first)) == {409, "not_public"}
+
+    open_namespace(ctx)
+    assert call(:put, "/v1/public/sources", [], first).status == 200
+    conn = call(:get, "/v1/public/sources/#{ctx.ns}")
+    assert Jason.decode!(conn.resp_body) == %{"sources" => [first]}
+    assert get_resp_header(conn, "access-control-allow-origin") == ["*"]
+
+    assert error_of(call(:put, "/v1/public/sources", [], sources(ctx, %{"iat" => 1}))) ==
+             {409, "stale"}
+
+    second = sources(ctx, %{"seq" => 2, "sources" => []})
+    assert call(:put, "/v1/public/sources", [], second).status == 200
+
+    assert Jason.decode!(call(:get, "/v1/public/sources/#{ctx.ns}").resp_body)["sources"] == [
+             second
+           ]
+
+    # Не адрес узла, указатель вместо списка, лишнее поле — нет.
+    for bad <- [
+          sources(ctx, %{"seq" => 3, "sources" => ["https://x/"]}),
+          sources(ctx, %{"seq" => 3, "sources" => ["ftp://x"]}),
+          sources(ctx, %{"seq" => 3, "extra" => 1}),
+          pointer(ctx, %{"seq" => 3})
+        ],
+        do:
+          assert(error_of(call(:put, "/v1/public/sources", [], bad)) == {400, "sources_invalid"})
+  end
+
+  test "public namespaces are listed, by publisher too", ctx do
+    open_namespace(ctx)
+    all = Jason.decode!(call(:get, "/v1/public/namespaces").resp_body)["namespaces"]
+    assert %{"issuer" => ctx.issuer, "name" => ctx.ns} in all
+
+    mine =
+      Jason.decode!(call(:get, "/v1/public/namespaces?issuer=#{ctx.issuer}").resp_body)[
+        "namespaces"
+      ]
+
+    assert mine == [%{"issuer" => ctx.issuer, "name" => ctx.ns}]
+
+    assert Jason.decode!(call(:get, "/v1/public/namespaces?issuer=kitsulan:00").resp_body) == %{
+             "namespaces" => []
+           }
+  end
+
+  test "a followed publisher's documents are taken, its passports are not", ctx do
+    {public, private} = :crypto.generate_key(:eddsa, :ed25519)
+    followed = Passport.issuer(public)
+    Application.put_env(:kitsunebi, :follow, ["#{followed}@http://origin.example/files"])
+    ns = "kitsulan:public:followed"
+    Kitsunebi.Store.set_public(Kitsunebi.Index.ns_key(followed, ns), followed, ns, true)
+    theirs = %{ctx | issuer: followed, private: private, ns: ns}
+
+    assert call(:put, "/v1/public/sources", [], sources(theirs, %{})).status == 200
+    assert call(:put, "/v1/public/releases", [], pointer(theirs, %{})).status == 200
+
+    upload =
+      %{"iss" => followed, "sub" => "x", "namespace" => ns, "action" => "cas:upload"}
+      |> Map.merge(%{"max_bytes" => 10, "iat" => ctx.now, "exp" => ctx.now + 60})
+      |> Passport.sign(private)
+
+    conn = call(:put, "/v1/ns/#{ns}/blob", [{"authorization", "Bearer " <> upload}], "data")
+    assert error_of(conn) == {401, "passport_invalid"}
+  end
+
+  test "the sources vector reads the same here as in kitsunebi-core", _ctx do
+    Application.put_env(:kitsunebi, :trusted_issuers, [@vector_issuer])
+
+    assert {:ok, sources} = Release.verify_sources(@sources_token)
+
+    assert sources == %{
+             issuer: @vector_issuer,
+             namespace: "kitsulan:public:1",
+             sources: ["https://chat.example/files", "https://mirror.example"],
+             seq: 2
+           }
+
+    {_, private} = :crypto.generate_key(:eddsa, :ed25519, :binary.copy(<<7>>, 32))
+
+    claims = %{
+      "iat" => 1_796_083_200,
+      "iss" => @vector_issuer,
+      "namespace" => "kitsulan:public:1",
+      "seq" => 2,
+      "sources" => ["https://chat.example/files", "https://mirror.example"]
+    }
+
+    assert jws(%{"alg" => "EdDSA", "typ" => "kitsunebi-sources"}, claims, private) ==
+             @sources_token
+
+    assert {:error, :invalid} = Release.verify_sources(@vector_token)
+    assert {:error, :invalid} = Release.verify(@sources_token)
   end
 end

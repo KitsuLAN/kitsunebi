@@ -32,6 +32,11 @@ for {env, key} <- [
     value not in [nil, ""],
     do: config(:kitsunebi, [{key, value}])
 
+# Зеркало (Р307, В3): за какими издателями следить и откуда брать их публичное — `издатель@источник`
+# через запятую (`Kitsunebi.Follow`).
+if System.get_env("KITSUNEBI_FOLLOW", "") != "",
+  do: config(:kitsunebi, follow: list.("KITSUNEBI_FOLLOW"))
+
 # Внешний адрес узла для `.torrent` (трекер и веб-сид); без него — адрес из запроса.
 if url = System.get_env("KITSUNEBI_PUBLIC_URL"), do: config(:kitsunebi, public_url: url)
 
