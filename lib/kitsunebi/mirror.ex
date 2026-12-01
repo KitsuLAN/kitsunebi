@@ -1,0 +1,273 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.Mirror do
+  @moduledoc """
+  Зеркало публичного (Р307 KitsuLAN, В3): узел следит за издателями (`Kitsunebi.Follow`) и держит у
+  себя копию их публичных неймспейсов — списки источников, указатели релизов, манифесты и файлы
+  последних версий. Отдаёт их так же, как узел инстанса: `/v1/public/…`; клиент находит зеркало в
+  подписанном списке источников.
+
+  Проход — раз в `mirror_interval_ms` (5 минут), по каждому издателю:
+
+  1. публичные неймспейсы издателя у источника — они становятся публичными и здесь;
+  2. список источников — как есть, если новее своего;
+  3. указатели новее своих: манифест и файлы версии скачиваются целиком, адрес проверяет сам узел при
+     приёме (BLAKE3 всего файла) — не сошёлся, файл не принимается; затем ссылки на файлы версии,
+     прежняя версия отпускается, указатель сохраняется. Снятый релиз — ссылки снимаются, сборщик
+     убирает файлы.
+
+  Источники — только из настройки (`издатель@источник`, у издателя их может быть несколько): по
+  адресам из подписанного списка зеркало не ходит — издатель не направит узел друга в чужую сеть. Не
+  скачалось — версия ждёт следующего прохода, копия прежней остаётся.
+
+  Что держит релиз зеркала — таблица `mirror_files`: по ней снимаются ссылки.
+  """
+
+  use GenServer
+
+  require Logger
+
+  alias Kitsunebi.{Follow, Index, Release, Store}
+
+  @interval 300_000
+  @first_pass 10_000
+  @timeout 60_000
+  @max_json 4 * 1024 * 1024
+  # Предел одного файла зеркала (1 ТиБ): файлы релиза приняты издателем, узел просто их держит.
+  @max_file 1_099_511_627_776
+  @user_agent "Kitsunebi-mirror/1"
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @impl true
+  def init(_opts) do
+    # Первый проход — вскоре после запуска; без проходов (`:infinity`, тесты) — никогда.
+    case interval() do
+      :infinity -> :ok
+      _ -> schedule(@first_pass)
+    end
+
+    {:ok, nil}
+  end
+
+  @impl true
+  def handle_info(:sync, state) do
+    sync_all()
+    schedule(interval())
+    {:noreply, state}
+  end
+
+  defp interval, do: Application.get_env(:kitsunebi, :mirror_interval_ms, @interval)
+
+  defp schedule(:infinity), do: :ok
+  defp schedule(ms), do: Process.send_after(self(), :sync, ms)
+
+  @doc "Проход по всем издателям, за которыми узел следит."
+  def sync_all do
+    Follow.followed()
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.each(fn {issuer, sources} -> sync(issuer, sources) end)
+  end
+
+  @doc "Проход по издателю `issuer` с источниками `sources` (адреса узлов, по порядку)."
+  def sync(issuer, sources) do
+    case get_json(sources, "/v1/public/namespaces?issuer=" <> URI.encode_www_form(issuer)) do
+      {:ok, %{"namespaces" => list}} when is_list(list) ->
+        for %{"issuer" => ^issuer, "name" => name} when is_binary(name) <- list,
+            do: sync_namespace(issuer, name, sources)
+
+        :ok
+
+      _ ->
+        Logger.warning("зеркало: источники издателя не ответили")
+        :error
+    end
+  end
+
+  defp sync_namespace(issuer, name, sources) do
+    ns = Index.ns_key(issuer, name)
+    :ok = Store.set_public(ns, issuer, name, true)
+    path = URI.encode(name, &URI.char_unreserved?/1)
+
+    with {:ok, %{"sources" => tokens}} when is_list(tokens) <-
+           get_json(sources, "/v1/public/sources/" <> path) do
+      for token <- tokens,
+          mine?(Release.verify_sources(token), issuer),
+          do: Release.put_sources(token)
+    end
+
+    with {:ok, %{"pointers" => tokens}} when is_list(tokens) <-
+           get_json(sources, "/v1/public/releases/" <> path) do
+      for token <- tokens,
+          {:ok, %{issuer: ^issuer} = pointer} <- [Release.verify(token)],
+          pointer.seq > (Release.seq(ns, pointer.name) || 0),
+          do: take(ns, pointer, token, sources)
+    end
+
+    :ok
+  end
+
+  defp mine?({:ok, %{issuer: issuer}}, issuer), do: true
+  defp mine?(_verified, _issuer), do: false
+
+  # Версия релиза: манифест и файлы — к себе, ссылки — на них, прежняя версия — прочь, указатель.
+  defp take(ns, %{manifest: nil} = pointer, token, _sources) do
+    hold(ns, pointer.name, MapSet.new())
+    Release.put(token)
+  end
+
+  defp take(ns, pointer, token, sources) do
+    with :ok <- download(ns, pointer.manifest, sources),
+         {:ok, hashes} <- files_of(ns, pointer.manifest),
+         :ok <- Enum.reduce_while(hashes, :ok, &download_each(ns, &1, sources, &2)) do
+      hold(ns, pointer.name, MapSet.new([pointer.manifest | hashes]))
+      Release.put(token)
+    else
+      error ->
+        Logger.warning("зеркало: версия не взята, повтор в следующий проход: #{inspect(error)}")
+        error
+    end
+  end
+
+  defp download_each(ns, hash, sources, :ok) do
+    case download(ns, hash, sources) do
+      :ok -> {:cont, :ok}
+      error -> {:halt, error}
+    end
+  end
+
+  # Адреса файлов из манифеста (формат проверят клиенты; зеркалу нужны только адреса).
+  defp files_of(ns, manifest) do
+    with {:ok, %{size: size}} <- Store.stat(ns, manifest),
+         body = ns |> Store.stream(manifest, 0, max(size - 1, 0)) |> Enum.join(),
+         {:ok, %{"files" => files}} when is_list(files) <- Jason.decode(body),
+         hashes = for(%{"blake3" => hex} <- files, {:ok, h} <- [decode_hash(hex)], do: h),
+         true <- length(hashes) == length(files) do
+      {:ok, Enum.uniq(hashes)}
+    else
+      _ -> {:error, :bad_manifest}
+    end
+  end
+
+  defp decode_hash(hex) when is_binary(hex) and byte_size(hex) == 64,
+    do: Base.decode16(hex, case: :lower)
+
+  defp decode_hash(_hex), do: :error
+
+  # Ссылки релиза — ровно на `wanted`: новое — ссылка, ушедшее из версии — снятие.
+  defp hold(ns, name, wanted) do
+    held =
+      MapSet.new(
+        Index.query("SELECT hash FROM mirror_files WHERE ns = ?1 AND name = ?2", [ns, name]),
+        &hd/1
+      )
+
+    for hash <- MapSet.difference(wanted, held) do
+      Store.ref(ns, hash)
+
+      Index.query("INSERT OR IGNORE INTO mirror_files (ns, name, hash) VALUES (?1, ?2, ?3)", [
+        ns,
+        name,
+        {:blob, hash}
+      ])
+    end
+
+    for hash <- MapSet.difference(held, wanted) do
+      Store.unref(ns, hash)
+
+      Index.query("DELETE FROM mirror_files WHERE ns = ?1 AND name = ?2 AND hash = ?3", [
+        ns,
+        name,
+        {:blob, hash}
+      ])
+    end
+
+    :ok
+  end
+
+  # Файл уже здесь — не качается; иначе — у источников по порядку, целиком, с проверкой адреса.
+  defp download(ns, hash, sources) do
+    if match?({:ok, _}, Store.stat(ns, hash)) do
+      :ok
+    else
+      hex = Base.encode16(hash, case: :lower)
+
+      Enum.reduce_while(sources, {:error, :no_source}, fn source, _ ->
+        up = Store.upload(ns, @max_file)
+
+        with {:ok, up} <- stream(source <> "/v1/public/" <> hex, up, &Store.feed(&2, &1)),
+             {:ok, _} <- Store.finish(up, expect: hash) do
+          {:halt, :ok}
+        else
+          error -> {:cont, error}
+        end
+      end)
+    end
+  end
+
+  defp get_json(sources, path) do
+    Enum.reduce_while(sources, {:error, :no_source}, fn source, _ ->
+      collect = fn data, acc ->
+        if IO.iodata_length(acc) + byte_size(data) > @max_json,
+          do: {:error, :too_large},
+          else: {:ok, [acc, data]}
+      end
+
+      with {:ok, body} <- stream(source <> path, [], collect),
+           {:ok, json} <- Jason.decode(IO.iodata_to_binary(body)) do
+        {:halt, {:ok, json}}
+      else
+        error -> {:cont, error}
+      end
+    end)
+  end
+
+  # `GET` с телом по частям в `fun.(часть, acc)` → `{:ok, acc}` или ошибка; только ответ 200.
+  defp stream(url, acc, fun) do
+    uri = URI.parse(url)
+    scheme = if uri.scheme == "https", do: :https, else: :http
+    target = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
+
+    with {:ok, conn} <-
+           Mint.HTTP.connect(scheme, uri.host, uri.port,
+             mode: :passive,
+             protocols: [:http1],
+             transport_opts: [timeout: @timeout]
+           ) do
+      try do
+        case Mint.HTTP.request(conn, "GET", target, [{"user-agent", @user_agent}], nil) do
+          {:ok, conn, ref} -> receive_body(conn, ref, {:start, acc}, fun)
+          {:error, _conn, reason} -> {:error, reason}
+        end
+      after
+        Mint.HTTP.close(conn)
+      end
+    end
+  end
+
+  defp receive_body(conn, ref, state, fun) do
+    case Mint.HTTP.recv(conn, 0, @timeout) do
+      {:ok, conn, responses} ->
+        Enum.reduce_while(responses, {:more, state}, fn
+          {:status, ^ref, 200}, {:more, {:start, acc}} -> {:cont, {:more, {:body, acc}}}
+          {:status, ^ref, status}, _ -> {:halt, {:error, {:status, status}}}
+          {:data, ^ref, data}, {:more, {:body, acc}} -> feed(fun, data, acc)
+          {:done, ^ref}, {:more, {:body, acc}} -> {:halt, {:ok, acc}}
+          _, state -> {:cont, state}
+        end)
+        |> case do
+          {:more, state} -> receive_body(conn, ref, state, fun)
+          result -> result
+        end
+
+      {:error, _conn, reason, _} ->
+        {:error, reason}
+    end
+  end
+
+  defp feed(fun, data, acc) do
+    case fun.(data, acc) do
+      {:ok, acc} -> {:cont, {:more, {:body, acc}}}
+      error -> {:halt, error}
+    end
+  end
+end

@@ -140,6 +140,14 @@ defmodule Kitsunebi.Release do
     |> Enum.map(&hd/1)
   end
 
+  @doc "Номер указателя релиза `name` неймспейса `ns` на узле; `nil` — указателя нет."
+  def seq(ns, name) do
+    case Index.query("SELECT seq FROM releases WHERE ns = ?1 AND name = ?2", [ns, name]) do
+      [[seq]] -> seq
+      [] -> nil
+    end
+  end
+
   @doc "Публичные неймспейсы узла — `[{подписант, имя}]`; `issuer` — только его."
   def namespaces(issuer \\ nil) do
     case issuer do

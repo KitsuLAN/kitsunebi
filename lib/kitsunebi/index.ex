@@ -30,6 +30,7 @@ defmodule Kitsunebi.Index do
   - `releases` — указатели релизов публичных неймспейсов (Р307, `Kitsunebi.Release`): название,
     номер, адрес манифеста (у отозванного — нет) и сам подписанный указатель, как его прислали.
   - `release_sources` — список источников публичного неймспейса (В3): номер и сам документ.
+  - `mirror_files` — что держит релиз зеркала (`Kitsunebi.Mirror`): файлы последней взятой версии.
 
   Ключ неймспейса — от подписанта паспорта и имени (`ns_key/2`, Р300), в SQLite — знаковое 64-битное. Доступ к индексу —
   через один процесс: записи упорядочены, транзакции короткие.
@@ -47,8 +48,8 @@ defmodule Kitsunebi.Index do
   # файла (Р301): новые таблицы. 10 — у куска манифеста его начало в файле (Р305): старые манифесты
   # дополняются при запуске. 11 — публичные неймспейсы (Р307): новая таблица и поиск объекта по
   # содержимому. 12 — указатели релизов (Р307): новая таблица. 13 — списки
-  # источников (В3): новая таблица.
-  @version 13
+  # источников (В3): новая таблица. 14 — файлы релизов зеркала (В3): новая таблица.
+  @version 14
 
   @schema [
     """
@@ -119,6 +120,10 @@ defmodule Kitsunebi.Index do
     CREATE TABLE IF NOT EXISTS release_sources (
       ns INTEGER NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, token TEXT NOT NULL,
       updated_at INTEGER NOT NULL)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mirror_files (
+      ns INTEGER NOT NULL, name TEXT NOT NULL, hash BLOB NOT NULL, PRIMARY KEY (ns, name, hash))
     """
   ]
 
