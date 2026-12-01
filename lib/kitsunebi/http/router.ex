@@ -51,6 +51,7 @@ defmodule Kitsunebi.HTTP.Router do
     Peer,
     Previews,
     Recall,
+    Release,
     Retention,
     Store,
     Torrent,
@@ -155,6 +156,34 @@ defmodule Kitsunebi.HTTP.Router do
       {:error, reason} ->
         deny(conn, reason)
     end
+  end
+
+  # Указатели релизов (Р307, `Kitsunebi.Release`): подписанный «последний манифест названия».
+  # Присылает издатель или зеркало — указатель сам себя подтверждает; отдаётся всем как есть, подпись
+  # проверяет получатель. Раньше путей `/v1/public/:hex`: «releases» — не адрес.
+  put "/v1/public/releases" do
+    with {:ok, token, conn} <- Plug.Conn.read_body(conn, length: 4096),
+         {:ok, seq} <- Release.put(String.trim(token)) do
+      json(conn, 200, %{seq: seq})
+    else
+      {:error, :invalid} -> error(conn, 400, "pointer_invalid")
+      {:error, :not_public} -> error(conn, 409, "not_public")
+      {:error, :no_manifest} -> error(conn, 409, "manifest_missing")
+      {:error, :stale} -> error(conn, 409, "stale")
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  get "/v1/public/releases/:namespace/:name" do
+    case Release.find(namespace, name) do
+      [] -> conn |> secure_headers() |> send_resp(404, "")
+      tokens -> pointers(conn, tokens)
+    end
+  end
+
+  # Закрытый неймспейс и неймспейс без релизов — одинаково пустой список.
+  get "/v1/public/releases/:namespace" do
+    pointers(conn, Release.list(namespace))
   end
 
   # Публичное чтение (Р307): файл публичного неймспейса — по адресу, без паспорта и без неймспейса в
@@ -632,6 +661,14 @@ defmodule Kitsunebi.HTTP.Router do
       :not_found ->
         error(conn, 404, "not_found")
     end
+  end
+
+  # Указатель меняется с новым релизом: кешам — ненадолго.
+  defp pointers(conn, tokens) do
+    conn
+    |> secure_headers()
+    |> put_resp_header("cache-control", "public, max-age=30")
+    |> json(200, %{pointers: tokens})
   end
 
   # Файл по адресу не меняется: кешировать на год. Публичный (Р307) — всем кешам по пути, остальное —
