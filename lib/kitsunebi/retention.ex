@@ -19,6 +19,10 @@ defmodule Kitsunebi.Retention do
   Бюджет — настройка узла (`Kitsunebi.Settings.max_bytes/0`, ставит администратор KitsuLAN из панели,
   Р299), без неё — 90 % диска с данными (Р228). Считаются байты кусков на узле: после отпуска их место
   освобождает компакция.
+
+  Запас диска (`reserve/1`): загрузка принимается, только если после неё на диске останется запас —
+  узел делит диск с базой ядра, а Postgres без места под журнал записи встаёт целиком, и чат вместе с
+  ним (`docs/REVIEW_db_split.md` § 7 KitsuLAN).
   """
 
   alias Kitsunebi.{Native, Probe, Recall, Settings, Store, Torrent, Tracker}
@@ -26,8 +30,7 @@ defmodule Kitsunebi.Retention do
   require Logger
 
   @default_share 0.9
-  # Сколько оставить свободным на диске сверх загрузки: узел делит диск с системой.
-  @disk_reserve 64 * 1024 * 1024
+  @gib 1024 * 1024 * 1024
 
   @doc "Сколько байтов кусков может держать узел."
   def budget do
@@ -40,6 +43,19 @@ defmodule Kitsunebi.Retention do
           {total, _free} -> trunc(total * @default_share)
           nil -> :infinity
         end
+    end
+  end
+
+  @doc """
+  Сколько оставить свободным на диске сверх загрузки, если на диске всего `total` байтов: 5 % диска, не
+  меньше 2 ГиБ — место базе ядра и системе; но не больше четверти диска, чтобы маленький диск не закрыл
+  загрузки совсем. Настройка `:disk_reserve_bytes` (`KITSUNEBI_DISK_RESERVE_BYTES`) — вместо расчёта.
+  """
+  @spec reserve(non_neg_integer()) :: non_neg_integer()
+  def reserve(total) do
+    case Application.get_env(:kitsunebi, :disk_reserve_bytes) do
+      bytes when is_integer(bytes) and bytes >= 0 -> bytes
+      _ -> total |> div(20) |> max(2 * @gib) |> min(div(total, 4))
     end
   end
 
@@ -144,7 +160,7 @@ defmodule Kitsunebi.Retention do
 
   defp disk_has?(bytes) do
     case Native.disk_space(data_dir()) do
-      {_total, free} -> free >= bytes + @disk_reserve
+      {total, free} -> free >= bytes + reserve(total)
       nil -> true
     end
   end

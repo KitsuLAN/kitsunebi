@@ -94,6 +94,20 @@ defmodule Kitsunebi.RetentionTest do
   defp on_node?(ctx, ns, hash),
     do: match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ctx.issuer, ns), hash))
 
+  test "the disk keeps a reserve for the database: 5 % of it, at least 2 GiB, at most a quarter" do
+    gib = 1024 * 1024 * 1024
+    previous = Application.get_env(:kitsunebi, :disk_reserve_bytes)
+    on_exit(fn -> Application.put_env(:kitsunebi, :disk_reserve_bytes, previous) end)
+    Application.delete_env(:kitsunebi, :disk_reserve_bytes)
+
+    assert Retention.reserve(1_000 * gib) == 50 * gib
+    assert Retention.reserve(20 * gib) == 2 * gib
+    assert Retention.reserve(4 * gib) == gib
+
+    Application.put_env(:kitsunebi, :disk_reserve_bytes, 123)
+    assert Retention.reserve(1_000 * gib) == 123
+  end
+
   test "after the term a healthy swarm lets the copy go; the file lives on as a torrent", ctx do
     bytes = data(700_000)
     {hex, hash} = held(ctx, ctx.ns, bytes, ctx.now - 10)

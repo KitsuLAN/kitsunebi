@@ -18,6 +18,10 @@ if System.get_env("KITSUNEBI_CORS_ORIGINS"),
 if port = System.get_env("KITSUNEBI_PORT"), do: config(:kitsunebi, port: String.to_integer(port))
 if dir = System.get_env("KITSUNEBI_DATA_DIR"), do: config(:kitsunebi, data_dir: dir)
 
+# Запас диска сверх загрузки (байты): без настройки — 5 % диска, не меньше 2 ГиБ (`Kitsunebi.Retention`).
+if bytes = System.get_env("KITSUNEBI_DISK_RESERVE_BYTES"),
+  do: config(:kitsunebi, disk_reserve_bytes: String.to_integer(bytes))
+
 # Пир узла (Ш6д): адрес его API во внутренней сети, общий токен — сам или файл, который пир пишет
 # при каждом запуске (Р306), адрес пира для раздающих (`ip:порт` или `имя:порт`, Р244) и каталог, куда
 # он собирает файлы (общий том).
