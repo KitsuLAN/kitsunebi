@@ -40,28 +40,33 @@ for {env, key} <- [
 # KITSUNEBI_S3_BUCKET — диск, как раньше. Адресация корзины путём — по умолчанию (`false` — именем, как
 # у AWS). Бюджет — сколько байтов кусков держать в S3 (по умолчанию без предела; настройка узла из
 # панели KitsuLAN — главнее). Кеш прочитанных кусков — 1 ГиБ.
-if bucket = System.get_env("KITSUNEBI_S3_BUCKET") do
+# Пустая переменная — как не заданная: Compose и Helm передают необязательные настройки пустыми.
+set = fn name ->
+  case System.get_env(name) do
+    "" -> nil
+    value -> value
+  end
+end
+
+if bucket = set.("KITSUNEBI_S3_BUCKET") do
   required = fn name ->
-    case System.get_env(name, "") do
-      "" -> raise "#{name} обязателен, когда задан KITSUNEBI_S3_BUCKET"
-      value -> value
-    end
+    set.(name) || raise "#{name} обязателен, когда задан KITSUNEBI_S3_BUCKET"
   end
 
   config :kitsunebi, :s3,
     endpoint: required.("KITSUNEBI_S3_ENDPOINT"),
     bucket: bucket,
-    region: System.get_env("KITSUNEBI_S3_REGION", "us-east-1"),
+    region: set.("KITSUNEBI_S3_REGION") || "us-east-1",
     access_key_id: required.("KITSUNEBI_S3_ACCESS_KEY_ID"),
     secret_access_key: required.("KITSUNEBI_S3_SECRET_ACCESS_KEY"),
-    prefix: System.get_env("KITSUNEBI_S3_PREFIX", ""),
-    path_style: System.get_env("KITSUNEBI_S3_PATH_STYLE", "true") != "false"
+    prefix: set.("KITSUNEBI_S3_PREFIX") || "",
+    path_style: set.("KITSUNEBI_S3_PATH_STYLE") != "false"
 
-  if bytes = System.get_env("KITSUNEBI_S3_BUDGET_BYTES"),
+  if bytes = set.("KITSUNEBI_S3_BUDGET_BYTES"),
     do: config(:kitsunebi, s3_budget_bytes: String.to_integer(bytes))
 end
 
-if bytes = System.get_env("KITSUNEBI_CACHE_BYTES"),
+if bytes = set.("KITSUNEBI_CACHE_BYTES"),
   do: config(:kitsunebi, cache_bytes: String.to_integer(bytes))
 
 # Зеркало (Р307, В3): за какими издателями следить и откуда брать их публичное — `издатель@источник`

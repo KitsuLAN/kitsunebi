@@ -154,6 +154,10 @@ defmodule Kitsunebi.Index do
     {:ok, conn} = Sqlite3.open(path)
     :ok = Sqlite3.execute(conn, "PRAGMA journal_mode = WAL")
     :ok = Sqlite3.execute(conn, "PRAGMA synchronous = FULL")
+
+    # Litestream (Р345) на миг берёт блокировку базы для своей контрольной точки: запрос ждёт, а не
+    # падает с SQLITE_BUSY.
+    :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
     :ok = Sqlite3.execute(conn, "PRAGMA foreign_keys = OFF")
     :ok = upgrade(conn)
     for statement <- @schema, do: :ok = Sqlite3.execute(conn, statement)
