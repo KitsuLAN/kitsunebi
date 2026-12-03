@@ -33,6 +33,18 @@ defmodule Kitsunebi.FakeS3 do
   def objects,
     do: for({{:object, key}, data} <- :ets.tab2list(@table), into: %{}, do: {key, data})
 
+  @doc "Положить объект мимо узла (как будто его записал кто-то другой)."
+  def put(key, data) do
+    :ets.insert(@table, {{:object, key}, data})
+    :ok
+  end
+
+  @doc "Убрать объект мимо узла."
+  def delete(key) do
+    :ets.delete(@table, {:object, key})
+    :ok
+  end
+
   @doc "Сколько запросов метода `method` было."
   def count(method),
     do: :ets.lookup(@table, {:count, method}) |> Enum.map(&elem(&1, 1)) |> Enum.sum()

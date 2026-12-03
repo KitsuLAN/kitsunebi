@@ -112,7 +112,10 @@ defmodule Kitsunebi.Stats do
       files: files(),
       large: large(now),
       swarm: swarm(now),
-      maintenance: Map.put(Collector.info(), :backup_hold, Store.backup_hold?(now)),
+      maintenance:
+        Collector.info()
+        |> Map.put(:backup_hold, Store.backup_hold?(now))
+        |> Map.put(:backup_keep_since, Store.backup_keep_since()),
       integrity: Scrub.info(),
       config: config(),
       uploads: Session.count(),
@@ -134,6 +137,8 @@ defmodule Kitsunebi.Stats do
       # Где куски (Р345): `disk` или `s3`; с S3 диск — только приёмка и кеш.
       backend: if(Kitsunebi.S3.configured?(), do: "s3", else: "disk"),
       cache_bytes: if(Kitsunebi.S3.configured?(), do: Kitsunebi.Shards.Cache.bytes(), else: 0),
+      # Списанные шарды, которые S3 держит для хранимых снимков бэкапа (Р346).
+      backup_kept_bytes: Store.backup_kept_bytes(),
       shards: shards,
       shard_bytes: shard_bytes,
       garbage_bytes: max(shard_bytes - used, 0)
