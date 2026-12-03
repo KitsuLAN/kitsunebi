@@ -92,7 +92,8 @@ defmodule Kitsunebi.S3StoreTest do
       assert read(ns, hash, 0, 49_999) == data
 
       # Пять неудач подряд: ждущий получает отказ, отдача повторяется дальше и потом удаётся.
-      FakeS3.fail_next(5)
+      # Шестая неудача — на проверку номера следующего шарда (HEAD, Р346): отдача шарда сама — пять раз.
+      FakeS3.fail_next(6)
       assert {:error, :storage} = put(ns(), random(20_000))
       Process.sleep(200)
       assert :ok = Shards.sync()
@@ -170,6 +171,98 @@ defmodule Kitsunebi.S3StoreTest do
       assert ("node/" <> Kitsunebi.S3.shard_key(moved_to)) in shard_objects()
       refute ("node/" <> Kitsunebi.S3.shard_key(moved_to)) in before
       assert read(ns, keep_hash, 0, 39_999) == keep
+    end)
+  end
+
+  test "удержание для бэкапа: объект держится, пока его может найти хранимый снимок (Р346)" do
+    with_s3(fn ->
+      ns = ns()
+      keep = random(40_000)
+      drop = random(600_000)
+      {:ok, a} = Store.feed(Store.upload(ns, 1_000_000_000), keep)
+      {:ok, b} = Store.feed(Store.upload(ns, 1_000_000_000), drop)
+      {:ok, %{hash: keep_hash}} = Store.finish(a)
+      {:ok, %{hash: drop_hash}} = Store.finish(b)
+
+      [[shard]] =
+        Index.query(
+          "SELECT DISTINCT c.shard FROM object_chunks oc JOIN chunks c ON c.hash = oc.chunk " <>
+            "WHERE oc.ns = ?1 AND oc.object = ?2",
+          [ns, {:blob, keep_hash}]
+        )
+
+      Index.query(
+        "DELETE FROM chunks WHERE hash IN (SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?2) " <>
+          "AND hash NOT IN (SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?3)",
+        [ns, {:blob, drop_hash}, {:blob, keep_hash}]
+      )
+
+      # Самый старый хранимый снимок — минуту назад: шард, списанный сейчас, он ещё находит.
+      file = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), ".backup-keep-since")
+      now = System.system_time(:second)
+      File.write!(file, "#{now - 60}\n")
+
+      try do
+        assert Store.backup_keep_since() == now - 60
+        assert shard in Store.compact(0.99, 0)
+        assert ("node/" <> Kitsunebi.S3.shard_key(shard)) in shard_objects()
+        assert [[_]] = Index.query("SELECT retired_at FROM shards WHERE id = ?1", [shard])
+        assert Store.backup_kept_bytes() > 0
+
+        # Снимки стали новее списания (с запасом): объект больше никому не нужен.
+        File.write!(file, "#{now + 7_200}")
+        Store.compact(0.99, 0)
+        refute ("node/" <> Kitsunebi.S3.shard_key(shard)) in shard_objects()
+        assert Index.query("SELECT id FROM shards WHERE id = ?1", [shard]) == []
+        assert Store.backup_kept_bytes() == 0
+        assert read(ns, keep_hash, 0, 39_999) == keep
+      after
+        File.rm(file)
+      end
+    end)
+  end
+
+  test "номер шарда, занятый объектом в корзине, не берётся: индекс восстановлен из старого снимка (Р346)" do
+    with_s3(fn ->
+      # Текущий шард пуст; в корзине уже лежит объект с его номером и со следующим — их записал узел
+      # после снимка, из которого восстановлен индекс.
+      [[active]] = Index.query("SELECT id FROM shards WHERE sealed = 0 ORDER BY id DESC LIMIT 1")
+      foreign = :crypto.strong_rand_bytes(1_000)
+
+      # И в кеше — кусок шарда со следующим свободным номером, от прежней ветки: новому шарду он чужой.
+      cache =
+        Path.join([Application.fetch_env!(:kitsunebi, :data_dir), "cache", "#{active + 2}-0-10"])
+
+      File.mkdir_p!(Path.dirname(cache))
+      File.write!(cache, "0123456789")
+
+      for id <- [active, active + 1] do
+        :ok = FakeS3.put("node/" <> Kitsunebi.S3.shard_key(id), foreign)
+      end
+
+      restart_shards()
+
+      ns = ns()
+      data = random(50_000)
+      {:ok, %{hash: hash}} = put(ns, data)
+
+      [[shard]] =
+        Index.query(
+          "SELECT MIN(c.shard) FROM object_chunks oc JOIN chunks c ON c.hash = oc.chunk " <>
+            "WHERE oc.ns = ?1 AND oc.object = ?2",
+          [ns, {:blob, hash}]
+        )
+
+      assert shard > active + 1
+      refute File.exists?(cache)
+      assert Index.query("SELECT id FROM shards WHERE id = ?1", [active]) == []
+      assert FakeS3.objects()["node/" <> Kitsunebi.S3.shard_key(active)] == foreign
+      assert FakeS3.objects()["node/" <> Kitsunebi.S3.shard_key(active + 1)] == foreign
+      assert read(ns, hash, 0, 49_999) == data
+
+      # Чужие объекты — не шарды узла: после теста их не возвращать на диск.
+      FakeS3.delete("node/" <> Kitsunebi.S3.shard_key(active))
+      FakeS3.delete("node/" <> Kitsunebi.S3.shard_key(active + 1))
     end)
   end
 

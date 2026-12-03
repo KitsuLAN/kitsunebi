@@ -780,10 +780,19 @@ defmodule Kitsunebi.Store do
     end)
   end
 
+  # Удержание для бэкапа в S3 (Р346): restic хранит индекс, но не шарды — объект списанного шарда живёт,
+  # пока на него может сослаться хранимый снимок. Служба backup после `forget` пишет в
+  # `.backup-keep-since` время самого старого хранимого снимка (момент перед копией индекса): шард,
+  # списанный раньше, не нужен ни одному снимку. Запас — час: снимки, сделанные до Р346, помечены
+  # временем начала restic, чуть позже копии индекса. Нет файла — бэкапа нет, держать незачем. На диске
+  # restic хранит старые шарды сам — удержания нет.
+  @backup_keep_margin 3_600
+
   @doc """
   Компакция: закрытые шарды, где живых байтов меньше `threshold` от длины, переписываются — живые
   куски переезжают в активный шард. Старый файл удаляется не сразу, а через `retire_after` секунд:
-  его ещё могут дочитывать; пока идёт бэкап (метка `.backup-hold`, Ш6ж), — не удаляется вовсе.
+  его ещё могут дочитывать; пока идёт бэкап (метка `.backup-hold`, Ш6ж), — не удаляется вовсе. В S3
+  объект держится ещё и для хранимых снимков бэкапа (`backup_keep_since/0`, Р346).
   """
   def compact(threshold \\ 0.5, retire_after \\ 600) do
     now = System.system_time(:second)
@@ -825,7 +834,12 @@ defmodule Kitsunebi.Store do
               ])
             end
 
-            q.("UPDATE shards SET retired_at = ?2 WHERE id = ?1", [shard, now])
+            # Время списания — момент записи (Р346), а не начало сжатия: переезд из S3 идёт минутами, а
+            # снимок индекса, сделанный в это время, ещё ссылается на старый шард.
+            q.("UPDATE shards SET retired_at = ?2 WHERE id = ?1", [
+              shard,
+              System.system_time(:second)
+            ])
           end)
 
           shard
@@ -833,12 +847,18 @@ defmodule Kitsunebi.Store do
       end
 
     unless backup_hold?(now) do
+      {keep_sql, keep_params} =
+        case backup_keep_since() do
+          nil -> {"", []}
+          since -> {" AND retired_at < ?2", [since - @backup_keep_margin]}
+        end
+
       for [shard] <-
             Index.query(
-              "SELECT id FROM shards WHERE retired_at IS NOT NULL AND retired_at <= ?1",
-              [
-                now - retire_after
-              ]
+              "SELECT id FROM shards WHERE retired_at IS NOT NULL AND retired_at <= ?1" <>
+                keep_sql,
+              # Время списания — момент записи, позже `now` начала сжатия: срок — от текущего времени.
+              [System.system_time(:second) - retire_after | keep_params]
             ) do
         # На диске — файл, в S3 — объект (Р345).
         Shards.delete(shard)
@@ -853,6 +873,38 @@ defmodule Kitsunebi.Store do
   # Копия начинается со снимка индекса и находит все его куски, сколько бы ни длилась. Забытая метка
   # перестаёт действовать сама.
   @backup_hold_ttl 86_400
+
+  @doc "С какого времени (unix) списанные шарды держатся для бэкапа (Р346); `nil` — не держатся."
+  @spec backup_keep_since() :: integer() | nil
+  def backup_keep_since do
+    path = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), ".backup-keep-since")
+
+    with true <- Kitsunebi.S3.configured?(),
+         {:ok, raw} <- File.read(path),
+         {since, ""} <- raw |> String.trim() |> Integer.parse() do
+      since
+    else
+      _ -> nil
+    end
+  end
+
+  @doc "Сколько байтов списанных шардов держится в S3 для бэкапа (Р346, статистика узла)."
+  @spec backup_kept_bytes() :: non_neg_integer()
+  def backup_kept_bytes do
+    case backup_keep_since() do
+      nil ->
+        0
+
+      since ->
+        [[bytes]] =
+          Index.query(
+            "SELECT COALESCE(SUM(length), 0) FROM shards WHERE retired_at >= ?1",
+            [since - @backup_keep_margin]
+          )
+
+        bytes
+    end
+  end
 
   @doc "Идёт ли бэкап: метка `.backup-hold` свежее суток (и для статистики узла, Р299)."
   def backup_hold?(now \\ System.system_time(:second)) do

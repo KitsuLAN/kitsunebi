@@ -193,9 +193,13 @@ defmodule Kitsunebi.Shards do
       File.rm(file)
     end
 
+    # Номер пустого незакрытого шарда может быть уже занят объектом в корзине: индекс восстановлен из
+    # снимка бэкапа, а узел после снимка успел записать шард с этим номером (Р346). Такой номер — прочь,
+    # иначе новый шард перезаписал бы объект, а зеркало бэкапа оставило бы у себя прежний.
     empty = for [id, 0] <- open, do: id
+    {taken, free} = Enum.split_with(empty, &S3.exists?(S3.shard_key(&1)))
 
-    for id <- Enum.drop(empty, -1) do
+    for id <- taken ++ Enum.drop(free, -1) do
       File.rm(path(id))
       Index.query("DELETE FROM shards WHERE id = ?1 AND sealed = 0 AND length = 0", [id])
     end
@@ -338,7 +342,7 @@ defmodule Kitsunebi.Shards do
   defp new_shard do
     next =
       case Index.query("SELECT COALESCE(MAX(id), 0) + 1 FROM shards") do
-        [[id]] -> id
+        [[id]] -> first_free(id)
       end
 
     Index.query("INSERT INTO shards (id, length) VALUES (?1, 0)", [next])
@@ -347,6 +351,24 @@ defmodule Kitsunebi.Shards do
     File.touch!(path(next))
     sync_dir()
     {next, 0}
+  end
+
+  # С S3 номер, уже занятый объектом в корзине (после восстановления индекса из снимка, Р346), не берётся:
+  # шард неизменяем, у одного номера — одно содержимое и в корзине, и в зеркале бэкапа.
+  defp first_free(id) do
+    cond do
+      not S3.configured?() ->
+        id
+
+      S3.exists?(S3.shard_key(id)) ->
+        first_free(id + 1)
+
+      true ->
+        # Куски с этим номером в кеше — от шарда, которого больше нет (ветка после снимка, корзина из
+        # зеркала): кеш ключуется номером, новый шард с ним — другое содержимое.
+        Cache.drop(id)
+        id
+    end
   end
 
   defp sync_dir do
