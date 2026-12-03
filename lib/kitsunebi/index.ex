@@ -70,7 +70,9 @@ defmodule Kitsunebi.Index do
       hash BLOB NOT NULL PRIMARY KEY, shard INTEGER NOT NULL, offset INTEGER NOT NULL,
       size INTEGER NOT NULL, refs INTEGER NOT NULL DEFAULT 0)
     """,
-    "CREATE INDEX IF NOT EXISTS chunks_by_shard ON chunks (shard)",
+    # Куски по месту (Р347): проверка целостности и сжатие идут по шарду и смещению.
+    "CREATE INDEX IF NOT EXISTS chunks_by_location ON chunks (shard, offset)",
+    "DROP INDEX IF EXISTS chunks_by_shard",
     """
     CREATE TABLE IF NOT EXISTS torrents (
       hash BLOB NOT NULL PRIMARY KEY, piece_length INTEGER NOT NULL, size INTEGER NOT NULL,

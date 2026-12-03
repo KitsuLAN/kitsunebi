@@ -3,8 +3,12 @@ defmodule Kitsunebi.Scrub do
   @moduledoc """
   Фоновая проверка диска (Р301): каждый кусок читается и сверяется со своим BLAKE3. Полный круг —
   примерно за неделю, порциями раз в 10 минут: за раз — недельная доля живых байтов, но не меньше
-  64 МиБ. С S3 (Р345) — за 30 дней, не меньше 16 МиБ за раз. Порядок — по хешу куска, с места, где
-  остановились.
+  64 МиБ. С S3 (Р345) — за 30 дней, не меньше 16 МиБ за раз. Порядок — по шарду и смещению, с места, где
+  остановились (Р347): соседние куски читаются серией (`Kitsunebi.Shards.runs/1`) — на диске подряд, из
+  S3 одним запросом части объекта до 4 МиБ. Из S3 — сам объект в корзине, мимо кеша.
+
+  Хранилище S3 не ответило — это не порча: проход останавливается и в следующий раз продолжится с того
+  же места. Объекта нет или он короче — порча, как и несошедшийся BLAKE3.
 
   Кусок не сошёлся или не читается — он в испорченных (`Kitsunebi.Store.damaged/1`). Починка:
 
@@ -18,7 +22,7 @@ defmodule Kitsunebi.Scrub do
 
   use GenServer
 
-  alias Kitsunebi.{Index, Peer, Recall, Store, Torrent, Tracker}
+  alias Kitsunebi.{Index, Native, Peer, Recall, Shards, Store, Torrent, Tracker}
 
   require Logger
 
@@ -30,6 +34,8 @@ defmodule Kitsunebi.Scrub do
   @s3_round_s 30 * 86_400
   @s3_min_budget 16 * 1024 * 1024
   @batch 256
+  # Место обхода — `{шард, смещение}` последнего проверенного куска.
+  @start {0, -1}
   @table __MODULE__
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -62,15 +68,15 @@ defmodule Kitsunebi.Scrub do
   новый. Ответ — испорченные куски этого прохода. Зовёт процесс проверки; тесты — напрямую.
   """
   def run(budget) do
-    cursor = lookup(:cursor) || <<>>
-    if cursor == <<>>, do: put(:round_started_at, System.system_time(:second))
+    cursor = lookup(:cursor) || @start
+    if cursor == @start, do: put(:round_started_at, System.system_time(:second))
 
     {cursor, checked, found} = step(cursor, budget, 0, [])
     put(:checked_bytes, (lookup(:checked_bytes) || 0) + checked)
 
     if cursor == :done do
       put(:round_done_at, System.system_time(:second))
-      put(:cursor, <<>>)
+      put(:cursor, @start)
       put(:checked_bytes, 0)
     else
       put(:cursor, cursor)
@@ -83,37 +89,116 @@ defmodule Kitsunebi.Scrub do
   defp step(cursor, budget, checked, found) when checked >= budget, do: {cursor, checked, found}
 
   defp step(cursor, budget, checked, found) do
-    case Index.query(
-           "SELECT hash, shard, offset, size FROM chunks WHERE hash > ?1 ORDER BY hash LIMIT ?2",
-           [{:blob, cursor}, @batch]
-         ) do
+    case batch(cursor) do
       [] ->
         {:done, checked, found}
 
       rows ->
-        {checked, found} =
-          Enum.reduce(rows, {checked, found}, fn [hash, shard, offset, size], {checked, found} ->
-            case Store.read_chunk(hash, shard, offset, size) do
-              {:ok, _} ->
-                {checked + size, found}
+        rows
+        |> Shards.runs()
+        |> Enum.reduce_while({:cont, cursor, checked, found}, fn run,
+                                                                 {_, cursor, checked, found} ->
+          case check_run(run) do
+            {:ok, bytes, damaged} ->
+              [_, shard, offset, _] = List.last(run)
+              {:cont, {:cont, {shard, offset}, checked + bytes, damaged ++ found}}
 
-              {:error, :damaged} ->
-                {checked + size, [hash | found]}
+            {:stop, reason} ->
+              [[_, shard, _, _] | _] = run
 
-              {:error, reason} ->
-                Logger.error(
-                  "проверка диска: кусок #{hex(hash)} не прочитать — #{inspect(reason)}"
-                )
+              Logger.warning(
+                "проверка диска: шард #{shard} не прочитать — #{inspect(reason)}; продолжу в следующий раз"
+              )
 
-                Store.damaged(hash)
-                {checked + size, [hash | found]}
-            end
-          end)
-
-        [last, _, _, _] = List.last(rows)
-        step(last, budget, checked, found)
+              # Место — после последней прочитанной серии: эту прочитаем в следующий раз.
+              {:halt, {:stop, cursor, checked, found}}
+          end
+        end)
+        |> case do
+          {:stop, cursor, checked, found} -> {cursor, checked, found}
+          {:cont, cursor, checked, found} -> step(cursor, budget, checked, found)
+        end
     end
   end
+
+  # Пачка кусков после места обхода — целыми шардами: граница пачки посреди шарда разрезала бы серию, и на
+  # шард ушло бы лишнее чтение (в S3 — запрос).
+  defp batch({shard, offset}) do
+    rows =
+      Index.query(
+        """
+        SELECT hash, shard, offset, size FROM chunks WHERE (shard, offset) > (?1, ?2)
+        ORDER BY shard, offset LIMIT ?3
+        """,
+        [shard, offset, @batch]
+      )
+
+    case List.last(rows) do
+      [_, last_shard, last_offset, _] when length(rows) == @batch ->
+        rows ++
+          Index.query(
+            "SELECT hash, shard, offset, size FROM chunks WHERE shard = ?1 AND offset > ?2 ORDER BY offset",
+            [last_shard, last_offset]
+          )
+
+      _ ->
+        rows
+    end
+  end
+
+  # Серия кусков одного шарда: `{:ok, байтов, испорченные}` или `{:stop, причина}` — хранилище не ответило.
+  defp check_run([[_, shard, _, _] | _] = run) do
+    parts = for [_, _, offset, size] <- run, do: {offset, size}
+
+    case Shards.read_run(shard, parts, cache: false) do
+      {:ok, datas} ->
+        verify(run, datas)
+
+      {:error, reason} ->
+        if damage?(reason), do: check_each(run), else: {:stop, reason}
+    end
+  end
+
+  defp verify(run, datas) do
+    run
+    |> Enum.zip(datas)
+    |> Enum.reduce({:ok, 0, []}, fn {[hash, _, _, size], data}, {:ok, bytes, damaged} ->
+      if Native.blake3_hash(data) == hash do
+        {:ok, bytes + size, damaged}
+      else
+        Store.damaged(hash)
+        {:ok, bytes + size, [hash | damaged]}
+      end
+    end)
+  end
+
+  # Серия не читается целиком — по куску: какой именно испорчен (на диске — короткий файл, в S3 — объект
+  # короче или его нет).
+  defp check_each(run) do
+    Enum.reduce_while(run, {:ok, 0, []}, fn [hash, shard, offset, size] = row,
+                                            {:ok, bytes, damaged} ->
+      case Shards.read_run(shard, [{offset, size}], cache: false) do
+        {:ok, [data]} ->
+          {:ok, b, d} = verify([row], [data])
+          {:cont, {:ok, bytes + b, d ++ damaged}}
+
+        {:error, reason} ->
+          if damage?(reason) do
+            Logger.error("проверка диска: кусок #{hex(hash)} не прочитать — #{inspect(reason)}")
+            Store.damaged(hash)
+            {:cont, {:ok, bytes + size, [hash | damaged]}}
+          else
+            {:halt, {:stop, reason}}
+          end
+      end
+    end)
+  end
+
+  # Порча — ошибка диска (атом POSIX, короткое чтение) или объекта S3 (его нет, он короче). Остальное —
+  # хранилище не ответило: ответ с ошибкой, обрыв, тайм-аут.
+  defp damage?(reason) when is_atom(reason), do: true
+  defp damage?({:short_read, _}), do: true
+  defp damage?(_), do: false
 
   # Файлы с испорченным куском, у которых есть торрент и раздающие, — собрать из роя заново.
   defp repair(chunk) do

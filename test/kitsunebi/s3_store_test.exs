@@ -266,6 +266,94 @@ defmodule Kitsunebi.S3StoreTest do
     end)
   end
 
+  # Начать круг проверки целостности с начала (место обхода — в публичной таблице процесса).
+  defp scrub_from_start, do: :ets.insert(Kitsunebi.Scrub, {:cursor, {0, -1}})
+
+  test "проверка целостности в S3: серией на шард, сам объект в корзине, кеш не трогает (Р347)" do
+    with_s3(fn ->
+      ns = ns()
+      data = random(3 * 1024 * 1024)
+      {:ok, %{hash: hash}} = put(ns, data)
+
+      [[chunks, shards]] =
+        Index.query(
+          "SELECT COUNT(*), COUNT(DISTINCT c.shard) FROM object_chunks oc JOIN chunks c ON c.hash = oc.chunk " <>
+            "WHERE oc.ns = ?1 AND oc.object = ?2",
+          [ns, {:blob, hash}]
+        )
+
+      # Первый кусок прочитан — он в кеше, верный. В корзине его байт испорчен: проверка должна найти.
+      assert read(ns, hash, 0, 1_000) == binary_part(data, 0, 1_001)
+
+      [[chunk, shard, offset]] =
+        Index.query(
+          "SELECT c.hash, c.shard, c.offset FROM object_chunks oc JOIN chunks c ON c.hash = oc.chunk " <>
+            "WHERE oc.ns = ?1 AND oc.object = ?2 AND oc.idx = 0",
+          [ns, {:blob, hash}]
+        )
+
+      key = "node/" <> Kitsunebi.S3.shard_key(shard)
+      object = FakeS3.objects()[key]
+      <<head::binary-size(offset + 10), byte, tail::binary>> = object
+      :ok = FakeS3.put(key, <<head::binary, Bitwise.bxor(byte, 0xFF), tail::binary>>)
+      cache = Cache.bytes()
+
+      scrub_from_start()
+      gets = FakeS3.count("GET")
+      assert chunk in Kitsunebi.Scrub.run(1_000_000_000_000)
+
+      # По запросу на объект в корзине: шарды файла и его дерева BLAKE3 (оно бывает в отдельном шарде).
+      assert FakeS3.count("GET") - gets == length(shard_objects())
+      assert chunks > 3 * shards
+      assert Cache.bytes() == cache
+
+      :ok = FakeS3.put(key, object)
+      Index.query("DELETE FROM damaged")
+    end)
+  end
+
+  test "проверка целостности: S3 не ответил — не порча, проход продолжается с того же места (Р347)" do
+    with_s3(fn ->
+      ns = ns()
+      {:ok, %{hash: hash}} = put(ns, random(2 * 1024 * 1024))
+
+      [[first]] =
+        Index.query(
+          "SELECT MIN(c.shard) FROM object_chunks oc JOIN chunks c ON c.hash = oc.chunk " <>
+            "WHERE oc.ns = ?1 AND oc.object = ?2",
+          [ns, {:blob, hash}]
+        )
+
+      # Куски этого файла; чужие испорченные куски других тестов на диске проверку не касаются.
+      mine =
+        "SELECT oc.chunk FROM object_chunks oc WHERE oc.ns = ?1 AND oc.object = ?2"
+        |> Index.query([ns, {:blob, hash}])
+        |> MapSet.new(fn [chunk] -> chunk end)
+
+      damaged_mine = fn ->
+        "SELECT chunk FROM damaged" |> Index.query() |> Enum.count(fn [c] -> c in mine end)
+      end
+
+      scrub_from_start()
+      FakeS3.fail_next(1_000)
+      found = Kitsunebi.Scrub.run(1_000_000_000_000)
+      refute Enum.any?(found, &(&1 in mine))
+      assert damaged_mine.() == 0
+      assert [{:cursor, {shard, _}}] = :ets.lookup(Kitsunebi.Scrub, :cursor)
+      assert shard < first
+
+      # Хранилище вернулось — круг дочитывается с того же места и заканчивается.
+      FakeS3.fail_next(0)
+      gets = FakeS3.count("GET")
+      found = Kitsunebi.Scrub.run(1_000_000_000_000)
+      refute Enum.any?(found, &(&1 in mine))
+      assert damaged_mine.() == 0
+      assert FakeS3.count("GET") > gets
+      assert [{:cursor, {0, -1}}] = :ets.lookup(Kitsunebi.Scrub, :cursor)
+      Index.query("DELETE FROM damaged")
+    end)
+  end
+
   test "перенос с диска: старые шарды уходят в S3, файлы — прочь, чтение — из S3" do
     ns = ns()
 
