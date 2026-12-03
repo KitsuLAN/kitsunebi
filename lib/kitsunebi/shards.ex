@@ -52,18 +52,63 @@ defmodule Kitsunebi.Shards do
   @doc """
   Прочитать серию частей шарда `[{offset, size}]` по возрастанию смещения: с диска — каждую, из S3 —
   одним запросом части объекта от первой до последней (Р345; промежутки между ними читаются и
-  отбрасываются), а что уже в кеше, — из кеша.
+  отбрасываются), а что уже в кеше, — из кеша. `cache: false` — сам объект в корзине, мимо кеша и без
+  записи в него (проверка целостности, Р347).
   """
-  @spec read_run(pos_integer(), [{non_neg_integer(), pos_integer()}]) ::
+  @spec read_run(pos_integer(), [{non_neg_integer(), pos_integer()}], keyword()) ::
           {:ok, [binary()]} | {:error, term()}
-  def read_run(shard, parts) do
+  def read_run(shard, parts, opts \\ []) do
     case read_local(shard, parts) do
       {:error, :enoent} ->
-        if S3.configured?(), do: Cache.fetch_run(shard, parts), else: {:error, :enoent}
+        cond do
+          not S3.configured?() -> {:error, :enoent}
+          Keyword.get(opts, :cache, true) -> Cache.fetch_run(shard, parts)
+          true -> read_object(shard, parts)
+        end
 
       result ->
         result
     end
+  end
+
+  defp read_object(shard, [{from, _} | _] = parts) do
+    {last, last_size} = List.last(parts)
+
+    with {:ok, data} <- S3.get_range(S3.shard_key(shard), from, last + last_size - from) do
+      {:ok, for({offset, size} <- parts, do: binary_part(data, offset - from, size))}
+    end
+  end
+
+  @doc """
+  Серии кусков для чтения разом (`read_run/3`): строки `[хеш, шард, смещение, размер | _]` по порядку
+  → списки строк одного шарда, смещения растут, промежуток — не больше 64 КиБ (выравнивание шардов,
+  записанных на диск), вся серия — не больше 4 МиБ. Ленивый поток.
+  """
+  @run_gap 65_536
+  @run_max 4 * 1024 * 1024
+
+  def runs(rows) do
+    Stream.chunk_while(
+      rows,
+      nil,
+      fn [_, shard, offset, size | _] = row, acc ->
+        case acc do
+          {^shard, from, till, run}
+          when offset >= till and offset - till <= @run_gap and offset + size - from <= @run_max ->
+            {:cont, {shard, from, offset + size, [row | run]}}
+
+          nil ->
+            {:cont, {shard, offset, offset + size, [row]}}
+
+          {_, _, _, run} ->
+            {:cont, Enum.reverse(run), {shard, offset, offset + size, [row]}}
+        end
+      end,
+      fn
+        nil -> {:cont, nil}
+        {_, _, _, run} -> {:cont, Enum.reverse(run), nil}
+      end
+    )
   end
 
   defp read_local(shard, parts) do

@@ -318,7 +318,7 @@ defmodule Kitsunebi.Store do
   defp span(rows, first, last) do
     rows
     |> Stream.filter(fn [_, _, _, size, start] -> start + size > first and start <= last end)
-    |> runs()
+    |> Shards.runs()
     |> Stream.flat_map(fn [[_, shard, _, _, _] | _] = run ->
       parts = for [_, _, offset, size, _] <- run, do: {offset, size}
 
@@ -335,35 +335,6 @@ defmodule Kitsunebi.Store do
         binary_part(data, from, to - from + 1)
       end
     end)
-  end
-
-  # Серии кусков для чтения разом: один шард, смещения растут, промежуток — не больше `@run_gap`
-  # (выравнивание шардов, записанных на диск), вся серия — не больше `@run_max`.
-  @run_gap 65_536
-  @run_max 4 * 1024 * 1024
-
-  defp runs(rows) do
-    Stream.chunk_while(
-      rows,
-      nil,
-      fn [_, shard, offset, size, _] = row, acc ->
-        case acc do
-          {^shard, from, till, run}
-          when offset >= till and offset - till <= @run_gap and offset + size - from <= @run_max ->
-            {:cont, {shard, from, offset + size, [row | run]}}
-
-          nil ->
-            {:cont, {shard, offset, offset + size, [row]}}
-
-          {_, _, _, run} ->
-            {:cont, Enum.reverse(run), {shard, offset, offset + size, [row]}}
-        end
-      end,
-      fn
-        nil -> {:cont, nil}
-        {_, _, _, run} -> {:cont, Enum.reverse(run), nil}
-      end
-    )
   end
 
   defp verify!(chunk, data) do
@@ -808,7 +779,7 @@ defmodule Kitsunebi.Store do
       for [shard, length, live] <- candidates, length > 0, live < threshold * length do
         "SELECT hash, shard, offset, size, 0 FROM chunks WHERE shard = ?1 ORDER BY offset"
         |> Index.query([shard])
-        |> runs()
+        |> Shards.runs()
         |> Enum.flat_map(fn run ->
           {:ok, datas} =
             Shards.read_run(shard, for([_, _, offset, size, _] <- run, do: {offset, size}))
