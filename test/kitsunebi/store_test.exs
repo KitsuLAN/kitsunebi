@@ -71,9 +71,12 @@ defmodule Kitsunebi.StoreTest do
     end
   end
 
-  test "an index of version 9 gets the starts of manifest chunks when the node starts (Р305)" do
-    path =
-      Path.join(System.tmp_dir!(), "kitsunebi-index-#{System.unique_integer([:positive])}.db")
+  # Свой каталог на тест (ExUnit очищает его перед запуском): номер `unique_integer` повторяется между
+  # запусками, и файл прошлого прогона в общем /tmp ронял тест.
+  @tag :tmp_dir
+  test "an index of version 9 gets the starts of manifest chunks when the node starts (Р305)",
+       %{tmp_dir: dir} do
+    path = Path.join(dir, "index.db")
 
     {:ok, conn} = Exqlite.Sqlite3.open(path)
 
@@ -242,8 +245,14 @@ defmodule Kitsunebi.StoreTest do
     # Метка старше суток не действует: бэкап, оставивший её, давно кончился. Старые шарды удаляются
     # в следующий проход (здесь — сразу: `retire_after` 0).
     File.touch!(hold, System.os_time(:second) - 2 * 86_400)
+
+    # Удержание для снимков бэкапа (Р346) — только в S3: на диске restic хранит старые шарды сам.
+    keep_since = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), ".backup-keep-since")
+    File.write!(keep_since, "#{System.os_time(:second) - 60}")
+    assert Store.backup_keep_since() == nil
     Store.compact(0.9, 0)
     File.rm!(hold)
+    File.rm!(keep_since)
     assert read(ns, keep.hash, 0, keep.size - 1) == original
     for shard <- moved, do: refute(File.exists?(Shards.path(shard)))
     assert length(drop) == 5
