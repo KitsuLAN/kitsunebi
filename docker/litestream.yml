@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Копия индекса узла в S3 (Р345). Значения подставляет docker/start.sh из KITSUNEBI_S3_*.
+dbs:
+  - path: ${KITSUNEBI_INDEX_DB}
+    replica:
+      type: s3
+      endpoint: ${KITSUNEBI_S3_ENDPOINT}
+      region: ${KITSUNEBI_S3_REGION}
+      bucket: ${KITSUNEBI_S3_BUCKET}
+      path: ${KITSUNEBI_INDEX_REPLICA_PATH}
+      force-path-style: ${KITSUNEBI_INDEX_PATH_STYLE}
+      access-key-id: ${KITSUNEBI_S3_ACCESS_KEY_ID}
+      secret-access-key: ${KITSUNEBI_S3_SECRET_ACCESS_KEY}

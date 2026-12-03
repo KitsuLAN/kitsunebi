@@ -1,5 +1,6 @@
 # Образ узла Kitsunebi: Elixir/OTP и NIF на Rust (BLAKE3, FastCDC, ThumbHash).
-# Libvips для картинок приходит готовым вместе с Vix.
+# Libvips для картинок приходит готовым вместе с Vix. Litestream — копия индекса в S3 (Р345,
+# docker/start.sh), когда шарды хранятся там.
 #
 #   docker build -t kitsunebi .
 #   docker run -p 4200:4200 -e KITSUNEBI_TRUSTED_ISSUERS=kitsulan:<hex> -v kitsunebi:/data kitsunebi
@@ -7,6 +8,9 @@
 ARG ELIXIR_VERSION=1.20.5
 ARG OTP_VERSION=29.1.2
 ARG DEBIAN_VERSION=trixie-20261123-slim
+ARG LITESTREAM_VERSION=0.5.18
+
+FROM docker.io/litestream/litestream:${LITESTREAM_VERSION}-scratch AS litestream
 
 FROM docker.io/hexpm/elixir:${ELIXIR_VERSION}-erlang-${OTP_VERSION}-debian-${DEBIAN_VERSION} AS builder
 
@@ -42,9 +46,16 @@ RUN apt-get update \
 ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 KITSUNEBI_DATA_DIR=/data
 
 WORKDIR /app
-RUN useradd --system --home /app kitsunebi && mkdir -p /data && chown kitsunebi /data
+# Номер пользователя — постоянный (999, как выдавал useradd): его знают тома прежних установок и
+# securityContext в Kubernetes.
+RUN groupadd --system --gid 999 kitsunebi \
+  && useradd --system --uid 999 --gid 999 --home /app kitsunebi \
+  && mkdir -p /data && chown kitsunebi /data
+COPY --from=litestream /usr/local/bin/litestream /usr/local/bin/litestream
+COPY docker/litestream.yml /etc/litestream.yml
+COPY --chmod=755 docker/start.sh /app/start.sh
 COPY --from=builder --chown=kitsunebi /src/_build/prod/rel/kitsunebi ./
 USER kitsunebi
 VOLUME /data
 EXPOSE 4200
-CMD ["/app/bin/kitsunebi", "start"]
+CMD ["/app/start.sh"]
