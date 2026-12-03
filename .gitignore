@@ -3,6 +3,8 @@
 /cover/
 /doc/
 /data/
+# Каталоги тестов с @tag :tmp_dir (ExUnit).
+/tmp/
 /priv/native/
 /native/*/target/
 erl_crash.dump
