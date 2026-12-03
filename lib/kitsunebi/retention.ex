@@ -32,16 +32,23 @@ defmodule Kitsunebi.Retention do
   @default_share 0.9
   @gib 1024 * 1024 * 1024
 
-  @doc "Сколько байтов кусков может держать узел."
+  @doc """
+  Сколько байтов кусков может держать узел: настройка узла из панели KitsuLAN; иначе на диске — 90 %
+  диска, в S3 (Р345) — `KITSUNEBI_S3_BUDGET_BYTES`, а нет его — без предела.
+  """
   def budget do
     case Settings.max_bytes() do
       bytes when is_integer(bytes) and bytes > 0 ->
         bytes
 
       _ ->
-        case Native.disk_space(data_dir()) do
-          {total, _free} -> trunc(total * @default_share)
-          nil -> :infinity
+        if Kitsunebi.S3.configured?() do
+          Application.get_env(:kitsunebi, :s3_budget_bytes, :infinity)
+        else
+          case Native.disk_space(data_dir()) do
+            {total, _free} -> trunc(total * @default_share)
+            nil -> :infinity
+          end
         end
     end
   end

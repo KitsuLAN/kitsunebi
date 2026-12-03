@@ -313,6 +313,8 @@ defmodule Kitsunebi.HTTP.Router do
       {:ok, conn, up} ->
         case Ingest.finish(ns, up) do
           {:ok, result} -> json(conn, 201, Ingest.reply(result))
+          # S3 недоступен (Р345): загрузку можно повторить.
+          {:error, :storage} -> error(conn, 503, "storage_unavailable")
           {:error, _} -> error(conn, 500, "store_failed")
         end
 

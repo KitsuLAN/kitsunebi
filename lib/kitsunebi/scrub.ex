@@ -3,7 +3,8 @@ defmodule Kitsunebi.Scrub do
   @moduledoc """
   Фоновая проверка диска (Р301): каждый кусок читается и сверяется со своим BLAKE3. Полный круг —
   примерно за неделю, порциями раз в 10 минут: за раз — недельная доля живых байтов, но не меньше
-  64 МиБ. Порядок — по хешу куска, с места, где остановились.
+  64 МиБ. С S3 (Р345) — за 30 дней, не меньше 16 МиБ за раз. Порядок — по хешу куска, с места, где
+  остановились.
 
   Кусок не сошёлся или не читается — он в испорченных (`Kitsunebi.Store.damaged/1`). Починка:
 
@@ -24,6 +25,10 @@ defmodule Kitsunebi.Scrub do
   @every :timer.minutes(10)
   @round_s 7 * 86_400
   @min_budget 64 * 1024 * 1024
+  # S3 (Р345): у хранилища свои контрольные суммы, а каждое чтение — запрос и трафик. Круг — за 30 дней,
+  # порция — не меньше 16 МиБ.
+  @s3_round_s 30 * 86_400
+  @s3_min_budget 16 * 1024 * 1024
   @batch 256
   @table __MODULE__
 
@@ -152,7 +157,14 @@ defmodule Kitsunebi.Scrub do
     {:noreply, state}
   end
 
-  defp budget, do: max(div(Store.live_bytes() * div(@every, 1000), @round_s), @min_budget)
+  defp budget do
+    {round_s, min_budget} =
+      if Kitsunebi.S3.configured?(),
+        do: {@s3_round_s, @s3_min_budget},
+        else: {@round_s, @min_budget}
+
+    max(div(Store.live_bytes() * div(@every, 1000), round_s), min_budget)
+  end
 
   defp schedule, do: Process.send_after(self(), :scrub, @every)
 end

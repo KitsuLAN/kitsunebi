@@ -149,6 +149,12 @@ defmodule Kitsunebi.Resumable.HTTP do
             |> put_resp_header("upload-complete", "?0")
             |> problem(400, "inconsistent-upload-length", "размер загрузки не сходится")
 
+          # S3 недоступен (Р345): байты приняты, загрузку можно завершить позже.
+          {:error, :storage} ->
+            conn
+            |> put_resp_header("upload-complete", "?0")
+            |> json(503, %{error: "storage_unavailable"})
+
           {:error, _} ->
             conn
             |> put_resp_header("upload-complete", "?0")

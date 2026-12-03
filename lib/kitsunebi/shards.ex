@@ -7,25 +7,55 @@ defmodule Kitsunebi.Shards do
   Запись идёт в один активный шард; длина, подтверждённая `fsync`, записывается в индекс. При
   запуске хвост активного шарда за этой длиной отрезается: после сбоя там мусор. Читают шарды все
   процессы сами (`pread`), писатель — один этот процесс.
+
+  **S3** (Р345, `Kitsunebi.S3`): локальный диск — только приёмка. `sync/0` запечатывает активный шард
+  и отдаёт его в S3 неизменяемым объектом; отвечает, когда в S3 уже все шарды, начатые до вызова, —
+  загрузка подтверждается только с байтами в S3. Отдача идёт фоном: новые куски тем временем пишутся
+  в следующий шард, большая загрузка не держит остальные. В индексе шард закрыт (`sealed`) и с длиной,
+  только когда он в S3; локальный файл после этого удаляется. Не отдался — повтор с паузой; после
+  пяти неудач ждущие получают ошибку, а отдача повторяется дальше. Выравнивания нет: кластеров у S3
+  нет. Чтение — с диска, если файл ещё здесь, иначе из кеша кусков (`Kitsunebi.Shards.Cache`) или
+  запросом части объекта.
+
+  Перенос с диска в S3 — `migrate_to_s3/0` при настроенном S3: закрытые шарды уходят в S3, их файлы —
+  прочь; пока файл здесь, читается он.
   """
 
   use GenServer
 
-  alias Kitsunebi.Index
+  require Logger
+
+  alias Kitsunebi.{Index, S3}
+  alias Kitsunebi.Shards.Cache
 
   @align 4096
   @default_max 128 * 1024 * 1024
+  @retry_ms [1_000, 5_000, 15_000, 30_000]
+  @give_up_after 5
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
   @doc "Дописать кусок: `{shard, offset}`. Надёжно — только после `sync/0`."
   def append(data), do: GenServer.call(__MODULE__, {:append, data}, :infinity)
 
-  @doc "`fsync` активного шарда и запись его длины в индекс."
+  @doc """
+  Надёжно всё дописанное: на диске — `fsync` активного шарда и его длина в индексе; в S3 — шарды,
+  начатые до вызова, уже там.
+  """
   def sync, do: GenServer.call(__MODULE__, :sync, :infinity)
 
-  @doc "Прочитать `size` байтов с `offset` шарда `shard`."
+  @doc "Прочитать `size` байтов с `offset` шарда `shard`: с диска, а нет файла — из S3."
   def read(shard, offset, size) do
+    case read_local(shard, offset, size) do
+      {:error, :enoent} ->
+        if S3.configured?(), do: Cache.fetch(shard, offset, size), else: {:error, :enoent}
+
+      result ->
+        result
+    end
+  end
+
+  defp read_local(shard, offset, size) do
     with {:ok, io} <- :file.open(path(shard), [:read, :raw, :binary]) do
       try do
         case :file.pread(io, offset, size) do
@@ -40,11 +70,60 @@ defmodule Kitsunebi.Shards do
     end
   end
 
+  @doc "Удалить шард (сжатие, `Kitsunebi.Store.compact/2`): файл, объект S3 и его куски в кеше."
+  @spec delete(pos_integer()) :: :ok | {:error, term()}
+  def delete(shard) do
+    File.rm(path(shard))
+
+    if S3.configured?() do
+      Cache.drop(shard)
+      S3.delete(S3.shard_key(shard))
+    else
+      :ok
+    end
+  end
+
   @doc "Путь шарда."
   def path(shard),
     do: Path.join(dir(), "#{String.pad_leading(Integer.to_string(shard), 8, "0")}.shard")
 
   defp dir, do: Path.join(Application.fetch_env!(:kitsunebi, :data_dir), "shards")
+
+  @doc """
+  Перенос с диска в S3 (Р345): активный шард запечатывается и уходит в S3, закрытые шарды, чьи файлы
+  ещё здесь, — тоже, их файлы удаляются. Ответ — сколько шардов перенесено. Узел работает дальше:
+  пока файл здесь, читается он, потом — объект S3.
+  """
+  @spec migrate_to_s3() :: {:ok, non_neg_integer()} | {:error, term()}
+  def migrate_to_s3 do
+    if S3.configured?() do
+      :ok = sync()
+
+      Index.query("SELECT id FROM shards WHERE sealed = 1 ORDER BY id")
+      |> Enum.reduce_while({:ok, 0}, fn [id], {:ok, count} ->
+        file = path(id)
+
+        case File.stat(file) do
+          {:ok, %{size: size}} ->
+            case S3.put_file(S3.shard_key(id), file, size) do
+              :ok ->
+                File.rm(file)
+                {:cont, {:ok, count + 1}}
+
+              error ->
+                {:halt, error}
+            end
+
+          {:error, :enoent} ->
+            {:cont, {:ok, count}}
+        end
+      end)
+    else
+      {:error, :s3_not_configured}
+    end
+  end
+
+  # --- Процесс ---
 
   @impl true
   def init(opts) do
@@ -57,6 +136,9 @@ defmodule Kitsunebi.Shards do
         Application.get_env(:kitsunebi, :shard_max_bytes, @default_max)
       )
 
+    s3 = S3.configured?()
+    if s3, do: settle_for_s3()
+
     {id, length} =
       case Index.query("SELECT id, length FROM shards WHERE sealed = 0 ORDER BY id DESC LIMIT 1") do
         [[id, length]] -> {id, length}
@@ -68,7 +150,39 @@ defmodule Kitsunebi.Shards do
     # Хвост за подтверждённой длиной — недописанное перед сбоем.
     {:ok, _} = :file.position(io, length)
     :ok = :file.truncate(io)
-    {:ok, %{id: id, io: io, length: length, synced: length, max: max}}
+
+    {:ok,
+     %{
+       id: id,
+       io: io,
+       length: length,
+       synced: length,
+       max: max,
+       s3: s3,
+       pending: %{},
+       waiters: []
+     }}
+  end
+
+  # Перед работой с S3: незакрытые шарды с длиной — данные, подтверждённые на диске (узел только что
+  # перешёл на S3), — в S3 сразу; пустые незакрытые, кроме последнего, — остатки прерванных отдач.
+  defp settle_for_s3 do
+    open = Index.query("SELECT id, length FROM shards WHERE sealed = 0 ORDER BY id")
+
+    for [id, length] <- open, length > 0 do
+      file = path(id)
+      {:ok, %{size: size}} = File.stat(file)
+      :ok = S3.put_file(S3.shard_key(id), file, size)
+      Index.query("UPDATE shards SET sealed = 1 WHERE id = ?1", [id])
+      File.rm(file)
+    end
+
+    empty = for [id, 0] <- open, do: id
+
+    for id <- Enum.drop(empty, -1) do
+      File.rm(path(id))
+      Index.query("DELETE FROM shards WHERE id = ?1 AND sealed = 0 AND length = 0", [id])
+    end
   end
 
   @impl true
@@ -78,12 +192,38 @@ defmodule Kitsunebi.Shards do
         do: seal(state),
         else: state
 
-    offset = align(state.length)
+    offset = align(state.length, state.s3)
     :ok = :file.pwrite(state.io, offset, data)
     {:reply, {state.id, offset}, %{state | length: offset + byte_size(data)}}
   end
 
-  def handle_call(:sync, _from, state), do: {:reply, :ok, sync(state)}
+  def handle_call(:sync, _from, %{s3: false} = state), do: {:reply, :ok, sync(state)}
+
+  def handle_call(:sync, from, state) do
+    state = if state.length > 0, do: seal(state), else: state
+
+    case Map.keys(state.pending) do
+      [] -> {:reply, :ok, state}
+      ids -> {:noreply, %{state | waiters: [{from, MapSet.new(ids)} | state.waiters]}}
+    end
+  end
+
+  # Отдача шарда в S3 закончилась.
+  @impl true
+  def handle_info({ref, result}, state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, uploaded(state, ref, result)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state),
+    do: {:noreply, uploaded(state, ref, {:error, {:exit, reason}})}
+
+  def handle_info({:retry_upload, id}, state) do
+    case state.pending do
+      %{^id => upload} -> {:noreply, put_in(state.pending[id], %{upload | ref: start_upload(id)})}
+      _ -> {:noreply, state}
+    end
+  end
 
   @impl true
   def terminate(_reason, state), do: :file.close(state.io)
@@ -96,13 +236,87 @@ defmodule Kitsunebi.Shards do
     %{state | synced: state.length}
   end
 
-  defp seal(state) do
+  # Диск: шард закрывается на месте. S3: файл закрывается и уходит в S3 фоном; закрытым он станет,
+  # когда там окажется.
+  defp seal(%{s3: false} = state) do
     state = sync(state)
     :file.close(state.io)
     Index.query("UPDATE shards SET sealed = 1 WHERE id = ?1", [state.id])
+    next(state)
+  end
+
+  defp seal(state) do
+    :ok = :file.sync(state.io)
+    :file.close(state.io)
+    upload = %{length: state.length, attempt: 1, ref: start_upload(state.id)}
+    next(%{state | pending: Map.put(state.pending, state.id, upload)})
+  end
+
+  defp next(state) do
     {id, 0} = new_shard()
     {:ok, io} = :file.open(path(id), [:read, :write, :raw, :binary])
     %{state | id: id, io: io, length: 0, synced: 0}
+  end
+
+  defp start_upload(id) do
+    file = path(id)
+
+    Task.Supervisor.async_nolink(Kitsunebi.Shards.Tasks, fn ->
+      with {:ok, %{size: size}} <- File.stat(file),
+           do: S3.put_file(S3.shard_key(id), file, size)
+    end).ref
+  end
+
+  defp uploaded(state, ref, result) do
+    case Enum.find(state.pending, fn {_id, upload} -> upload.ref == ref end) do
+      nil ->
+        state
+
+      {id, upload} ->
+        case result do
+          :ok ->
+            Index.query("UPDATE shards SET length = ?1, sealed = 1 WHERE id = ?2", [
+              upload.length,
+              id
+            ])
+
+            File.rm(path(id))
+            notify(%{state | pending: Map.delete(state.pending, id)})
+
+          {:error, reason} ->
+            Logger.warning(
+              "S3: шард #{id} не отдан (попытка #{upload.attempt}) — #{inspect(reason)}"
+            )
+
+            schedule = Application.get_env(:kitsunebi, :s3_retry_ms, @retry_ms)
+            delay = Enum.at(schedule, upload.attempt - 1, List.last(schedule))
+            Process.send_after(self(), {:retry_upload, id}, delay)
+            state = put_in(state.pending[id], %{upload | attempt: upload.attempt + 1, ref: nil})
+
+            if upload.attempt >= @give_up_after,
+              do: fail_waiters(state, id, reason),
+              else: state
+        end
+    end
+  end
+
+  # Ждущим, чьи шарды все в S3, — ответ.
+  defp notify(state) do
+    {done, waiting} =
+      Enum.split_with(state.waiters, fn {_from, ids} ->
+        Enum.all?(ids, &(not Map.has_key?(state.pending, &1)))
+      end)
+
+    for {from, _ids} <- done, do: GenServer.reply(from, :ok)
+    %{state | waiters: waiting}
+  end
+
+  defp fail_waiters(state, id, reason) do
+    {failed, waiting} =
+      Enum.split_with(state.waiters, fn {_from, ids} -> MapSet.member?(ids, id) end)
+
+    for {from, _ids} <- failed, do: GenServer.reply(from, {:error, {:s3, reason}})
+    %{state | waiters: waiting}
   end
 
   defp new_shard do
@@ -130,5 +344,6 @@ defmodule Kitsunebi.Shards do
     end
   end
 
-  defp align(offset), do: div(offset + @align - 1, @align) * @align
+  defp align(offset, true = _s3), do: offset
+  defp align(offset, false), do: div(offset + @align - 1, @align) * @align
 end
