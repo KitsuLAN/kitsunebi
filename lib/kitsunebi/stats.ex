@@ -131,6 +131,9 @@ defmodule Kitsunebi.Stats do
       max_bytes: Settings.max_bytes(),
       disk_total_bytes: total,
       disk_free_bytes: free,
+      # Где куски (Р345): `disk` или `s3`; с S3 диск — только приёмка и кеш.
+      backend: if(Kitsunebi.S3.configured?(), do: "s3", else: "disk"),
+      cache_bytes: if(Kitsunebi.S3.configured?(), do: Kitsunebi.Shards.Cache.bytes(), else: 0),
       shards: shards,
       shard_bytes: shard_bytes,
       garbage_bytes: max(shard_bytes - used, 0)

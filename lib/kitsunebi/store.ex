@@ -81,11 +81,13 @@ defmodule Kitsunebi.Store do
     {hash, pairs} = Native.tree_finish(up.tree)
     up = add_outboard(up, pairs)
     up = %{up | outboard: cut(up.outboard, true)}
-    :ok = Shards.sync()
 
-    case Keyword.get(opts, :expect) do
-      expected when is_binary(expected) and expected != hash -> {:error, :mismatch}
-      _ -> commit(up, hash)
+    # S3 (Р345): не отдались байты — загрузка не подтверждается.
+    with :ok <- storage_sync() do
+      case Keyword.get(opts, :expect) do
+        expected when is_binary(expected) and expected != hash -> {:error, :mismatch}
+        _ -> commit(up, hash)
+      end
     end
   end
 
@@ -96,6 +98,18 @@ defmodule Kitsunebi.Store do
     ob = up.outboard
     ob = %{ob | total: ob.total + byte_size(pairs), buffer: ob.buffer <> pairs}
     %{up | outboard: if(byte_size(ob.buffer) >= @buffer, do: cut(ob, false), else: ob)}
+  end
+
+  # Шарды надёжны: на диске — `fsync`, в S3 — отданы (Р345). Хранилище не приняло — `{:error, :storage}`.
+  defp storage_sync do
+    case Shards.sync() do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.error("хранилище не приняло байты: #{inspect(reason)}")
+        {:error, :storage}
+    end
   end
 
   defp commit(up, hash) do
@@ -753,6 +767,8 @@ defmodule Kitsunebi.Store do
         |> then(fn relocations ->
           :ok = Shards.sync()
 
+          # Переехавшие куски уже в S3 (Р345) — старый шард можно списывать.
+
           Index.transaction(fn q ->
             for {hash, new_shard, new_offset} <- relocations do
               q.("UPDATE chunks SET shard = ?2, offset = ?3 WHERE hash = ?1", [
@@ -777,7 +793,8 @@ defmodule Kitsunebi.Store do
                 now - retire_after
               ]
             ) do
-        File.rm(Shards.path(shard))
+        # На диске — файл, в S3 — объект (Р345).
+        Shards.delete(shard)
         Index.query("DELETE FROM shards WHERE id = ?1", [shard])
       end
     end

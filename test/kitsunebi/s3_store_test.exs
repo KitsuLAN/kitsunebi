@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.S3StoreTest do
+  @moduledoc """
+  Р345: хранение в S3 — шарды уходят объектами до подтверждения загрузки, чтение — частями объекта
+  и из кеша, сбой S3 — повтор, а не выдержал — загрузка не подтверждена; сжатие удаляет объекты;
+  перенос с диска. Каждый тест после себя возвращает шарды на диск: остальные тесты — без S3.
+  """
+  use ExUnit.Case, async: false
+
+  alias Kitsunebi.{FakeS3, Index, Shards, Store}
+  alias Kitsunebi.Shards.Cache
+
+  defp ns, do: Index.ns_key("kitsulan:test", "s3:#{System.unique_integer([:positive])}")
+
+  # Случайные байты: повтор куска с другими тестами (дедупликация) связал бы их шарды.
+  defp random(size), do: :crypto.strong_rand_bytes(size)
+
+  defp put(ns, data) do
+    up = Store.upload(ns, 1_000_000_000)
+    {:ok, up} = Store.feed(up, data)
+    Store.finish(up)
+  end
+
+  defp read(ns, hash, first, last), do: ns |> Store.stream(hash, first, last) |> Enum.join()
+
+  defp restart_shards do
+    :ok = Supervisor.terminate_child(Kitsunebi.Supervisor, Shards)
+    {:ok, _} = Supervisor.restart_child(Kitsunebi.Supervisor, Shards)
+  end
+
+  defp shard_objects,
+    do: FakeS3.objects() |> Map.keys() |> Enum.filter(&String.starts_with?(&1, "node/shards/"))
+
+  # Тест в режиме S3 и возврат: объекты шардов — снова файлами, узел — снова на диске.
+  defp with_s3(fun) do
+    {server, config} = FakeS3.start()
+    Application.put_env(:kitsunebi, :s3, config)
+    Application.put_env(:kitsunebi, :s3_retry_ms, [20])
+
+    # Повторы самого Req — прочь: отказы S3 видны отдаче шарда сразу.
+    Application.put_env(:kitsunebi, :s3_request_retries, 0)
+    restart_shards()
+
+    try do
+      fun.()
+    after
+      :ok = Shards.sync()
+
+      for {"node/shards/" <> id, data} <- FakeS3.objects() do
+        File.write!(Shards.path(String.to_integer(id)), data)
+      end
+
+      Application.delete_env(:kitsunebi, :s3)
+      Application.delete_env(:kitsunebi, :s3_retry_ms)
+      Application.delete_env(:kitsunebi, :s3_request_retries)
+      restart_shards()
+      Supervisor.stop(server)
+    end
+  end
+
+  test "загрузка подтверждена — байты уже в S3; чтение — частью объекта, повтор — из кеша" do
+    with_s3(fn ->
+      ns = ns()
+      data = random(300_000)
+      {:ok, %{hash: hash}} = put(ns, data)
+
+      # Шард — объект S3, его файла на диске нет, в индексе он закрыт и с длиной.
+      [key | _] = shard_objects()
+      id = key |> String.trim_leading("node/shards/") |> String.to_integer()
+      refute File.exists?(Shards.path(id))
+      assert [[1, length]] = Index.query("SELECT sealed, length FROM shards WHERE id = ?1", [id])
+      assert length > 0
+
+      gets = FakeS3.count("GET")
+      assert read(ns, hash, 0, 299_999) == data
+      assert FakeS3.count("GET") > gets
+
+      # Тот же диапазон снова — из кеша, без запросов.
+      gets = FakeS3.count("GET")
+      assert read(ns, hash, 1_000, 200_000) == binary_part(data, 1_000, 199_001)
+      assert FakeS3.count("GET") == gets
+      assert Cache.bytes() > 0
+    end)
+  end
+
+  test "S3 не ответил — повтор; не выдержал пяти попыток — загрузка не подтверждена" do
+    with_s3(fn ->
+      ns = ns()
+      FakeS3.fail_next(2)
+      data = random(50_000)
+      assert {:ok, %{hash: hash}} = put(ns, data)
+      assert read(ns, hash, 0, 49_999) == data
+
+      # Пять неудач подряд: ждущий получает отказ, отдача повторяется дальше и потом удаётся.
+      FakeS3.fail_next(5)
+      assert {:error, :storage} = put(ns(), random(20_000))
+      Process.sleep(200)
+      assert :ok = Shards.sync()
+    end)
+  end
+
+  test "большая загрузка — несколько шардов, загрузка ждёт все" do
+    with_s3(fn ->
+      ns = ns()
+
+      # Шард в тестах — 1 МиБ: 3 МиБ лягут в несколько объектов.
+      data = random(3 * 1024 * 1024)
+      {:ok, %{hash: hash}} = put(ns, data)
+      assert length(shard_objects()) >= 3
+      assert read(ns, hash, 2_000_000, 2_100_000) == binary_part(data, 2_000_000, 100_001)
+      assert Index.query("SELECT COUNT(*) FROM shards WHERE sealed = 0 AND length > 0") == [[0]]
+    end)
+  end
+
+  test "сжатие: переехавшие куски — в новом объекте, старый объект удалён" do
+    with_s3(fn ->
+      ns = ns()
+      keep = random(40_000)
+      drop = random(200_000)
+      {:ok, %{hash: keep_hash}} = put(ns, keep)
+      {:ok, %{hash: drop_hash}} = put(ns, drop)
+      before = MapSet.new(shard_objects())
+
+      # Чужие куски шарда «умирают»: строки кусков второго файла — прочь, как после сборки.
+      [[drop_shard]] =
+        Index.query(
+          "SELECT c.shard FROM objects o JOIN object_chunks oc ON oc.ns = o.ns AND oc.object = o.hash " <>
+            "JOIN chunks c ON c.hash = oc.chunk WHERE o.ns = ?1 AND o.hash = ?2 LIMIT 1",
+          [ns, {:blob, drop_hash}]
+        )
+
+      Index.query(
+        "DELETE FROM chunks WHERE shard = ?1 AND hash NOT IN (SELECT chunk FROM object_chunks WHERE ns = ?2 AND object = ?3)",
+        [
+          drop_shard,
+          ns,
+          {:blob, keep_hash}
+        ]
+      )
+
+      moved = Store.compact(0.99, 0)
+      assert drop_shard in moved
+      refute ("node/" <> Kitsunebi.S3.shard_key(drop_shard)) in shard_objects()
+      assert MapSet.size(MapSet.difference(MapSet.new(shard_objects()), before)) >= 1
+      assert read(ns, keep_hash, 0, 39_999) == keep
+    end)
+  end
+
+  test "перенос с диска: старые шарды уходят в S3, файлы — прочь, чтение — из S3" do
+    ns = ns()
+    data = random(120_000)
+    # Ещё на диске.
+    {:ok, %{hash: hash}} = put(ns, data)
+
+    with_s3(fn ->
+      assert {:ok, count} = Shards.migrate_to_s3()
+      assert count >= 1
+
+      for "node/shards/" <> id <- shard_objects(),
+          do: refute(File.exists?(Shards.path(String.to_integer(id))))
+
+      assert read(ns, hash, 0, 119_999) == data
+    end)
+  end
+end

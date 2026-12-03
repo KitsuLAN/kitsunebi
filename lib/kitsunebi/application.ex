@@ -11,6 +11,9 @@ defmodule Kitsunebi.Application do
     children =
       [
         {Kitsunebi.Index, path: Path.join(data_dir, "index.sqlite3")},
+        # Хранилище S3 (Р345): отдача шардов фоном и кеш прочитанных кусков.
+        {Task.Supervisor, name: Kitsunebi.Shards.Tasks},
+        Kitsunebi.Shards.Cache,
         Kitsunebi.Shards,
         Kitsunebi.Collector,
         # Доверенные прокси (край KitsuLAN, Ш7б): их имена перерешиваются.
