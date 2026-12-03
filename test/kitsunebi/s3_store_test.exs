@@ -112,54 +112,97 @@ defmodule Kitsunebi.S3StoreTest do
     end)
   end
 
+  test "чтение — сериями: один запрос на шард, а не на каждый кусок" do
+    with_s3(fn ->
+      ns = ns()
+      data = random(3 * 1024 * 1024)
+      {:ok, %{hash: hash}} = put(ns, data)
+
+      [[chunks, shards]] =
+        Index.query(
+          "SELECT COUNT(*), COUNT(DISTINCT c.shard) FROM object_chunks oc JOIN chunks c ON c.hash = oc.chunk WHERE oc.ns = ?1 AND oc.object = ?2",
+          [ns, {:blob, hash}]
+        )
+
+      gets = FakeS3.count("GET")
+      assert read(ns, hash, 0, byte_size(data) - 1) == data
+      assert FakeS3.count("GET") - gets == shards
+      assert chunks > 3 * shards
+    end)
+  end
+
   test "сжатие: переехавшие куски — в новом объекте, старый объект удалён" do
     with_s3(fn ->
       ns = ns()
       keep = random(40_000)
-      drop = random(200_000)
-      {:ok, %{hash: keep_hash}} = put(ns, keep)
-      {:ok, %{hash: drop_hash}} = put(ns, drop)
+      drop = random(600_000)
+
+      # Оба файла — в одном шарде: куски второго дописаны до того, как первый подтверждён (хвост
+      # первого ляжет после них).
+      {:ok, a} = Store.feed(Store.upload(ns, 1_000_000_000), keep)
+      {:ok, b} = Store.feed(Store.upload(ns, 1_000_000_000), drop)
+      {:ok, %{hash: keep_hash}} = Store.finish(a)
+      {:ok, %{hash: drop_hash}} = Store.finish(b)
+
+      shards_of = fn hash ->
+        Index.query(
+          "SELECT DISTINCT c.shard FROM object_chunks oc JOIN chunks c ON c.hash = oc.chunk " <>
+            "WHERE oc.ns = ?1 AND oc.object = ?2",
+          [ns, {:blob, hash}]
+        )
+      end
+
+      [[shard]] = shards_of.(keep_hash)
+      assert [shard] in shards_of.(drop_hash)
       before = MapSet.new(shard_objects())
 
-      # Чужие куски шарда «умирают»: строки кусков второго файла — прочь, как после сборки.
-      [[drop_shard]] =
-        Index.query(
-          "SELECT c.shard FROM objects o JOIN object_chunks oc ON oc.ns = o.ns AND oc.object = o.hash " <>
-            "JOIN chunks c ON c.hash = oc.chunk WHERE o.ns = ?1 AND o.hash = ?2 LIMIT 1",
-          [ns, {:blob, drop_hash}]
-        )
-
+      # Куски второго файла «умирают»: их строки — прочь, как после сборки.
       Index.query(
-        "DELETE FROM chunks WHERE shard = ?1 AND hash NOT IN (SELECT chunk FROM object_chunks WHERE ns = ?2 AND object = ?3)",
-        [
-          drop_shard,
-          ns,
-          {:blob, keep_hash}
-        ]
+        "DELETE FROM chunks WHERE hash IN (SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?2) " <>
+          "AND hash NOT IN (SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?3)",
+        [ns, {:blob, drop_hash}, {:blob, keep_hash}]
       )
 
-      moved = Store.compact(0.99, 0)
-      assert drop_shard in moved
-      refute ("node/" <> Kitsunebi.S3.shard_key(drop_shard)) in shard_objects()
-      assert MapSet.size(MapSet.difference(MapSet.new(shard_objects()), before)) >= 1
+      assert shard in Store.compact(0.99, 0)
+      [[moved_to]] = shards_of.(keep_hash)
+      assert moved_to != shard
+      refute ("node/" <> Kitsunebi.S3.shard_key(shard)) in shard_objects()
+      assert ("node/" <> Kitsunebi.S3.shard_key(moved_to)) in shard_objects()
+      refute ("node/" <> Kitsunebi.S3.shard_key(moved_to)) in before
       assert read(ns, keep_hash, 0, 39_999) == keep
     end)
   end
 
   test "перенос с диска: старые шарды уходят в S3, файлы — прочь, чтение — из S3" do
     ns = ns()
-    data = random(120_000)
-    # Ещё на диске.
+
+    # Ещё на диске, и больше шарда (в тестах — 1 МиБ): первый шард закрыт на диске — его перенесёт
+    # `migrate_to_s3/0`; незакрытый хвост уходит в S3 уже при запуске узла с S3.
+    data = random(1_500_000)
     {:ok, %{hash: hash}} = put(ns, data)
+
+    [[sealed]] =
+      Index.query(
+        "SELECT MIN(c.shard) FROM object_chunks oc JOIN chunks c ON c.hash = oc.chunk " <>
+          "WHERE oc.ns = ?1 AND oc.object = ?2",
+        [ns, {:blob, hash}]
+      )
+
+    assert File.exists?(Shards.path(sealed))
 
     with_s3(fn ->
       assert {:ok, count} = Shards.migrate_to_s3()
       assert count >= 1
+      assert ("node/" <> Kitsunebi.S3.shard_key(sealed)) in shard_objects()
 
       for "node/shards/" <> id <- shard_objects(),
           do: refute(File.exists?(Shards.path(String.to_integer(id))))
 
-      assert read(ns, hash, 0, 119_999) == data
+      # Куски, записанные на диск, выровнены по 4 КиБ: промежутки не рвут серию — один запрос.
+      gets = FakeS3.count("GET")
+      assert read(ns, hash, 0, 199_999) == binary_part(data, 0, 200_000)
+      assert FakeS3.count("GET") - gets == 1
+      assert read(ns, hash, 0, 1_499_999) == data
     end)
   end
 end

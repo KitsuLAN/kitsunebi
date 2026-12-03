@@ -312,16 +312,65 @@ defmodule Kitsunebi.Store do
     span(rows, first, last)
   end
 
-  # Байты с `first` по `last` из кусков `[хеш, шард, смещение, размер, начало]` по порядку.
+  # Байты с `first` по `last` из кусков `[хеш, шард, смещение, размер, начало]` по порядку. Соседние
+  # куски одного шарда читаются серией (`Shards.read_run/2`): из S3 — одним запросом на серию, а не
+  # на каждый кусок (Р345).
   defp span(rows, first, last) do
     rows
     |> Stream.filter(fn [_, _, _, size, start] -> start + size > first and start <= last end)
-    |> Stream.map(fn [chunk, shard, offset, size, start] ->
-      data = verified_chunk!(chunk, shard, offset, size)
-      from = max(first - start, 0)
-      to = min(last - start, size - 1)
-      binary_part(data, from, to - from + 1)
+    |> runs()
+    |> Stream.flat_map(fn [[_, shard, _, _, _] | _] = run ->
+      parts = for [_, _, offset, size, _] <- run, do: {offset, size}
+
+      datas =
+        case Shards.read_run(shard, parts) do
+          {:ok, datas} -> datas
+          {:error, reason} -> raise "куски шарда #{shard}: #{inspect(reason)}"
+        end
+
+      for {[chunk, _, _, size, start], data} <- Enum.zip(run, datas) do
+        verify!(chunk, data)
+        from = max(first - start, 0)
+        to = min(last - start, size - 1)
+        binary_part(data, from, to - from + 1)
+      end
     end)
+  end
+
+  # Серии кусков для чтения разом: один шард, смещения растут, промежуток — не больше `@run_gap`
+  # (выравнивание шардов, записанных на диск), вся серия — не больше `@run_max`.
+  @run_gap 65_536
+  @run_max 4 * 1024 * 1024
+
+  defp runs(rows) do
+    Stream.chunk_while(
+      rows,
+      nil,
+      fn [_, shard, offset, size, _] = row, acc ->
+        case acc do
+          {^shard, from, till, run}
+          when offset >= till and offset - till <= @run_gap and offset + size - from <= @run_max ->
+            {:cont, {shard, from, offset + size, [row | run]}}
+
+          nil ->
+            {:cont, {shard, offset, offset + size, [row]}}
+
+          {_, _, _, run} ->
+            {:cont, Enum.reverse(run), {shard, offset, offset + size, [row]}}
+        end
+      end,
+      fn
+        nil -> {:cont, nil}
+        {_, _, _, run} -> {:cont, Enum.reverse(run), nil}
+      end
+    )
+  end
+
+  defp verify!(chunk, data) do
+    if Native.blake3_hash(data) != chunk do
+      damaged(chunk)
+      raise "кусок #{Base.encode16(chunk, case: :lower)}: #{inspect(:damaged)}"
+    end
   end
 
   @doc """
@@ -336,13 +385,6 @@ defmodule Kitsunebi.Store do
         damaged(chunk)
         {:error, :damaged}
       end
-    end
-  end
-
-  defp verified_chunk!(chunk, shard, offset, size) do
-    case read_chunk(chunk, shard, offset, size) do
-      {:ok, data} -> data
-      {:error, reason} -> raise "кусок #{Base.encode16(chunk, case: :lower)}: #{inspect(reason)}"
     end
   end
 
@@ -755,15 +797,20 @@ defmodule Kitsunebi.Store do
 
     moved =
       for [shard, length, live] <- candidates, length > 0, live < threshold * length do
-        for [hash, offset, size] <-
-              Index.query("SELECT hash, offset, size FROM chunks WHERE shard = ?1", [shard]) do
-          {:ok, data} = Shards.read(shard, offset, size)
+        "SELECT hash, shard, offset, size, 0 FROM chunks WHERE shard = ?1 ORDER BY offset"
+        |> Index.query([shard])
+        |> runs()
+        |> Enum.flat_map(fn run ->
+          {:ok, datas} =
+            Shards.read_run(shard, for([_, _, offset, size, _] <- run, do: {offset, size}))
 
-          # Переезд — тоже чтение: испорченный кусок записывается, байты переезжают как есть.
-          if Native.blake3_hash(data) != hash, do: damaged(hash)
-          {new_shard, new_offset} = Shards.append(data)
-          {hash, new_shard, new_offset}
-        end
+          for {[hash | _], data} <- Enum.zip(run, datas) do
+            # Переезд — тоже чтение: испорченный кусок записывается, байты переезжают как есть.
+            if Native.blake3_hash(data) != hash, do: damaged(hash)
+            {new_shard, new_offset} = Shards.append(data)
+            {hash, new_shard, new_offset}
+          end
+        end)
         |> then(fn relocations ->
           :ok = Shards.sync()
 

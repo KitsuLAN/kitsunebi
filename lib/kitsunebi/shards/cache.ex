@@ -17,22 +17,44 @@ defmodule Kitsunebi.Shards.Cache do
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
-  @doc "Кусок из кеша, а нет — из S3 (и в кеш)."
-  @spec fetch(pos_integer(), non_neg_integer(), pos_integer()) ::
-          {:ok, binary()} | {:error, term()}
-  def fetch(shard, offset, size) do
-    file = Path.join(dir(), "#{shard}-#{offset}-#{size}")
+  @doc """
+  Серия кусков шарда `[{offset, size}]` по возрастанию смещения: все в кеше — из кеша; нет — одним
+  запросом части объекта от первого куска до последнего, недостающие — в кеш.
+  """
+  @spec fetch_run(pos_integer(), [{non_neg_integer(), pos_integer()}]) ::
+          {:ok, [binary()]} | {:error, term()}
+  def fetch_run(shard, parts) do
+    cached = Enum.map(parts, fn {offset, size} -> cached(file(shard, offset, size), size) end)
 
+    if Enum.all?(cached) do
+      {:ok, cached}
+    else
+      [{from, _} | _] = parts
+      {last, last_size} = List.last(parts)
+
+      with {:ok, data} <- S3.get_range(S3.shard_key(shard), from, last + last_size - from) do
+        {:ok,
+         for {{offset, size}, hit} <- Enum.zip(parts, cached) do
+           hit ||
+             data
+             |> binary_part(offset - from, size)
+             |> :binary.copy()
+             |> tap(&keep(file(shard, offset, size), &1))
+         end}
+      end
+    end
+  end
+
+  defp file(shard, offset, size), do: Path.join(dir(), "#{shard}-#{offset}-#{size}")
+
+  defp cached(file, size) do
     case File.read(file) do
       {:ok, data} when byte_size(data) == size ->
         File.touch(file)
-        {:ok, data}
+        data
 
       _ ->
-        with {:ok, data} <- S3.get_range(S3.shard_key(shard), offset, size) do
-          keep(file, data)
-          {:ok, data}
-        end
+        nil
     end
   end
 

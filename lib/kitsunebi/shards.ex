@@ -46,23 +46,39 @@ defmodule Kitsunebi.Shards do
 
   @doc "Прочитать `size` байтов с `offset` шарда `shard`: с диска, а нет файла — из S3."
   def read(shard, offset, size) do
-    case read_local(shard, offset, size) do
+    with {:ok, [data]} <- read_run(shard, [{offset, size}]), do: {:ok, data}
+  end
+
+  @doc """
+  Прочитать серию частей шарда `[{offset, size}]` по возрастанию смещения: с диска — каждую, из S3 —
+  одним запросом части объекта от первой до последней (Р345; промежутки между ними читаются и
+  отбрасываются), а что уже в кеше, — из кеша.
+  """
+  @spec read_run(pos_integer(), [{non_neg_integer(), pos_integer()}]) ::
+          {:ok, [binary()]} | {:error, term()}
+  def read_run(shard, parts) do
+    case read_local(shard, parts) do
       {:error, :enoent} ->
-        if S3.configured?(), do: Cache.fetch(shard, offset, size), else: {:error, :enoent}
+        if S3.configured?(), do: Cache.fetch_run(shard, parts), else: {:error, :enoent}
 
       result ->
         result
     end
   end
 
-  defp read_local(shard, offset, size) do
+  defp read_local(shard, parts) do
     with {:ok, io} <- :file.open(path(shard), [:read, :raw, :binary]) do
       try do
-        case :file.pread(io, offset, size) do
-          {:ok, data} when byte_size(data) == size -> {:ok, data}
-          {:ok, _short} -> {:error, :short_read}
-          :eof -> {:error, :short_read}
-          error -> error
+        case :file.pread(io, parts) do
+          {:ok, datas} ->
+            if Enum.all?(Enum.zip(datas, parts), fn {data, {_, size}} ->
+                 is_binary(data) and byte_size(data) == size
+               end),
+               do: {:ok, datas},
+               else: {:error, :short_read}
+
+          error ->
+            error
         end
       after
         :file.close(io)
