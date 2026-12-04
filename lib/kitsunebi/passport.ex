@@ -13,7 +13,8 @@ defmodule Kitsunebi.Passport do
     торрентов неймспейса, Ш6б: трекер, веб-сид, `.torrent`; открывает и скачивание); `resource` —
     `*` или `blake3:<hex>`; `max_bytes` — предел загрузки. `cas:preview` — превью ссылок (Ш6в), только
     ядру. `cas:copy` — ссылка ядра на файл (`blake3:<hex>`) из другого своего неймспейса, его имя — в
-    `from` (пересылка, Р351): проверяет маршрут.
+    `from` (пересылка, Р351): проверяет маршрут. `cas:track` — ссылка ядра на чужой торрент в рое
+    неймспейса (`btih:<hex>` — хеш анонса, 20 байтов; Р357).
   - `ns:public` — сделать неймспейс публичным или снова закрытым (Р307 KitsuLAN): его файлы читаются
     без паспорта. Только подписанту неймспейса, без файла.
   - Узел целиком (Р299, панель администратора KitsuLAN): `node:stats` — статистика, `node:settings` —
@@ -151,6 +152,10 @@ defmodule Kitsunebi.Passport do
   defp resource?("*", "cas:swarm", _hash), do: true
   defp resource?("*", "cas:preview", _hash), do: true
   defp resource?("*", "cas:download", _hash), do: true
+
+  # Чужой торрент (Р357): хеш анонса — 20 байтов, hex.
+  defp resource?("btih:" <> hex, "cas:track", hash) when is_binary(hash),
+    do: hex == Base.encode16(hash, case: :lower)
 
   defp resource?("blake3:" <> hex, _action, hash) when is_binary(hash),
     do: hex == Base.encode16(hash, case: :lower)

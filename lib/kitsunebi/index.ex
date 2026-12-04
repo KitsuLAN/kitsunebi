@@ -25,6 +25,8 @@ defmodule Kitsunebi.Index do
     объектом с таким содержимым.
   - `damaged` — куски, чьи байты на диске не сошлись с их BLAKE3 (Р301): при чтении или фоновой
     проверке (`Kitsunebi.Scrub`); когда нашли.
+  - `tracked` — чужие торренты, чей рой узел сводит в неймспейсе (Р357 KitsuLAN): хеш анонса (v1 или
+    усечённый до 20 байтов v2), общий рой гибрида, ссылки ядра (по сообщению — одна).
   - `public_namespaces` — публичные неймспейсы (Р307 KitsuLAN): их файлы читаются без паспорта, по
     адресу. Подписант и имя — чтобы показать и найти неймспейс по имени; с какого времени публичный.
   - `releases` — указатели релизов публичных неймспейсов (Р307, `Kitsunebi.Release`): название,
@@ -97,6 +99,13 @@ defmodule Kitsunebi.Index do
     "CREATE TABLE IF NOT EXISTS settings (name TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS outboards (hash BLOB NOT NULL PRIMARY KEY, size INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS damaged (chunk BLOB NOT NULL PRIMARY KEY, found_at INTEGER NOT NULL)",
+    # Чужие торренты в роях неймспейсов (Р357 KitsuLAN): хеш, по которому анонсируются (v1 или усечённый v2),
+    # общий рой гибрида и ссылки ядра.
+    """
+    CREATE TABLE IF NOT EXISTS tracked (
+      ns INTEGER NOT NULL, info_hash BLOB NOT NULL, swarm BLOB NOT NULL, refs INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, PRIMARY KEY (ns, info_hash))
+    """,
     """
     CREATE TABLE IF NOT EXISTS outboard_chunks (
       hash BLOB NOT NULL, idx INTEGER NOT NULL, chunk BLOB NOT NULL, PRIMARY KEY (hash, idx))

@@ -374,6 +374,60 @@ defmodule Kitsunebi.Store do
   end
 
   @doc """
+  Ссылка ядра на чужой торрент в рое неймспейса (Р357 KitsuLAN): `info_hash` — хеш, по которому
+  анонсируются (20 байтов: v1 или усечённый v2), `swarm` — общий рой гибрида. Ответ — ссылок теперь.
+  """
+  def track(ns, info_hash, swarm) do
+    Index.query(
+      """
+      INSERT INTO tracked (ns, info_hash, swarm, refs, created_at) VALUES (?1, ?2, ?3, 1, ?4)
+      ON CONFLICT (ns, info_hash) DO UPDATE SET refs = refs + 1
+      """,
+      [ns, {:blob, info_hash}, {:blob, swarm}, System.system_time(:second)]
+    )
+
+    {:ok, tracked_refs(ns, info_hash)}
+  end
+
+  @doc "Снять ссылку ядра с чужого торрента (Р357); последняя — рой неймспейса закрыт. Ответ — ссылок теперь."
+  def untrack(ns, info_hash) do
+    Index.transaction(fn q ->
+      q.("UPDATE tracked SET refs = refs - 1 WHERE ns = ?1 AND info_hash = ?2", [
+        ns,
+        {:blob, info_hash}
+      ])
+
+      q.("DELETE FROM tracked WHERE ns = ?1 AND info_hash = ?2 AND refs <= 0", [
+        ns,
+        {:blob, info_hash}
+      ])
+    end)
+
+    {:ok, tracked_refs(ns, info_hash)}
+  end
+
+  @doc "Рой чужого торрента в неймспейсе по хешу анонса (Р357) или `nil` — узел его не сводит."
+  def tracked_swarm(ns, info_hash) do
+    case Index.query("SELECT swarm FROM tracked WHERE ns = ?1 AND info_hash = ?2 AND refs > 0", [
+           ns,
+           {:blob, info_hash}
+         ]) do
+      [[swarm]] -> swarm
+      [] -> nil
+    end
+  end
+
+  defp tracked_refs(ns, info_hash) do
+    case Index.query("SELECT refs FROM tracked WHERE ns = ?1 AND info_hash = ?2", [
+           ns,
+           {:blob, info_hash}
+         ]) do
+      [[refs]] -> refs
+      [] -> 0
+    end
+  end
+
+  @doc """
   Кусок, отмеченный испорченным, снова прочитан и сошёлся со своим BLAKE3 (Р356 KitsuLAN): отметку снять —
   она осталась от сбоя чтения, а не от порчи байтов.
   """

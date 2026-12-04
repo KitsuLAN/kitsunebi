@@ -39,6 +39,37 @@ defmodule Kitsunebi.Bencode do
     _ -> :error
   end
 
+  @doc """
+  Словарь верхнего уровня и исходные байты значения ключа `key` в нём — `info` чужого `.torrent` (Р357
+  KitsuLAN): по этим байтам считается хеш торрента, а разбор и сборка заново могли бы их изменить. Нет
+  ключа — `nil`; не словарь или хвост после него — `:error`.
+  """
+  @spec decode_dict_raw(binary(), binary()) :: {:ok, map(), binary() | nil} | :error
+  def decode_dict_raw(<<"d", rest::binary>>, key) do
+    case dict_raw(rest, %{}, key, nil) do
+      {:ok, map, raw, ""} -> {:ok, map, raw}
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  def decode_dict_raw(_data, _key), do: :error
+
+  defp dict_raw(<<"e", rest::binary>>, acc, _key, raw), do: {:ok, acc, raw, rest}
+
+  defp dict_raw(data, acc, key, raw) do
+    {:ok, name, rest} = parse(data)
+    {:ok, value, after_value} = parse(rest)
+
+    raw =
+      if name == key,
+        do: binary_part(rest, 0, byte_size(rest) - byte_size(after_value)),
+        else: raw
+
+    dict_raw(after_value, Map.put(acc, name, value), key, raw)
+  end
+
   defp parse(<<"i", rest::binary>>) do
     [digits, rest] = :binary.split(rest, "e")
     {:ok, String.to_integer(digits), rest}

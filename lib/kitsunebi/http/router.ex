@@ -17,7 +17,13 @@ defmodule Kitsunebi.HTTP.Router do
     паспорта (`cas:copy`, пересылка Р351): копия на тех же кусках, ответ — как у `ref`.
   - `GET …/blob/{blake3}/torrent?passport=&name=` — `.torrent` файла (Ш6б) по пропуску в рой
     (`cas:swarm`); в нём трекер и веб-сид с тем же пропуском.
-  - `GET /v1/ns/{неймспейс}/swarm/{пропуск}/announce` — анонс трекера (BEP 3, 7, 23).
+  - `GET /v1/ns/{неймспейс}/swarm/{пропуск}/announce` — анонс трекера (BEP 3, 7, 23): рои файлов
+    неймспейса и чужих торрентов, которые сводит ядро (Р357 KitsuLAN).
+  - `POST /v1/ns/{неймспейс}/tracked/{хеш анонса}/ref` и `…/unref` — ссылки ядра на чужой торрент
+    (`cas:track`, `btih:<hex>`, Р357): пока ссылки есть, трекер сводит людей в его рое; тело `ref` —
+    `{"swarm": hex}`, общий рой гибрида v1+v2 (без него — сам хеш) → JSON `{refs}`.
+  - `GET …/blob/{blake3}/tracked?passport=` — присланный `.torrent` с трекером неймспейса первым
+    (пропуск в рой, Р357); приватный — `403` `private_torrent`, рой не сводится — `404` `not_tracked`.
   - `GET|HEAD /v1/ns/{неймспейс}/swarm/{пропуск}/blob/{blake3}` — веб-сид (BEP 19): пропуск в пути,
     а не в строке запроса — libtorrent (qBittorrent) не пускает к веб-сиду в локальной сети адреса со
     строкой запроса (защита от SSRF), а KitsuLAN часто живёт в LAN.
@@ -56,6 +62,7 @@ defmodule Kitsunebi.HTTP.Router do
     Retention,
     Store,
     Torrent,
+    TorrentFile,
     Tracker,
     Verified
   }
@@ -128,6 +135,10 @@ defmodule Kitsunebi.HTTP.Router do
 
   get "/v1/ns/:ns/blob/:hex/torrent" do
     torrent_file(conn, ns, hex)
+  end
+
+  get "/v1/ns/:ns/blob/:hex/tracked" do
+    tracked_torrent(conn, ns, hex)
   end
 
   get "/v1/ns/:ns/blob/:hex/outboard" do
@@ -308,6 +319,15 @@ defmodule Kitsunebi.HTTP.Router do
       :bad_hash -> error(conn, 404, "not_found")
       {:error, reason} -> deny(conn, reason)
     end
+  end
+
+  # Чужие торренты (Р357 KitsuLAN): ядро ссылается на рой неймспейса, пока живо сообщение с торрентом.
+  post "/v1/ns/:ns/tracked/:hex/ref" do
+    tracked(conn, ns, hex, :ref)
+  end
+
+  post "/v1/ns/:ns/tracked/:hex/unref" do
+    tracked(conn, ns, hex, :unref)
   end
 
   # Удержание копии (Ш6г): тело `{"until": unix}` — срок, `{"pin": true | false}` — закреп; с ними
@@ -851,6 +871,113 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
+  # Чужой `.torrent` (Р357): те же байты словаря `info` — хеш и рой те же, трекер неймспейса — первым.
+  # Приватный не отдаётся: такой торрент ходит только через свой трекер (BEP 27).
+  defp tracked_torrent(conn, ns, hex) do
+    conn = fetch_query_params(conn)
+
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, claims} <- authorize(conn, "cas:swarm", ns, hash),
+         ns_key = Index.ns_key(claims["iss"], ns),
+         {:ok, info} <- Store.stat(ns_key, hash),
+         {:ok, meta} <- foreign_torrent(info),
+         :ok <- tracked?(ns_key, meta),
+         {:ok, data} <- torrent_bytes(ns_key, hash, info),
+         announce = "#{Address.base_url(conn)}/v1/ns/#{ns}/swarm/#{passport(conn)}/announce",
+         {:ok, torrent} <- TorrentFile.with_tracker(data, announce) do
+      name = Torrent.clean_name(meta["name"])
+
+      conn
+      |> secure_headers()
+      |> put_resp_content_type(TorrentFile.mime(), nil)
+      |> put_resp_header(
+        "content-disposition",
+        "attachment; filename*=UTF-8''" <> URI.encode(name <> ".torrent", &URI.char_unreserved?/1)
+      )
+      |> send_resp(200, torrent)
+    else
+      :bad_hash -> send_resp(conn, 404, "")
+      :not_found -> error(conn, 404, "not_found")
+      :not_torrent -> error(conn, 404, "not_torrent")
+      :private -> error(conn, 403, "private_torrent")
+      :not_tracked -> error(conn, 404, "not_tracked")
+      :swarm_only -> error(conn, 410, "swarm_only")
+      :error -> error(conn, 404, "not_torrent")
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  defp foreign_torrent(%{mime: mime, meta: %{"torrent" => %{} = meta}}) do
+    cond do
+      mime != TorrentFile.mime() -> :not_torrent
+      meta["private"] == true -> :private
+      true -> {:ok, meta}
+    end
+  end
+
+  defp foreign_torrent(_info), do: :not_torrent
+
+  # Рой сводится — по хешу анонса: v1 или начало v2.
+  defp tracked?(ns_key, meta) do
+    announced =
+      for key <- ["v1", "v2"],
+          hex = meta[key],
+          is_binary(hex),
+          {:ok, hash} = Base.decode16(hex, case: :lower),
+          do: binary_part(hash, 0, 20)
+
+    if Enum.any?(announced, &Store.tracked_swarm(ns_key, &1)), do: :ok, else: :not_tracked
+  end
+
+  defp torrent_bytes(ns_key, hash, %{on_node: true, size: size}) when size > 0,
+    do: {:ok, ns_key |> Store.stream(hash, 0, size - 1) |> Enum.join()}
+
+  defp torrent_bytes(_ns_key, _hash, _info), do: :swarm_only
+
+  # Ссылка ядра на чужой торрент: хеш анонса — в пути и в паспорте, рой гибрида — в теле `ref`.
+  defp tracked(conn, ns, hex, action) do
+    with {:ok, info_hash} <- info_hash(hex),
+         {:ok, claims} <- authorize(conn, "cas:track", ns, info_hash),
+         {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 1024),
+         {:ok, swarm} <- tracked_swarm(body, info_hash) do
+      ns_key = Index.ns_key(claims["iss"], ns)
+
+      {:ok, refs} =
+        case action do
+          :ref -> Store.track(ns_key, info_hash, swarm)
+          :unref -> Store.untrack(ns_key, info_hash)
+        end
+
+      json(conn, 200, %{refs: refs})
+    else
+      :bad_hash -> error(conn, 404, "not_found")
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  defp info_hash(hex) do
+    case Base.decode16(hex, case: :lower) do
+      {:ok, hash} when byte_size(hash) == 20 -> {:ok, hash}
+      _ -> :bad_hash
+    end
+  end
+
+  defp tracked_swarm("", info_hash), do: {:ok, info_hash}
+
+  defp tracked_swarm(body, info_hash) do
+    case Jason.decode(body) do
+      {:ok, %{"swarm" => hex}} when is_binary(hex) ->
+        with :bad_hash <- info_hash(hex), do: :error
+
+      {:ok, %{}} ->
+        {:ok, info_hash}
+
+      _ ->
+        :error
+    end
+  end
+
   # Ошибки трекера — по BEP 3: 200 и `failure reason`, его клиент показывает человеку.
   defp announce(conn, ns, token) do
     query = raw_query(conn.query_string)
@@ -869,9 +996,10 @@ defmodule Kitsunebi.HTTP.Router do
         |> with_node_peer(swarm)
         |> Enum.split_with(fn {ip, _port} -> tuple_size(ip) == 4 end)
 
-      # Копия отпущена (Ш6д) — анонсы чаще: раздающие приходят к пиру узла быстрее.
+      # Копия отпущена (Ш6д) — анонсы чаще: раздающие приходят к пиру узла быстрее. У чужого торрента
+      # (Р357) файла на узле нет и не будет — обычный срок.
       interval =
-        if Store.on_node?(hash),
+        if is_nil(hash) or Store.on_node?(hash),
           do: Tracker.interval(),
           else: min(@released_interval, Tracker.interval())
 
@@ -925,13 +1053,24 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  # Рой — только торрента файла, который есть в неймспейсе пропуска.
+  # Рой — только торрента файла, который есть в неймспейсе пропуска, или чужого торрента, который
+  # в неймспейсе сводит ядро (Р357; файла у него нет — `nil`).
   defp swarm_of(ns_key, info_hash) when is_binary(info_hash) do
     info_hash
     |> Torrent.by_info_hash()
-    |> Enum.find_value({:error, :unknown_torrent}, fn {hash, swarm} ->
+    |> Enum.find_value(fn {hash, swarm} ->
       match?({:ok, _}, Store.stat(ns_key, hash)) && {:ok, hash, swarm}
     end)
+    |> case do
+      nil ->
+        case Store.tracked_swarm(ns_key, info_hash) do
+          nil -> {:error, :unknown_torrent}
+          swarm -> {:ok, nil, swarm}
+        end
+
+      found ->
+        found
+    end
   end
 
   defp swarm_of(_ns_key, _info_hash), do: {:error, :bad_request}
