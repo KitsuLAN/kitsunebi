@@ -374,6 +374,19 @@ defmodule Kitsunebi.Store do
   end
 
   @doc """
+  Кусок, отмеченный испорченным, снова прочитан и сошёлся со своим BLAKE3 (Р356 KitsuLAN): отметку снять —
+  она осталась от сбоя чтения, а не от порчи байтов.
+  """
+  def healed(chunk) do
+    Logger.info(
+      "кусок #{Base.encode16(chunk, case: :lower)} снова сходится с BLAKE3: снят с испорченных"
+    )
+
+    Index.query("DELETE FROM damaged WHERE chunk = ?1", [{:blob, chunk}])
+    :ok
+  end
+
+  @doc """
   Дерево BLAKE3 содержимого `hash` (Р301): `{:ok, размер}` — пар узлов на `размер / 64`; `{:ok, 0}`
   — у файла одна группа (до 16 КиБ включительно) и дерево не нужно; `:not_found` — дерева нет.
   """

@@ -95,4 +95,29 @@ defmodule Kitsunebi.IntegrityTest do
     # Роя нет — копия остаётся: целые куски по-прежнему читаются.
     assert {:ok, %{on_node: true}} = Store.stat(ctx.key, Base.decode16!(hex, case: :lower))
   end
+
+  test "the disk check clears the mark of a chunk that matches again; a spoiled one stays marked",
+       ctx do
+    intact = upload(ctx, :crypto.strong_rand_bytes(500_000))
+    spoiled = upload(ctx, :crypto.strong_rand_bytes(500_000))
+
+    # Отметка без порчи — как от сбоя чтения (чужая копия шарда в кеше, Р346).
+    [[chunk]] =
+      Index.query(
+        "SELECT chunk FROM object_chunks WHERE ns = ?1 AND object = ?2 AND idx = 1",
+        [ctx.key, {:blob, Base.decode16!(intact, case: :lower)}]
+      )
+
+    :ok = Store.damaged(chunk)
+    broken = spoil(ctx, spoiled)
+
+    # Круг мог начаться не с начала: второй проход — целиком.
+    Scrub.run(1_000_000_000_000)
+    found = Scrub.run(1_000_000_000_000)
+
+    refute damaged?(chunk)
+    refute chunk in found
+    assert damaged?(broken)
+    assert broken in found
+  end
 end
