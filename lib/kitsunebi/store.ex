@@ -617,6 +617,30 @@ defmodule Kitsunebi.Store do
     end
   end
 
+  @doc """
+  Ссылка ядра на файл из другого неймспейса (пересылка, Р351 KitsuLAN): в `to` файла нет — сперва копия
+  из `from` (`copy/3`), потом ссылка, как у `ref/2`. Сведения о файле в `to`; в `from` нет — `:not_found`;
+  копию в `from` узел отпустил (Ш6г) — `:swarm_only`: копировать нечего, файл — только торрентом.
+  """
+  def copy_ref(from, to, hash) do
+    case stat(to, hash) do
+      {:ok, _} ->
+        ref(to, hash)
+
+      :not_found ->
+        case stat(from, hash) do
+          {:ok, %{on_node: true}} ->
+            with :ok <- copy(from, to, hash), do: ref(to, hash)
+
+          {:ok, %{on_node: false}} ->
+            :swarm_only
+
+          :not_found ->
+            :not_found
+        end
+    end
+  end
+
   defp copy_object(q, from, to, hash) do
     cond do
       q.("SELECT 1 FROM objects WHERE ns = ?1 AND hash = ?2", [to, {:blob, hash}]) != [] ->
