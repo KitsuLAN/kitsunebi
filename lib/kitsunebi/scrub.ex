@@ -13,6 +13,8 @@ defmodule Kitsunebi.Scrub do
   Кусок не сошёлся или не читается — он в испорченных (`Kitsunebi.Store.damaged/1`). Починка:
 
   - тот же файл, загруженный снова, кладёт свежие байты куска на место (`Store`);
+  - проверка снова прочла кусок верным — он снимается с испорченных (Р356 KitsuLAN): отметка осталась от
+    сбоя чтения, а не от порчи (на fresh — чужая копия шарда в кеше, Р346);
   - у файла с испорченным куском есть торрент и раздающие — копия отпускается и собирается из роя
     заново (`Kitsunebi.Recall`): испорченную копию всё равно не отдать целиком;
   - иначе — только видно в статистике узла и в состоянии сервера KitsuLAN.
@@ -71,7 +73,9 @@ defmodule Kitsunebi.Scrub do
     cursor = lookup(:cursor) || @start
     if cursor == @start, do: put(:round_started_at, System.system_time(:second))
 
-    {cursor, checked, found} = step(cursor, budget, 0, [])
+    # Уже отмеченные испорченными: сошёлся такой снова — отметку снять. Обычно их нет — и запросов лишних нет.
+    marked = MapSet.new(Index.query("SELECT chunk FROM damaged"), fn [chunk] -> chunk end)
+    {cursor, checked, found} = step(cursor, budget, 0, [], marked)
     put(:checked_bytes, (lookup(:checked_bytes) || 0) + checked)
 
     if cursor == :done do
@@ -86,9 +90,10 @@ defmodule Kitsunebi.Scrub do
     found
   end
 
-  defp step(cursor, budget, checked, found) when checked >= budget, do: {cursor, checked, found}
+  defp step(cursor, budget, checked, found, _marked) when checked >= budget,
+    do: {cursor, checked, found}
 
-  defp step(cursor, budget, checked, found) do
+  defp step(cursor, budget, checked, found, marked) do
     case batch(cursor) do
       [] ->
         {:done, checked, found}
@@ -98,7 +103,7 @@ defmodule Kitsunebi.Scrub do
         |> Shards.runs()
         |> Enum.reduce_while({:cont, cursor, checked, found}, fn run,
                                                                  {_, cursor, checked, found} ->
-          case check_run(run) do
+          case check_run(run, marked) do
             {:ok, bytes, damaged} ->
               [_, shard, offset, _] = List.last(run)
               {:cont, {:cont, {shard, offset}, checked + bytes, damaged ++ found}}
@@ -116,7 +121,7 @@ defmodule Kitsunebi.Scrub do
         end)
         |> case do
           {:stop, cursor, checked, found} -> {cursor, checked, found}
-          {:cont, cursor, checked, found} -> step(cursor, budget, checked, found)
+          {:cont, cursor, checked, found} -> step(cursor, budget, checked, found, marked)
         end
     end
   end
@@ -147,23 +152,24 @@ defmodule Kitsunebi.Scrub do
   end
 
   # Серия кусков одного шарда: `{:ok, байтов, испорченные}` или `{:stop, причина}` — хранилище не ответило.
-  defp check_run([[_, shard, _, _] | _] = run) do
+  defp check_run([[_, shard, _, _] | _] = run, marked) do
     parts = for [_, _, offset, size] <- run, do: {offset, size}
 
     case Shards.read_run(shard, parts, cache: false) do
       {:ok, datas} ->
-        verify(run, datas)
+        verify(run, datas, marked)
 
       {:error, reason} ->
-        if damage?(reason), do: check_each(run), else: {:stop, reason}
+        if damage?(reason), do: check_each(run, marked), else: {:stop, reason}
     end
   end
 
-  defp verify(run, datas) do
+  defp verify(run, datas, marked) do
     run
     |> Enum.zip(datas)
     |> Enum.reduce({:ok, 0, []}, fn {[hash, _, _, size], data}, {:ok, bytes, damaged} ->
       if Native.blake3_hash(data) == hash do
+        if MapSet.member?(marked, hash), do: Store.healed(hash)
         {:ok, bytes + size, damaged}
       else
         Store.damaged(hash)
@@ -174,12 +180,12 @@ defmodule Kitsunebi.Scrub do
 
   # Серия не читается целиком — по куску: какой именно испорчен (на диске — короткий файл, в S3 — объект
   # короче или его нет).
-  defp check_each(run) do
+  defp check_each(run, marked) do
     Enum.reduce_while(run, {:ok, 0, []}, fn [hash, shard, offset, size] = row,
                                             {:ok, bytes, damaged} ->
       case Shards.read_run(shard, [{offset, size}], cache: false) do
         {:ok, [data]} ->
-          {:ok, b, d} = verify([row], [data])
+          {:ok, b, d} = verify([row], [data], marked)
           {:cont, {:ok, bytes + b, d ++ damaged}}
 
         {:error, reason} ->
