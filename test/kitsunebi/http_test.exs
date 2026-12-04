@@ -210,6 +210,56 @@ defmodule Kitsunebi.HTTPTest do
     assert %{"refs" => 0} = Jason.decode!(conn.resp_body)
   end
 
+  test "a core reference by copy from another namespace of the same signer", ctx do
+    data = :crypto.strong_rand_bytes(90_000)
+    %{"blake3" => hex} = Jason.decode!(upload(ctx, data).resp_body)
+    to = "kitsulan:direct:#{System.unique_integer([:positive])}"
+
+    copy = fn claims ->
+      %{
+        "action" => "cas:copy",
+        "namespace" => to,
+        "resource" => "blake3:" <> hex,
+        "from" => ctx.ns
+      }
+      |> Map.merge(claims)
+      |> ctx.passport.(nil)
+    end
+
+    post = fn token ->
+      call(:post, "/v1/ns/#{to}/blob/#{hex}/copy", "", [{"kitsunebi-passport", token}])
+    end
+
+    # Без источника, с паспортом ссылки или на другой файл — не то разрешение.
+    assert post.(copy.(%{"from" => nil})).status == 403
+    assert post.(copy.(%{"action" => "cas:ref"})).status == 403
+    assert post.(copy.(%{"resource" => "blake3:" <> String.duplicate("a", 64)})).status == 403
+    # В источнике файла нет — нечего копировать.
+    assert post.(copy.(%{"from" => "kitsulan:guild:0"})).status == 404
+
+    assert %{"refs" => 1, "size" => 90_000} = Jason.decode!(post.(copy.(%{})).resp_body)
+    # Уже есть — только ссылка.
+    assert %{"refs" => 2} = Jason.decode!(post.(copy.(%{})).resp_body)
+
+    download =
+      ctx.passport.(%{"action" => "cas:download", "resource" => "*", "namespace" => to}, nil)
+
+    got = call(:get, "/v1/ns/#{to}/blob/#{hex}?passport=#{download}")
+    assert {got.status, got.resp_body} == {200, data}
+
+    # Копию в источнике узел отпустил — файл только торрентом, копировать нечего.
+    {:ok, hash} = Base.decode16(hex, case: :lower)
+    :ok = Kitsunebi.Store.release_copy(hash)
+    elsewhere = "kitsulan:direct:#{System.unique_integer([:positive])}"
+
+    gone =
+      call(:post, "/v1/ns/#{elsewhere}/blob/#{hex}/copy", "", [
+        {"kitsunebi-passport", copy.(%{"namespace" => elsewhere})}
+      ])
+
+    assert {gone.status, get_resp_header(gone, "kitsunebi-error")} == {410, ["swarm_only"]}
+  end
+
   test "CORS only for allowed origins", ctx do
     conn = call(:options, "/v1/ns/#{ctx.ns}/blob", "", [{"origin", "https://chat.example"}])
     assert conn.status == 204

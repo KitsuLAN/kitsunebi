@@ -13,7 +13,8 @@ defmodule Kitsunebi.HTTP.Router do
     заголовков не шлют. Подсказка размера (Р210) — `?width=&height=`, рамка показа в пикселях
     устройства: если уменьшенная копия картинки её покрывает, отдаётся копия, иначе оригинал.
   - `POST …/blob/{blake3}/ref` и `…/unref` — ссылки ядра (`cas:ref`, `cas:unref`, Р205) → JSON
-    `{size, mime, refs, meta}`.
+    `{size, mime, refs, meta}`. `POST …/blob/{blake3}/copy` — ссылка на файл из неймспейса `from`
+    паспорта (`cas:copy`, пересылка Р351): копия на тех же кусках, ответ — как у `ref`.
   - `GET …/blob/{blake3}/torrent?passport=&name=` — `.torrent` файла (Ш6б) по пропуску в рой
     (`cas:swarm`); в нём трекер и веб-сид с тем же пропуском.
   - `GET /v1/ns/{неймспейс}/swarm/{пропуск}/announce` — анонс трекера (BEP 3, 7, 23).
@@ -287,6 +288,26 @@ defmodule Kitsunebi.HTTP.Router do
 
   post "/v1/ns/:ns/blob/:hex/unref" do
     reference(conn, ns, hex, "cas:unref", &Store.unref/2)
+  end
+
+  # Ссылка ядра на файл из другого неймспейса того же подписанта (`cas:copy`, Р351 KitsuLAN: пересылка):
+  # откуда — `from` паспорта, имя неймспейса. Байты не читаются — копия на тех же кусках. Ответ — как у
+  # `ref`; в `from` файла нет — `404`, там только торрент (Ш6г) — `410` `swarm_only`.
+  post "/v1/ns/:ns/blob/:hex/copy" do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, claims} <- authorize(conn, "cas:copy", ns, hash),
+         {:ok, from} <- copy_source(claims) do
+      iss = claims["iss"]
+
+      case Store.copy_ref(Index.ns_key(iss, from), Index.ns_key(iss, ns), hash) do
+        {:ok, info} -> reference_json(conn, info)
+        :swarm_only -> error(conn, 410, "swarm_only")
+        :not_found -> error(conn, 404, "not_found")
+      end
+    else
+      :bad_hash -> error(conn, 404, "not_found")
+      {:error, reason} -> deny(conn, reason)
+    end
   end
 
   # Удержание копии (Ш6г): тело `{"until": unix}` — срок, `{"pin": true | false}` — закреп; с ними
@@ -609,25 +630,30 @@ defmodule Kitsunebi.HTTP.Router do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorize(conn, action, ns, hash) do
       case fun.(Index.ns_key(claims["iss"], ns), hash) do
-        {:ok, info} ->
-          json(conn, 200, %{
-            size: info.size,
-            mime: info.mime,
-            refs: info.refs,
-            meta: info.meta,
-            on_node: info.on_node,
-            hold_until: info.hold_until,
-            pins: info.pins
-          })
-
-        :not_found ->
-          error(conn, 404, "not_found")
+        {:ok, info} -> reference_json(conn, info)
+        :not_found -> error(conn, 404, "not_found")
       end
     else
       :bad_hash -> error(conn, 404, "not_found")
       {:error, reason} -> deny(conn, reason)
     end
   end
+
+  defp reference_json(conn, info) do
+    json(conn, 200, %{
+      size: info.size,
+      mime: info.mime,
+      refs: info.refs,
+      meta: info.meta,
+      on_node: info.on_node,
+      hold_until: info.hold_until,
+      pins: info.pins
+    })
+  end
+
+  # Неймспейс-источник копии — в паспорте: без него паспорт не на это.
+  defp copy_source(%{"from" => from}) when is_binary(from) and from != "", do: {:ok, from}
+  defp copy_source(_claims), do: {:error, :forbidden}
 
   defp hold_changes({:ok, %{} = body}) do
     healthy =
