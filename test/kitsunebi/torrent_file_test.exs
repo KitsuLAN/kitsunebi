@@ -260,7 +260,11 @@ defmodule Kitsunebi.TorrentFileTest do
 
       assert {:ok, _top, ^raw} = Bencode.decode_dict_raw(conn.resp_body, "info")
       {:ok, top} = Bencode.decode(conn.resp_body)
-      ours = "http://www.example.com/v1/ns/#{ctx.ns}/swarm/#{ctx.swarm}/announce"
+
+      # Трекер неймспейса — по короткому ключу узла из пропуска (Р366 KitsuLAN).
+      [_, key] = Regex.run(~r{/swarm/([^/]+)/announce$}, top["announce"])
+      assert Kitsunebi.NodeKey.key?(key)
+      ours = "http://www.example.com/v1/ns/#{ctx.ns}/swarm/#{key}/announce"
       assert top["announce"] == ours
       assert top["announce-list"] == [[ours], [@tracker]]
 

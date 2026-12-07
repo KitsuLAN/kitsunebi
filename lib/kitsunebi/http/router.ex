@@ -38,6 +38,11 @@ defmodule Kitsunebi.HTTP.Router do
     `Retry-After`; собирать не у кого — `410`.
   - `GET …/blob/{blake3}/size-proof` — доказательство размера (Р303): последний фрагмент и пары пути
     до корня; размер проверяется одним адресом. Паспорт трёх маршрутов — как на скачивание.
+  - `POST /v1/ns/{неймспейс}/key` — короткий ключ узла (Р366 KitsuLAN, `Kitsunebi.NodeKey`): паспорт на
+    скачивание или пропуск в рой — в заголовке, ответ — JSON `{key, expires_at}`, срок — как у паспорта.
+    Ключ (64 символа) идёт в адрес вместо паспорта: `?key=` везде, где принимается `?passport=`, и
+    `/swarm/{ключ}/…`. Тяжёлая подпись паспорта проверяется раз — при обмене. В `.torrent` узел сам
+    кладёт ключ. Ключ истёк — `401` и `Kitsunebi-Error: key_expired`: клиент меняет паспорт снова.
   - `GET /health` — жив ли узел, без подробностей.
   - `/v1/node/…` — статистика и настройки узла для ядра (Р299, `Kitsunebi.HTTP.Node`).
 
@@ -54,6 +59,7 @@ defmodule Kitsunebi.HTTP.Router do
     Index,
     Ingest,
     Mime,
+    NodeKey,
     Passport,
     Peer,
     Previews,
@@ -267,16 +273,31 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  get "/v1/ns/:ns/swarm/:passport/announce" do
-    announce(conn, ns, passport)
+  get "/v1/ns/:ns/swarm/:pass/announce" do
+    announce(conn, ns, pass)
   end
 
-  get "/v1/ns/:ns/swarm/:passport/blob/:hex" do
-    serve(conn, ns, hex, Passport.verify(passport, "cas:swarm", ns, nil))
+  get "/v1/ns/:ns/swarm/:pass/blob/:hex" do
+    serve(conn, ns, hex, check(pass, "cas:swarm", ns, nil))
   end
 
-  head "/v1/ns/:ns/swarm/:passport/blob/:hex" do
-    serve(conn, ns, hex, Passport.verify(passport, "cas:swarm", ns, nil))
+  head "/v1/ns/:ns/swarm/:pass/blob/:hex" do
+    serve(conn, ns, hex, check(pass, "cas:swarm", ns, nil))
+  end
+
+  # Короткий ключ узла (Р366 KitsuLAN): паспорт — только в заголовке, в адресе его и нужно избежать.
+  post "/v1/ns/:ns/key" do
+    with token when is_binary(token) <- header_passport(conn),
+         {:ok, claims} <- Passport.verify_exchange(token, ns),
+         {:ok, key} <- NodeKey.mint(claims) do
+      conn
+      |> put_resp_header("cache-control", "no-store")
+      |> json(200, %{key: key, expires_at: claims["exp"]})
+    else
+      nil -> deny(conn, :invalid)
+      {:error, :unsupported} -> error(conn, 400, "key_unsupported")
+      {:error, reason} -> deny(conn, reason)
+    end
   end
 
   post "/v1/ns/:ns/previews" do
@@ -692,21 +713,39 @@ defmodule Kitsunebi.HTTP.Router do
   defp hold_changes(_), do: :error
 
   defp authorize(conn, action, ns, hash) do
-    case passport(conn) do
+    case credential(conn) do
       nil -> {:error, :invalid}
-      token -> Passport.verify(token, action, ns, hash)
+      token -> check(token, action, ns, hash)
     end
   end
 
-  defp passport(conn) do
+  # Ключ узла (`?key=`, Р366 KitsuLAN) или паспорт: в строке запроса, заголовке или `Bearer`.
+  defp credential(conn) do
     conn = fetch_query_params(conn)
+    conn.query_params["key"] || conn.query_params["passport"] || header_passport(conn)
+  end
 
-    conn.query_params["passport"] ||
-      List.first(get_req_header(conn, "kitsunebi-passport")) ||
+  defp header_passport(conn) do
+    List.first(get_req_header(conn, "kitsunebi-passport")) ||
       case get_req_header(conn, "authorization") do
         ["Bearer " <> token] -> token
         _ -> nil
       end
+  end
+
+  defp check(token, action, ns, hash) do
+    if NodeKey.key?(token),
+      do: NodeKey.verify(token, action, ns, hash),
+      else: Passport.verify(token, action, ns, hash)
+  end
+
+  # Пропуск в рой для адресов `.torrent` (трекер, веб-сид): ключ узла по полям проверенного запроса
+  # (Р366 KitsuLAN); паспорт, ключа из которого не выйдет, — как пришёл.
+  defp swarm_pass(conn, claims) do
+    case NodeKey.mint(claims) do
+      {:ok, key} -> key
+      {:error, :unsupported} -> credential(conn)
+    end
   end
 
   # --- Проверяемая отдача (Р301) ---
@@ -852,7 +891,7 @@ defmodule Kitsunebi.HTTP.Router do
              {ns, ns_key},
              hash,
              name,
-             passport(conn),
+             swarm_pass(conn, claims),
              Address.base_url(conn),
              info.on_node
            ) do
@@ -883,7 +922,8 @@ defmodule Kitsunebi.HTTP.Router do
          {:ok, meta} <- foreign_torrent(info),
          :ok <- tracked?(ns_key, meta),
          {:ok, data} <- torrent_bytes(ns_key, hash, info),
-         announce = "#{Address.base_url(conn)}/v1/ns/#{ns}/swarm/#{passport(conn)}/announce",
+         announce =
+           "#{Address.base_url(conn)}/v1/ns/#{ns}/swarm/#{swarm_pass(conn, claims)}/announce",
          {:ok, torrent} <- TorrentFile.with_tracker(data, announce) do
       name = Torrent.clean_name(meta["name"])
 
@@ -982,7 +1022,7 @@ defmodule Kitsunebi.HTTP.Router do
   defp announce(conn, ns, token) do
     query = raw_query(conn.query_string)
 
-    with {:ok, claims} <- Passport.verify(token, "cas:swarm", ns, nil),
+    with {:ok, claims} <- check(token, "cas:swarm", ns, nil),
          ns_key = Index.ns_key(claims["iss"], ns),
          {:ok, peer} <- announced_peer(conn, query),
          {:ok, hash, swarm} <- swarm_of(ns_key, query["info_hash"]) do
@@ -1012,10 +1052,17 @@ defmodule Kitsunebi.HTTP.Router do
         "peers6" => compact(v6)
       })
     else
-      {:error, :expired} -> bencoded(conn, %{"failure reason" => "swarm pass expired"})
-      {:error, :unknown_torrent} -> bencoded(conn, %{"failure reason" => "unknown torrent"})
-      {:error, :bad_request} -> bencoded(conn, %{"failure reason" => "bad announce"})
-      {:error, _} -> bencoded(conn, %{"failure reason" => "swarm pass refused"})
+      {:error, expired} when expired in [:expired, :key_expired] ->
+        bencoded(conn, %{"failure reason" => "swarm pass expired"})
+
+      {:error, :unknown_torrent} ->
+        bencoded(conn, %{"failure reason" => "unknown torrent"})
+
+      {:error, :bad_request} ->
+        bencoded(conn, %{"failure reason" => "bad announce"})
+
+      {:error, _} ->
+        bencoded(conn, %{"failure reason" => "swarm pass refused"})
     end
   end
 
@@ -1101,6 +1148,7 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   defp deny(conn, :expired), do: error(conn, 401, "passport_expired")
+  defp deny(conn, :key_expired), do: error(conn, 401, "key_expired")
   defp deny(conn, :forbidden), do: error(conn, 403, "passport_forbidden")
   defp deny(conn, _), do: error(conn, 401, "passport_invalid")
 

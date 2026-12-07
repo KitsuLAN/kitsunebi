@@ -138,15 +138,18 @@ defmodule Kitsunebi.TorrentTest do
     zeroed = Bencode.encode(Map.put(info, "info_pow", %{"SHA3-256-20" => <<0::320>>}))
     assert Native.torrent_info_pow_valid(zeroed, 20, pow)
 
-    # Трекер и веб-сид — по тому же пропуску; веб-сид отдаёт файл.
-    assert announce =~ "/v1/ns/#{ctx.ns}/swarm/#{ctx.swarm}/announce"
+    # Трекер и веб-сид — по короткому ключу узла из того же пропуска (Р366 KitsuLAN), не по паспорту;
+    # веб-сид отдаёт файл.
+    [_, key] = Regex.run(~r{/v1/ns/[^/]+/swarm/([^/]+)/announce$}, announce)
+    assert Kitsunebi.NodeKey.key?(key)
+    refute announce =~ ctx.swarm
 
     # Веб-сид — без строки запроса: пропуск в пути (защита от SSRF в libtorrent).
-    assert seed =~ "/v1/ns/#{ctx.ns}/swarm/#{ctx.swarm}/blob/#{hex}"
+    assert seed =~ "/v1/ns/#{ctx.ns}/swarm/#{key}/blob/#{hex}"
     refute seed =~ "?"
     path = URI.parse(seed).path
     assert call(:get, path, [{"range", "bytes=0-99"}]).resp_body == binary_part(data, 0, 100)
-    assert call(:get, String.replace(path, ctx.swarm, "garbage")).status == 401
+    assert call(:get, String.replace(path, key, "garbage")).status == 401
   end
 
   test "a file of one piece has no piece layers", ctx do

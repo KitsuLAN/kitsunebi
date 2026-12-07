@@ -8,6 +8,9 @@ defmodule Kitsunebi.Application do
   def start(_type, _args) do
     data_dir = Application.fetch_env!(:kitsunebi, :data_dir)
 
+    # Секрет коротких ключей узла (Р366 KitsuLAN) — до приёма запросов.
+    Kitsunebi.NodeKey.load!(data_dir)
+
     children =
       [
         {Kitsunebi.Index, path: Path.join(data_dir, "index.sqlite3")},
