@@ -38,11 +38,37 @@ defmodule Kitsunebi.Passport do
   def verify(token, action, namespace, hash, now) when is_binary(token) do
     with {:ok, claims} <- signed(token, "JWT"),
          :ok <- check_time(claims, now) do
-      check_scope(claims, action, namespace, hash)
+      scope(claims, action, namespace, hash)
     end
   end
 
   def verify(_token, _action, _namespace, _hash, _now), do: {:error, :invalid}
+
+  @doc """
+  Паспорт на обмен для короткого ключа узла (Р366 KitsuLAN, `Kitsunebi.NodeKey`): подпись, срок и
+  неймспейс — как у `verify/5`; действие — то, что ходит в адресах: скачивание или пропуск в рой,
+  файл — `*` или `blake3:<hex>`. Ошибки — как у `verify/5`.
+  """
+  def verify_exchange(token, namespace, now \\ System.system_time(:second))
+
+  def verify_exchange(token, namespace, now) when is_binary(token) do
+    with {:ok, claims} <- signed(token, "JWT"),
+         :ok <- check_time(claims, now) do
+      action = claims["action"]
+
+      if action in ["cas:download", "cas:swarm"] and claims["namespace"] == namespace and
+           (claims["resource"] == "*" or file_resource?(claims["resource"])),
+         do: {:ok, claims},
+         else: {:error, :forbidden}
+    end
+  end
+
+  def verify_exchange(_token, _namespace, _now), do: {:error, :invalid}
+
+  defp file_resource?("blake3:" <> hex),
+    do: match?({:ok, <<_::256>>}, Base.decode16(hex, case: :lower))
+
+  defp file_resource?(_), do: false
 
   @doc """
   Проверить паспорт на действие с узлом целиком (Р299): `node:stats` или `node:settings`, без
@@ -132,7 +158,11 @@ defmodule Kitsunebi.Passport do
 
   defp check_time(_, _), do: {:error, :invalid}
 
-  defp check_scope(claims, action, namespace, hash) do
+  @doc """
+  Разрешают ли поля паспорта (или ключа узла, `Kitsunebi.NodeKey`) действие `action` над неймспейсом
+  `namespace` и файлом `hash`: `{:ok, claims}` или `{:error, :forbidden}`.
+  """
+  def scope(claims, action, namespace, hash) do
     if granted?(claims["action"], action) and claims["namespace"] == namespace and
          resource?(claims["resource"], action, hash) do
       {:ok, claims}
