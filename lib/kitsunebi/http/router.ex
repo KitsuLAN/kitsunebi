@@ -56,6 +56,7 @@ defmodule Kitsunebi.HTTP.Router do
 
   alias Kitsunebi.{
     Bencode,
+    Images,
     Index,
     Ingest,
     Mime,
@@ -460,32 +461,44 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  # Неподвижный первый кадр анимации (Р292) — по `?still=1`: клиент не хочет движения. У неподвижной
-  # картинки его нет — дальше решает подсказка размера.
+  # Неподвижный первый кадр анимации (Р292) — по `?still=1`: клиент не хочет движения. Ступень — по
+  # подсказке размера; ни одна не покрывает рамку или подсказки нет — самая большая. У неподвижной
+  # картинки кадра нет — дальше решает подсказка размера.
   defp still_for(conn, ns, info) do
     conn = fetch_query_params(conn)
 
     with "1" <- conn.query_params["still"],
-         %{"still" => still_hex} <- info.meta,
-         {:ok, still} <- parse_hash(still_hex),
-         {:ok, still_info} <- Store.stat(ns, still) do
-      {still, still_hex, still_info}
+         [_ | _] = steps <- Images.steps(info.meta, "still") do
+      hint = hint(conn)
+      stored_step(ns, Enum.find(steps, &covers?(hint, &1)) || List.last(steps))
     else
       _ -> nil
     end
   end
 
-  # Копия по подсказке размера: она есть и покрывает рамку по каждой заданной стороне. Без подсказки
-  # — оригинал: просмотр и скачивание берут его.
+  # Копия по подсказке размера: самая маленькая ступень, что покрывает рамку (Р367 KitsuLAN). Без
+  # подсказки или крупнее всех ступеней — оригинал: просмотр и скачивание берут его.
   defp preview_for(conn, ns, info) do
-    conn = fetch_query_params(conn)
+    hint = conn |> fetch_query_params() |> hint()
 
-    with %{"preview" => preview_hex, "preview_width" => pw, "preview_height" => ph} <- info.meta,
-         {w, h} when w != nil or h != nil <- {dimension(conn, "width"), dimension(conn, "height")},
-         true <- (w == nil or w <= pw) and (h == nil or h <= ph),
-         {:ok, preview} <- parse_hash(preview_hex),
-         {:ok, preview_info} <- Store.stat(ns, preview) do
-      {preview, preview_hex, preview_info}
+    case Enum.find(Images.steps(info.meta, "preview"), &covers?(hint, &1)) do
+      nil -> nil
+      step -> stored_step(ns, step)
+    end
+  end
+
+  defp hint(conn), do: {dimension(conn, "width"), dimension(conn, "height")}
+
+  # Ступень покрывает подсказку по каждой заданной стороне; без подсказки — не покрывает.
+  defp covers?({nil, nil}, _step), do: false
+
+  defp covers?({w, h}, {_hex, width, height}),
+    do: (w == nil or w <= width) and (h == nil or h <= height)
+
+  defp stored_step(ns, {hex, _width, _height}) do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, info} <- Store.stat(ns, hash) do
+      {hash, hex, info}
     else
       _ -> nil
     end

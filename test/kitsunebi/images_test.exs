@@ -4,7 +4,7 @@ defmodule Kitsunebi.ImagesTest do
   import Plug.Test
   import Plug.Conn
 
-  alias Kitsunebi.{Index, Passport, Store}
+  alias Kitsunebi.{Images, Index, Passport, Store}
   alias Kitsunebi.HTTP.Router
   alias Vix.Vips.{Image, Operation}
 
@@ -46,11 +46,17 @@ defmodule Kitsunebi.ImagesTest do
     Jason.decode!(conn.resp_body)
   end
 
-  test "an uploaded picture gets its size, a ThumbHash and a WebP preview", ctx do
+  test "an uploaded picture gets its size, a ThumbHash and WebP previews of three steps", ctx do
     %{"mime" => "image/png", "meta" => meta} = put(ctx, picture(".png"))
 
     assert %{"width" => 1200, "height" => 800, "preview_width" => 800, "preview_height" => 533} =
              meta
+
+    assert %{"preview_256_width" => 256, "preview_256_height" => 171} = meta
+    assert %{"preview_128_width" => 128, "preview_128_height" => 85} = meta
+
+    assert [meta["preview"], meta["preview_256"], meta["preview_128"]] |> Enum.uniq() |> length() ==
+             3
 
     assert byte_size(Base.decode64!(meta["thumbhash"])) in 10..40
 
@@ -68,9 +74,9 @@ defmodule Kitsunebi.ImagesTest do
     assert {Image.width(preview), Image.height(preview)} == {800, 533}
   end
 
-  test "a size hint the preview covers gets the preview, a larger one or none the original",
+  test "a size hint gets the smallest preview that covers it, a larger one or none the original",
        ctx do
-    %{"blake3" => hex, "meta" => %{"preview" => preview_hex}} = put(ctx, picture(".png"))
+    %{"blake3" => hex, "meta" => meta} = put(ctx, picture(".png"))
     download = ctx.token.(%{"action" => "cas:download", "resource" => "blake3:" <> hex})
 
     get = fn query ->
@@ -82,8 +88,20 @@ defmodule Kitsunebi.ImagesTest do
 
     covered = get.("&width=640&height=427&format=webp")
     assert get_resp_header(covered, "content-type") == ["image/webp"]
-    assert get_resp_header(covered, "etag") == [~s("#{preview_hex}")]
+    assert get_resp_header(covered, "etag") == [~s("#{meta["preview"]}")]
     assert get.("&width=800").resp_body == covered.resp_body
+
+    # Аватар 128×128 у картинки 3:2: ступень 128 (128×85) не покрывает высоту — берётся 256.
+    for {query, key} <- [
+          {"&width=128", "preview_128"},
+          {"&width=128&height=85", "preview_128"},
+          {"&width=128&height=128", "preview_256"},
+          {"&height=171", "preview_256"},
+          {"&width=257", "preview"},
+          {"&width=320&height=320", "preview"}
+        ] do
+      assert get_resp_header(get.(query), "etag") == [~s("#{meta[key]}")], query
+    end
 
     for query <- ["", "&width=1024&height=683", "&height=600", "&width=0", "&width=abc"] do
       conn = get.(query)
@@ -113,24 +131,33 @@ defmodule Kitsunebi.ImagesTest do
 
     assert %{"width" => 800, "height" => 1200, "preview_width" => 533, "preview_height" => 800} =
              meta
+
+    assert {meta["preview_128_width"], meta["preview_128_height"]} == {85, 128}
   end
 
-  test "a small picture is not enlarged; JPEG works too", ctx do
+  test "a small picture is not enlarged, its steps are one file referenced once; JPEG works too",
+       ctx do
     {:ok, small} = Operation.black(120, 90)
     {:ok, data} = Image.write_to_buffer(small, ".jpg")
-    %{"mime" => "image/jpeg", "meta" => meta} = put(ctx, data)
+    %{"mime" => "image/jpeg", "blake3" => hex, "meta" => meta} = put(ctx, data)
     assert {meta["preview_width"], meta["preview_height"]} == {120, 90}
+    assert {meta["preview_128_width"], meta["preview_128_height"]} == {120, 90}
+    assert meta["preview_128"] == meta["preview"] and meta["preview_256"] == meta["preview"]
+
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+    {:ok, _} = Store.ref(ns, Base.decode16!(hex, case: :lower))
+    assert {:ok, %{refs: 1}} = Store.stat(ns, Base.decode16!(meta["preview"], case: :lower))
   end
 
-  # Три разных кадра 64×48: одинаковые GIF склеивает в один.
-  defp animation do
-    {:ok, xyz} = Operation.xyz(64, 3 * 48)
+  # Три разных кадра: одинаковые GIF склеивает в один.
+  defp animation(width \\ 64, height \\ 48) do
+    {:ok, xyz} = Operation.xyz(width, 3 * height)
     {:ok, frames} = Operation.extract_band(xyz, 1)
     {:ok, frames} = Operation.cast(frames, :VIPS_FORMAT_UCHAR)
 
     {:ok, frames} =
       Image.mutate(frames, fn mut ->
-        :ok = Vix.Vips.MutableImage.set(mut, "page-height", :gint, 48)
+        :ok = Vix.Vips.MutableImage.set(mut, "page-height", :gint, height)
       end)
 
     {:ok, gif} = Image.write_to_buffer(frames, ".gif")
@@ -163,6 +190,25 @@ defmodule Kitsunebi.ImagesTest do
     end
   end
 
+  test "still=1 gets the smallest still frame that covers the hint, else the largest", ctx do
+    %{"blake3" => hex, "meta" => meta} = put(ctx, animation(400, 300))
+    assert %{"still_width" => 400, "still_height" => 300} = meta
+    assert %{"still_256_width" => 256, "still_256_height" => 192} = meta
+    assert %{"still_128_width" => 128, "still_128_height" => 96} = meta
+    download = ctx.token.(%{"action" => "cas:download", "resource" => "blake3:" <> hex})
+
+    for {query, key} <- [
+          {"&width=128&height=96", "still_128"},
+          {"&width=128&height=128", "still_256"},
+          {"", "still"},
+          {"&width=1000", "still"}
+        ] do
+      path = "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{download}&still=1" <> query
+      conn = Router.call(conn(:get, path), Router.init([]))
+      assert get_resp_header(conn, "etag") == [~s("#{meta[key]}")], query
+    end
+  end
+
   test "still=1 on a picture without animation is ignored", ctx do
     %{"blake3" => hex, "meta" => meta} = put(ctx, picture(".png"))
     refute Map.has_key?(meta, "still")
@@ -191,22 +237,74 @@ defmodule Kitsunebi.ImagesTest do
     assert %{"mime" => "image/png", "meta" => %{}} = put(ctx, data)
   end
 
-  test "the preview lives as long as the picture is referenced", ctx do
-    %{"blake3" => hex, "meta" => %{"preview" => preview_hex}} = put(ctx, picture(".png"))
+  test "the previews of every step live as long as the picture is referenced", ctx do
+    %{"blake3" => hex, "meta" => meta} = put(ctx, picture(".png"))
     ns = Index.ns_key(ctx.issuer, ctx.ns)
+    hash = Base.decode16!(hex, case: :lower)
 
-    {hash, preview} =
-      {Base.decode16!(hex, case: :lower), Base.decode16!(preview_hex, case: :lower)}
+    previews =
+      for key <- ["preview", "preview_256", "preview_128"],
+          do: Base.decode16!(meta[key], case: :lower)
 
     {:ok, _} = Store.ref(ns, hash)
-    assert {:ok, %{refs: 1}} = Store.stat(ns, preview)
+    for preview <- previews, do: assert({:ok, %{refs: 1}} = Store.stat(ns, preview))
     Store.collect(-1)
-    assert {:ok, _} = Store.stat(ns, preview)
+    for preview <- previews, do: assert({:ok, _} = Store.stat(ns, preview))
 
     {:ok, _} = Store.unref(ns, hash)
-    assert {:ok, %{refs: 0}} = Store.stat(ns, preview)
+    for preview <- previews, do: assert({:ok, %{refs: 0}} = Store.stat(ns, preview))
     Store.collect(-1)
     assert :not_found = Store.stat(ns, hash)
-    assert :not_found = Store.stat(ns, preview)
+    for preview <- previews, do: assert(:not_found = Store.stat(ns, preview))
+  end
+
+  test "pictures processed before the small steps get them, referenced as the original is", ctx do
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+    small = ["preview_256", "preview_128", "still_256", "still_128"]
+
+    # Как до ступеней: только `preview` и `still`; на картинку уже две ссылки.
+    uploaded =
+      for data <- [picture(".png"), animation(400, 300)] do
+        %{"blake3" => hex, "meta" => meta} = put(ctx, data)
+        hash = Base.decode16!(hex, case: :lower)
+
+        :ok =
+          Store.put_meta(
+            ns,
+            hash,
+            Map.drop(meta, Enum.flat_map(small, &[&1, &1 <> "_width", &1 <> "_height"]))
+          )
+
+        {hash, meta}
+      end
+
+    [{picture, _}, {animation, _}] = uploaded
+    {:ok, _} = Store.ref(ns, picture)
+    {:ok, _} = Store.ref(ns, picture)
+
+    assert %{added: added, failed: 0} = Images.add_steps()
+    assert added >= 2
+    assert %{added: 0} = Images.add_steps()
+
+    for {hash, before} <- uploaded do
+      {:ok, %{meta: meta}} = Store.stat(ns, hash)
+      assert Map.take(meta, Map.keys(before)) == before
+    end
+
+    copy = fn hash, key ->
+      {:ok, %{meta: meta}} = Store.stat(ns, hash)
+      Base.decode16!(meta[key], case: :lower)
+    end
+
+    {picture_128, animation_128} = {copy.(picture, "preview_128"), copy.(animation, "still_128")}
+    assert {:ok, %{refs: 2}} = Store.stat(ns, picture_128)
+    assert {:ok, %{refs: 0}} = Store.stat(ns, animation_128)
+
+    {:ok, _} = Store.unref(ns, picture)
+    assert {:ok, %{refs: 1}} = Store.stat(ns, picture_128)
+    {:ok, _} = Store.unref(ns, picture)
+    Store.collect(-1)
+    assert :not_found = Store.stat(ns, picture_128)
+    assert :not_found = Store.stat(ns, animation_128)
   end
 end
