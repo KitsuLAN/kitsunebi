@@ -469,34 +469,45 @@ defmodule Kitsunebi.Store do
     |> span(first, last)
   end
 
-  @doc "Ядро сослалось на файл (сообщение отправлено). Возвращает сведения о нём."
+  @doc """
+  Ядро сослалось на файл (сообщение отправлено). Ссылка — и на его производные файлы, той же
+  транзакцией: сведения о файле меж ними не поменяются (`merge_meta/3`). Возвращает сведения о
+  файле.
+  """
   def ref(ns, hash) do
     Index.transaction(fn q ->
-      q.("UPDATE objects SET refs = refs + 1, released_at = NULL WHERE ns = ?1 AND hash = ?2", [
-        ns,
-        {:blob, hash}
-      ])
+      for target <- [hash | derived(q, ns, hash)] do
+        q.("UPDATE objects SET refs = refs + 1, released_at = NULL WHERE ns = ?1 AND hash = ?2", [
+          ns,
+          {:blob, target}
+        ])
+      end
     end)
 
-    with_derived(ns, hash, &ref/2)
+    stat(ns, hash)
   end
 
-  @doc "Ядро сняло ссылку (сообщение удалено). Последняя снята — файл ждёт сборщика."
+  @doc """
+  Ядро сняло ссылку (сообщение удалено) — с файла и его производных. Последняя снята — файл ждёт
+  сборщика.
+  """
   def unref(ns, hash) do
     now = System.system_time(:second)
 
     Index.transaction(fn q ->
-      q.(
-        """
-        UPDATE objects SET refs = MAX(refs - 1, 0),
-          released_at = CASE WHEN refs <= 1 THEN ?3 ELSE released_at END
-        WHERE ns = ?1 AND hash = ?2
-        """,
-        [ns, {:blob, hash}, now]
-      )
+      for target <- [hash | derived(q, ns, hash)] do
+        q.(
+          """
+          UPDATE objects SET refs = MAX(refs - 1, 0),
+            released_at = CASE WHEN refs <= 1 THEN ?3 ELSE released_at END
+          WHERE ns = ?1 AND hash = ?2
+          """,
+          [ns, {:blob, target}, now]
+        )
+      end
     end)
 
-    with_derived(ns, hash, &unref/2)
+    stat(ns, hash)
   end
 
   @doc """
@@ -749,23 +760,21 @@ defmodule Kitsunebi.Store do
     end
   end
 
-  defp with_derived(ns, hash, fun) do
-    case stat(ns, hash) do
-      {:ok, %{meta: meta}} = info ->
-        for copy <- derived(meta), do: fun.(ns, copy)
-        info
-
-      other ->
-        other
+  defp derived(q, ns, hash) do
+    case q.("SELECT meta FROM objects WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}]) do
+      [[meta]] -> meta |> decode_meta() |> derived()
+      [] -> []
     end
   end
 
-  # Производные файлы картинки: уменьшенная копия и неподвижный кадр анимации (Р292).
+  # Производные файлы картинки: уменьшенные копии и неподвижные кадры анимации (Р292) всех ступеней.
+  # Ступени маленькой картинки совпадают — файл один, и ссылка на него одна.
   defp derived(meta) do
-    for key <- ["preview", "still"],
+    for key <- Kitsunebi.Images.derived_keys(),
         hex = meta[key],
         is_binary(hex),
         {:ok, copy} = Base.decode16(hex, case: :lower),
+        uniq: true,
         do: copy
   end
 
@@ -780,7 +789,7 @@ defmodule Kitsunebi.Store do
     :ok
   end
 
-  @doc "Сохранить сведения о файле (размеры картинки, заглушку, превью)."
+  @doc "Заменить сведения о файле (видео, чужой торрент); картинка дописывает свои `merge_meta/3`."
   def put_meta(ns, hash, meta) do
     Index.query("UPDATE objects SET meta = ?3 WHERE ns = ?1 AND hash = ?2", [
       ns,
@@ -789,6 +798,39 @@ defmodule Kitsunebi.Store do
     ])
 
     :ok
+  end
+
+  @doc """
+  Дописать сведения о файле: ключи `added` — поверх прежних. Производные файлы, которые появились в
+  сведениях (`Kitsunebi.Images`), получают столько ссылок, сколько у файла, — той же транзакцией,
+  что и `ref/2`: ссылки на копии и дальше идут вместе с оригиналом. `:ok`; файла нет — `:not_found`.
+  """
+  def merge_meta(ns, hash, added) do
+    Index.transaction(fn q ->
+      case q.("SELECT refs, meta FROM objects WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}]) do
+        [[refs, json]] ->
+          meta = decode_meta(json)
+          merged = Map.merge(meta, added)
+
+          q.("UPDATE objects SET meta = ?3 WHERE ns = ?1 AND hash = ?2", [
+            ns,
+            {:blob, hash},
+            Jason.encode!(merged)
+          ])
+
+          for copy <- derived(merged) -- derived(meta), refs > 0 do
+            q.(
+              "UPDATE objects SET refs = refs + ?3, released_at = NULL WHERE ns = ?1 AND hash = ?2",
+              [ns, {:blob, copy}, refs]
+            )
+          end
+
+          :ok
+
+        [] ->
+          :not_found
+      end
+    end)
   end
 
   @doc """
