@@ -5,6 +5,11 @@
 use rustler::{Binary, Env, NewBinary, ResourceArc};
 use std::sync::Mutex;
 
+#[rustler::nif]
+fn core_version() -> &'static str {
+    kitsunebi_core::VERSION
+}
+
 mod page;
 mod torrent;
 
