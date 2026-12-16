@@ -5,6 +5,8 @@ defmodule Kitsunebi.Native do
   проверяемой раздачи (Р301). Остальное — на BEAM.
   """
 
+  def core_version, do: :erlang.nif_error(:nif_not_loaded)
+
   use Rustler, otp_app: :kitsunebi, crate: "kitsunebi_nif"
 
   @doc "Потоковый BLAKE3: новый хешер."

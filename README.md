@@ -203,3 +203,17 @@ mix test
 AGPL-3.0-or-later. Часть идей и кода взята из прототипа Ambershard того же автора. Список запрещённых
 адресов исходящих запросов — по Chatto (`cli/internal/ssrf`, Apache-2.0) и Fluxer
 (`fluxer_common/src/public_ip.rs`, AGPL-3.0).
+
+## Версионирование
+
+Источник версии узла — `version` в `mix.exs`. Изменения релиза перечислены
+в [CHANGELOG.md](CHANGELOG.md). Перед тегом `v<версия>` выполнить `mix test`
+и `cargo test --locked --manifest-path native/kitsunebi_nif/Cargo.toml`.
+Публиковать после библиотеки, затем закрепить SHA узла в KitsuLAN.
+
+Для образа из чистой полной копии использовать
+`docker build --build-arg KITSUNEBI_COMMIT="$(git rev-parse --short=12 HEAD)" --build-arg KITSUNEBI_BUILD_NUMBER="$(git rev-list --count HEAD)" -t "kitsunebi:$(git describe --exact-match --tags)" .`.
+При сборке через KitsuLAN эти значения передаёт deploy/build.sh.
+В статистике version содержит исходный SemVer, display_version добавляет
+порядковый номер коммита и короткий SHA. Без истории номер обозначен
+`????`. Поле core_version берётся из фактически загруженной библиотеки.

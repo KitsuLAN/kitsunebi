@@ -29,6 +29,7 @@ RUN mix deps.compile
 COPY native native
 COPY lib lib
 # Версия сборки для статистики узла (Р299): коммит и время коммита передаёт deploy/build.sh KitsuLAN.
+ARG KITSUNEBI_BUILD_NUMBER
 ARG KITSUNEBI_COMMIT=unknown
 ARG KITSUNEBI_COMMIT_TIME=unknown
 ARG KITSUNEBI_DIRTY=false

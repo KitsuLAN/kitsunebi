@@ -23,6 +23,7 @@ defmodule Kitsunebi.BuildInfo do
 
         commit ->
           %{
+            build_number: System.get_env("KITSUNEBI_BUILD_NUMBER"),
             commit: commit,
             commit_time: System.get_env("KITSUNEBI_COMMIT_TIME", "unknown"),
             dirty: System.get_env("KITSUNEBI_DIRTY") == "true"
@@ -33,10 +34,22 @@ defmodule Kitsunebi.BuildInfo do
     defp from_git do
       with {commit, 0} <- git(["rev-parse", "--short=12", "HEAD"]),
            {commit_time, 0} <- git(["show", "-s", "--format=%cI", "HEAD"]),
-           {status, 0} <- git(["status", "--porcelain"]) do
-        %{commit: String.trim(commit), commit_time: String.trim(commit_time), dirty: status != ""}
+           {status, 0} <- git(["status", "--porcelain", "--untracked-files=no"]) do
+        number =
+          case {git(["rev-parse", "--is-shallow-repository"]),
+                git(["rev-list", "--count", "HEAD"])} do
+            {{"false\n", 0}, {count, 0}} -> String.trim(count)
+            _ -> nil
+          end
+
+        %{
+          build_number: number,
+          commit: String.trim(commit),
+          commit_time: String.trim(commit_time),
+          dirty: status != ""
+        }
       else
-        _ -> %{commit: "unknown", commit_time: "unknown", dirty: false}
+        _ -> %{build_number: nil, commit: "unknown", commit_time: "unknown", dirty: false}
       end
     end
 
@@ -54,5 +67,26 @@ defmodule Kitsunebi.BuildInfo do
   def __mix_recompile__?, do: Git.describe() != @git
 
   @doc "Версия, коммит, время коммита, незакоммиченные правки, время сборки."
-  def info, do: Map.merge(@git, %{version: @version, built_at: @built_at})
+  def info do
+    version = Version.parse!(@version)
+
+    suffix =
+      case version.pre do
+        [] -> ""
+        [stage, n] -> " · #{String.capitalize(stage)} #{n}"
+        parts -> " · #{Enum.join(parts, ".")}"
+      end
+
+    number = String.pad_leading(@git.build_number || "????", 4, "0")
+
+    label =
+      "#{version.major}.#{version.minor}.#{version.patch}.#{number}#{suffix} · #{String.slice(@git.commit, 0, 8)}"
+
+    Map.merge(@git, %{
+      version: @version,
+      display_version: label,
+      built_at: @built_at,
+      core_version: Kitsunebi.Native.core_version()
+    })
+  end
 end
