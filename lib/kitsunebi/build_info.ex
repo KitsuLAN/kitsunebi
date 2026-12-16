@@ -4,7 +4,8 @@ defmodule Kitsunebi.BuildInfo do
   Какая это сборка (Р299): версия, коммит, время коммита, были ли незакоммиченные правки и когда
   собрано — для статистики узла в панели администратора KitsuLAN.
 
-  Значения фиксируются при компиляции. В Docker их передают аргументы сборки (`KITSUNEBI_COMMIT`,
+  Значения фиксируются при компиляции. В Docker их передают аргументы сборки (`KITSUNEBI_BUILD_NUMBER`,
+  `KITSUNEBI_COMMIT`,
   `KITSUNEBI_COMMIT_TIME`, `KITSUNEBI_DIRTY` — их считает `deploy/build.sh` KitsuLAN); без них модуль
   спрашивает git, а без git пишет `unknown`. При разработке модуль пересобирается, когда меняется
   коммит или набор незакоммиченных правок.
@@ -30,6 +31,9 @@ defmodule Kitsunebi.BuildInfo do
           }
       end
     end
+
+    def format_number(number) when number in [nil, ""], do: "????"
+    def format_number(number), do: String.pad_leading(number, 4, "0")
 
     defp from_git do
       with {commit, 0} <- git(["rev-parse", "--short=12", "HEAD"]),
@@ -77,7 +81,7 @@ defmodule Kitsunebi.BuildInfo do
         parts -> " · #{Enum.join(parts, ".")}"
       end
 
-    number = String.pad_leading(@git.build_number || "????", 4, "0")
+    number = Git.format_number(@git.build_number)
 
     label =
       "#{version.major}.#{version.minor}.#{version.patch}.#{number}#{suffix} · #{String.slice(@git.commit, 0, 8)}"
