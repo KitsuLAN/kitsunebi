@@ -65,7 +65,7 @@ defmodule Kitsunebi.NodeTest do
     assert %{"commit" => _, "built_at" => _, "core_version" => "0.3.0"} = stats["version"]
     assert stats["version"]["version"] == Mix.Project.config()[:version]
     assert stats["version"]["display_version"] =~ "0.5.0."
-    assert stats["version"]["display_version"] =~ " · Alpha 1 · "
+    assert stats["version"]["display_version"] =~ " · Alpha 2 · "
 
     assert %{"trusted_issuers" => 1, "peer" => false, "cors_origins" => _, "public_url" => _} =
              stats["config"]
