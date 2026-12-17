@@ -26,6 +26,7 @@ import random
 import re
 import secrets
 import shutil
+import signal
 import tempfile
 import threading
 import time
@@ -214,12 +215,12 @@ def probe(body):
             probe_session.remove_torrent(handle, lt.session.delete_files)
 
 
-def drain_alerts():
-    while True:
+def drain_alerts(done):
+    while not done.is_set():
         for alert in session.pop_alerts():
             if alert.category() & lt.alert.category_t.error_notification:
                 print("peer:", type(alert).__name__, alert.message(), flush=True)
-        time.sleep(1)
+        done.wait(1)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -285,9 +286,32 @@ class Handler(BaseHTTPRequestHandler):
         self.json(404, {"error": "not_found"})
 
 
-if __name__ == "__main__":
+def main():
+    stopping = False
+
+    # Python здесь PID 1. В обработчике только ставим флаг, без блокировок
+    # и без shutdown(), который ждёт выхода из цикла в том же потоке.
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     os.makedirs(DIR, exist_ok=True)
-    threading.Thread(target=drain_alerts, daemon=True).start()
     host, port = API.rsplit(":", 1)
-    print("peer: libtorrent", lt.__version__, "— пир на", LISTEN, ", API на", API, flush=True)
-    ThreadingHTTPServer((host, int(port)), Handler).serve_forever()
+    done = threading.Event()
+    alerts = threading.Thread(target=drain_alerts, args=(done,), daemon=True)
+    with ThreadingHTTPServer((host, int(port)), Handler) as server:
+        server.timeout = 0.25
+        alerts.start()
+        print("peer: libtorrent", lt.__version__, "— пир на", LISTEN, ", API на", API, flush=True)
+        try:
+            while not stopping:
+                server.handle_request()
+        finally:
+            done.set()
+            alerts.join()
+
+
+if __name__ == "__main__":
+    main()
