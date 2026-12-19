@@ -58,6 +58,7 @@ defmodule Kitsunebi.HTTP.Router do
     Bencode,
     Images,
     Index,
+    ReadPool,
     Ingest,
     Mime,
     NodeKey,
@@ -135,12 +136,11 @@ defmodule Kitsunebi.HTTP.Router do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorize(conn, "cas:upload", ns, nil) do
       # Без копии на узле (Ш6г) — «нет»: файл загрузят заново, копия вернётся.
-      status =
-        if match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(claims["iss"], ns), hash)),
-          do: 204,
-          else: 404
-
-      send_resp(conn, status, "")
+      case ReadPool.read(fn q -> Store.stat(Index.ns_key(claims["iss"], ns), hash, q) end) do
+        {:ok, %{on_node: true}} -> send_resp(conn, 204, "")
+        :reader_unavailable -> send_resp(conn, 503, "")
+        _ -> send_resp(conn, 404, "")
+      end
     else
       _ -> serve(conn, ns, hex)
     end
@@ -446,65 +446,110 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  defp serve(conn, ns, hex) do
+  defp serve(conn, ns, hex, authorized \\ :download) do
     case parse_hash(hex) do
-      {:ok, hash} -> serve(conn, ns, hex, authorize(conn, "cas:download", ns, hash))
-      :bad_hash -> send_resp(conn, 404, "")
+      {:ok, hash} ->
+        conn = fetch_query_params(conn)
+
+        plan =
+          ReadPool.read(fn q ->
+            grant =
+              if authorized == :download,
+                do: authorize(conn, "cas:download", ns, hash, q),
+                else: authorized
+
+            with {:ok, claims} <- grant do
+              plan_object(conn, Index.ns_key(claims["iss"], ns), hash, hex, claims, q)
+            end
+          end)
+
+        serve_plan(conn, hash, plan)
+
+      :bad_hash ->
+        send_resp(conn, 404, "")
     end
   end
 
-  defp serve(conn, ns, hex, authorized) do
-    with {:ok, hash} <- parse_hash(hex),
-         {:ok, claims} <- authorized do
-      serve_object(private_cache(conn, claims), Index.ns_key(claims["iss"], ns), hash, hex)
-    else
-      :bad_hash -> send_resp(conn, 404, "")
-      {:error, reason} -> deny(conn, reason)
-    end
-  end
-
-  # Без паспорта (Р307): неймспейс — любой публичный, где есть файл; кешировать можно всем.
   defp serve_public(conn, hex) do
-    with {:ok, hash} <- parse_hash(hex),
-         {:ok, ns_key} <- Store.public_ns(hash) do
-      conn |> assign(:public, true) |> serve_object(ns_key, hash, hex)
-    else
-      _ -> conn |> secure_headers() |> send_resp(404, "")
-    end
-  end
+    case parse_hash(hex) do
+      {:ok, hash} ->
+        conn = conn |> assign(:public, true) |> fetch_query_params()
 
-  defp serve_object(conn, ns_key, hash, hex) do
-    case Store.stat(ns_key, hash) do
-      # Копию узел отпустил (Ш6г): собрать её из роя (Ш6д, Р233).
-      {:ok, %{on_node: false} = info} ->
-        from_swarm(conn, hash, info)
+        plan =
+          ReadPool.read(fn q ->
+            with {:ok, ns} <- Store.public_ns(hash, q) do
+              plan_object(conn, ns, hash, hex, %{}, q)
+            end
+          end)
 
-      {:ok, info} ->
-        keep_downloaded(hash, info)
+        serve_plan(conn, hash, plan)
 
-        case still_for(conn, ns_key, info) || preview_for(conn, ns_key, info) do
-          {preview, preview_hex, preview_info} ->
-            send_file_range(conn, ns_key, preview, preview_hex, preview_info)
-
-          nil ->
-            send_file_range(conn, ns_key, hash, hex, info)
-        end
-
-      :not_found ->
+      :bad_hash ->
         conn |> secure_headers() |> send_resp(404, "")
     end
+  end
+
+  defp plan_object(conn, ns, hash, hex, claims, q) do
+    case Store.stat(ns, hash, q) do
+      {:ok, %{on_node: false} = info} ->
+        {:swarm, claims, info}
+
+      {:ok, info} ->
+        {target, tag, file} =
+          still_for(conn, ns, info, q) || preview_for(conn, ns, info, q) || {hash, hex, info}
+
+        etag = ~s("#{tag}")
+
+        selection =
+          if etag in get_req_header(conn, "if-none-match"),
+            do: :cached,
+            else: range(get_req_header(conn, "range"), file.size)
+
+        body =
+          cond do
+            conn.method == "HEAD" or file.size == 0 ->
+              nil
+
+            selection == :all ->
+              Store.stream(ns, target, 0, file.size - 1, q)
+
+            is_tuple(selection) ->
+              {first, last} = selection
+              Store.stream(ns, target, first, last, q)
+
+            true ->
+              nil
+          end
+
+        {:file, claims, info, file, etag, selection, body}
+
+      :not_found ->
+        :not_found
+    end
+  end
+
+  defp serve_plan(conn, _, :not_found), do: conn |> secure_headers() |> send_resp(404, "")
+  defp serve_plan(conn, _, :reader_unavailable), do: send_resp(conn, 503, "")
+  defp serve_plan(conn, _, {:error, reason}), do: deny(conn, reason)
+
+  defp serve_plan(conn, hash, {:swarm, claims, info}),
+    do: from_swarm(private_cache(conn, claims), hash, info)
+
+  defp serve_plan(conn, hash, {:file, claims, original, file, etag, selection, body}) do
+    keep_downloaded(hash, original)
+    send_file_range(private_cache(conn, claims), file, etag, selection, body)
   end
 
   # Неподвижный первый кадр анимации (Р292) — по `?still=1`: клиент не хочет движения. Ступень — по
   # подсказке размера; ни одна не покрывает рамку или подсказки нет — самая большая. У неподвижной
   # картинки кадра нет — дальше решает подсказка размера.
-  defp still_for(conn, ns, info) do
+  defp still_for(conn, ns, info, q) do
     conn = fetch_query_params(conn)
 
     with "1" <- conn.query_params["still"],
          [_ | _] = steps <- Images.steps(info.meta, "still") do
       hint = hint(conn)
-      stored_step(ns, Enum.find(steps, &covers?(hint, &1)) || List.last(steps))
+      stored_step(q, ns, Enum.find(steps, &covers?(hint, &1)) || List.last(steps))
     else
       _ -> nil
     end
@@ -512,12 +557,12 @@ defmodule Kitsunebi.HTTP.Router do
 
   # Копия по подсказке размера: самая маленькая ступень, что покрывает рамку (Р367 KitsuLAN). Без
   # подсказки или крупнее всех ступеней — оригинал: просмотр и скачивание берут его.
-  defp preview_for(conn, ns, info) do
+  defp preview_for(conn, ns, info, q) do
     hint = conn |> fetch_query_params() |> hint()
 
     case Enum.find(Images.steps(info.meta, "preview"), &covers?(hint, &1)) do
       nil -> nil
-      step -> stored_step(ns, step)
+      step -> stored_step(q, ns, step)
     end
   end
 
@@ -529,9 +574,9 @@ defmodule Kitsunebi.HTTP.Router do
   defp covers?({w, h}, {_hex, width, height}),
     do: (w == nil or w <= width) and (h == nil or h <= height)
 
-  defp stored_step(ns, {hex, _width, _height}) do
+  defp stored_step(q, ns, {hex, _width, _height}) do
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, info} <- Store.stat(ns, hash) do
+         {:ok, info} <- Store.stat(ns, hash, q) do
       {hash, hex, info}
     else
       _ -> nil
@@ -629,9 +674,7 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  defp send_file_range(conn, ns, hash, hex, info) do
-    etag = ~s("#{hex}")
-
+  defp send_file_range(conn, info, etag, selection, body) do
     conn =
       conn
       |> secure_headers()
@@ -644,38 +687,35 @@ defmodule Kitsunebi.HTTP.Router do
         if(Mime.inline?(info.mime), do: "inline", else: "attachment")
       )
 
-    cond do
-      etag in get_req_header(conn, "if-none-match") ->
+    case selection do
+      :cached ->
         send_resp(conn, 304, "")
 
-      true ->
-        case range(get_req_header(conn, "range"), info.size) do
-          :all ->
-            stream_body(conn, 200, ns, hash, 0, info.size - 1, info.size)
+      :all ->
+        stream_body(conn, 200, body, info.size)
 
-          {first, last} ->
-            conn
-            |> put_resp_header("content-range", "bytes #{first}-#{last}/#{info.size}")
-            |> stream_body(206, ns, hash, first, last, info.size)
+      {first, last} ->
+        conn
+        |> put_resp_header("content-range", "bytes #{first}-#{last}/#{info.size}")
+        |> stream_body(206, body, last - first + 1)
 
-          :unsatisfiable ->
-            conn |> put_resp_header("content-range", "bytes */#{info.size}") |> send_resp(416, "")
-        end
+      :unsatisfiable ->
+        conn |> put_resp_header("content-range", "bytes */#{info.size}") |> send_resp(416, "")
     end
   end
 
-  defp stream_body(conn, status, _ns, _hash, _first, _last, 0),
+  defp stream_body(conn, status, _, 0),
     do: conn |> put_resp_header("content-length", "0") |> send_resp(status, "")
 
-  defp stream_body(conn, status, ns, hash, first, last, _size) do
-    conn = put_resp_header(conn, "content-length", Integer.to_string(last - first + 1))
+  defp stream_body(conn, status, body, size) do
+    conn = put_resp_header(conn, "content-length", Integer.to_string(size))
 
     if conn.method == "HEAD" do
       send_resp(conn, status, "")
     else
       conn = send_chunked(conn, status)
 
-      Enum.reduce_while(Store.stream(ns, hash, first, last), conn, fn data, conn ->
+      Enum.reduce_while(body, conn, fn data, conn ->
         case send_part(conn, data) do
           {:ok, conn} -> {:cont, conn}
           {:error, _closed} -> {:halt, conn}
@@ -793,14 +833,14 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  defp authorize(conn, action, ns, hash) do
+  defp authorize(conn, action, ns, hash, q \\ &Index.query/2) do
     case credential(conn) do
       nil ->
         {:error, :invalid}
 
       token ->
         if action == "cas:download" and token == header_passport(conn) and not NodeKey.key?(token),
-          do: Passport.download_header(token, ns, hash),
+          do: Passport.download_header(token, ns, hash, q),
           else: check(token, action, ns, hash)
     end
   end

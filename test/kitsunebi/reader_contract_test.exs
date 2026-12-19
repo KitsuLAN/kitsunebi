@@ -72,6 +72,58 @@ defmodule Kitsunebi.ReaderContractTest do
     )
   end
 
+  test "HTTP sees the last committed permissions without waiting for the writer", %{
+    a: a,
+    urls: [base | _]
+  } do
+    {hash, hex} = put(a, "abcdef")
+    {:ok, _} = Store.ref(a.id, hash)
+    :ok = Store.set_public(a.id, a.issuer, a.ns, true)
+    public = base <> "/public/" <> hex
+    private = base <> "/ns/#{a.ns}/blob/" <> hex
+    parent = self()
+
+    writer =
+      Task.async(fn ->
+        Index.transaction(fn q ->
+          q.("DELETE FROM public_namespaces WHERE ns = ?1", [a.id])
+          send(parent, {:pending, self()})
+
+          receive do
+            :commit -> :ok
+          after
+            3000 -> :timeout
+          end
+        end)
+      end)
+
+    assert_receive {:pending, pid}, 1000
+
+    try do
+      assert fetch(public, :get, [{"range", "bytes=2-4"}]).body == "cde"
+      assert fetch(private, :head, auth(a)).status == 200
+      assert fetch(private, :get, auth(a)).body == "abcdef"
+    after
+      send(pid, :commit)
+    end
+
+    assert Task.await(writer) == :ok
+    assert fetch(public, :get, []).status == 404
+  end
+
+  test "four read-only WAL connections recover after rejected SQL" do
+    assert Supervisor.count_children(Kitsunebi.ReadPool).active == 4
+
+    for _ <- 1..8 do
+      assert [[1]] == Kitsunebi.ReadPool.read(fn q -> q.("PRAGMA query_only", []) end)
+
+      assert :reader_unavailable ==
+               Kitsunebi.ReadPool.read(fn q -> q.("DELETE FROM objects WHERE 0", []) end)
+    end
+
+    assert [[1]] == Kitsunebi.ReadPool.read(fn q -> q.("SELECT 1", []) end)
+  end
+
   test "public and private HTTP ranges, cross-chunk reads, cold metadata and revocation", %{
     a: a,
     urls: urls

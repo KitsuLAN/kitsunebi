@@ -3,9 +3,9 @@ unless Mix.env() == :test and
          not Enum.any?(System.get_env(), fn {k, _} -> String.starts_with?(k, "KITSUNEBI_") end),
        do: raise("use MIX_ENV=test without KITSUNEBI_* overrides")
 
-if List.last(System.argv()) in ["readers", "compare"] and
+if List.last(System.argv()) in ["readers", "compare", "pool"] and
      String.to_integer(hd(System.argv())) < 1000,
-   do: raise("readers and compare require at least 1000 files")
+   do: raise("readers, compare and pool require at least 1000 files")
 
 Mix.Task.run("app.start")
 
@@ -23,10 +23,10 @@ defmodule SnapshotBench do
 
     batch =
       case System.argv() do
-        [_, mode] when mode in ["batch", "readers", "compare"] -> true
+        [_, mode] when mode in ["batch", "readers", "compare", "pool"] -> true
         [] -> false
         [_] -> false
-        _ -> raise "usage: snapshot_bench.exs [count [batch|readers|compare]]"
+        _ -> raise "usage: snapshot_bench.exs [count [batch|readers|compare|pool]]"
       end
 
     c = %{batch: batch, issuer: issuer, key: key, url: "http://127.0.0.1:#{port}/v1/ns/#{@ns}"}
@@ -57,7 +57,7 @@ defmodule SnapshotBench do
     IO.puts(Jason.encode!(%{objects: count, payload: payload, shard_lengths: span}))
     root = publish(c, files, 1)
 
-    if List.last(System.argv()) in ["readers", "compare"] do
+    if List.last(System.argv()) in ["readers", "compare", "pool"] do
       changed = Enum.map(1..div(count, 100), &file(&1, 2))
       upload(c, "delta", changed)
       updated = changed ++ Enum.drop(files, length(changed))
@@ -79,8 +79,15 @@ defmodule SnapshotBench do
           request(c, :post, "/snapshots/main", ticket, 201, body) |> Jason.decode!()
       end
 
-      if List.last(System.argv()) == "compare" do
-        Kitsunebi.ReaderBench.compare(c, root, manifest(files, 1, []), next, publish)
+      if List.last(System.argv()) in ["compare", "pool"] do
+        Kitsunebi.ReaderBench.compare(
+          c,
+          root,
+          manifest(files, 1, []),
+          next,
+          publish,
+          List.last(System.argv())
+        )
       else
         Kitsunebi.ReaderBench.run(c, root, manifest(files, 1, []), next, publish)
       end

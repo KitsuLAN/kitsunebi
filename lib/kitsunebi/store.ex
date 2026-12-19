@@ -247,8 +247,8 @@ defmodule Kitsunebi.Store do
   Сведения о файле: `{:ok, %{size, mime, refs, meta, on_node, hold_until, pins}}` или
   `:not_found`. `on_node` — есть ли копия: без неё файл живёт только торрентом (Ш6г).
   """
-  def stat(ns, hash) do
-    case Index.query(
+  def stat(ns, hash, q \\ &Index.query/2) do
+    case q.(
            "SELECT size, mime, refs, meta, on_node, hold_until, pins FROM objects WHERE ns = ?1 AND hash = ?2",
            [ns, {:blob, hash}]
          ) do
@@ -302,8 +302,8 @@ defmodule Kitsunebi.Store do
   опубликован (только загружен) или уже снят — до сборщика его не отдают. `:not_found` — и когда файла
   нет, и когда он лежит только в закрытых: снаружи эти случаи не различить.
   """
-  def public_ns(hash) do
-    case Index.query(
+  def public_ns(hash, q \\ &Index.query/2) do
+    case q.(
            """
            SELECT o.ns FROM objects o JOIN public_namespaces p ON p.ns = o.ns
            WHERE o.hash = ?1 AND o.refs > 0 ORDER BY o.on_node DESC LIMIT 1
@@ -321,10 +321,10 @@ defmodule Kitsunebi.Store do
   (`damaged/1`), и поток падает, как и когда кусок не прочитать: отдавать неверные байты хуже, чем
   оборвать ответ.
   """
-  def stream(ns, hash, first, last) do
+  def stream(ns, hash, first, last, q \\ &Index.query/2) do
     # Только куски диапазона, по индексу (Р305): от куска, в котором `first`, до куска с `last`.
     rows =
-      Index.query(
+      q.(
         """
         SELECT c.hash, c.shard, c.offset, c.size, m.start FROM object_chunks m
         JOIN chunks c ON c.hash = m.chunk
@@ -350,7 +350,7 @@ defmodule Kitsunebi.Store do
       parts = for [_, _, offset, size, _] <- run, do: {offset, size}
 
       datas =
-        case Shards.read_run(shard, parts) do
+        case read_span(shard, parts, run) do
           {:ok, datas} -> datas
           {:error, reason} -> raise "куски шарда #{shard}: #{inspect(reason)}"
         end
@@ -362,6 +362,39 @@ defmodule Kitsunebi.Store do
         binary_part(data, from, to - from + 1)
       end
     end)
+  end
+
+  # Компакция могла перенести куски после COMMIT и до открытия файла.
+  # Повторно ищем только уже разрешённые хеши. Проверка BLAKE3 остаётся общей.
+  defp read_span(shard, parts, run) do
+    case Shards.read_run(shard, parts) do
+      {:error, :enoent} = missing ->
+        locations =
+          Kitsunebi.ReadPool.read(fn q ->
+            for [hash, _, _, size, _] <- run do
+              q.("SELECT shard, offset FROM chunks WHERE hash = ?1 AND size = ?2", [
+                {:blob, hash},
+                size
+              ])
+            end
+          end)
+
+        with rows when is_list(rows) <- locations,
+             true <- Enum.all?(rows, &match?([[_, _]], &1)) do
+          data =
+            for {[[id, offset]], {_, size}} <- Enum.zip(rows, parts) do
+              {:ok, bytes} = Shards.read(id, offset, size)
+              bytes
+            end
+
+          {:ok, data}
+        else
+          _ -> missing
+        end
+
+      result ->
+        result
+    end
   end
 
   defp verify!(chunk, data) do

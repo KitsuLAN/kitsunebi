@@ -34,8 +34,8 @@ defmodule Kitsunebi.Index do
   - `release_sources` — список источников публичного неймспейса (В3): номер и сам документ.
   - `mirror_files` — что держит релиз зеркала (`Kitsunebi.Mirror`): файлы последней взятой версии.
 
-  Ключ неймспейса — от подписанта паспорта и имени (`ns_key/2`, Р300), в SQLite — знаковое 64-битное. Доступ к индексу —
-  через один процесс: записи упорядочены, транзакции короткие.
+  Ключ неймспейса — от подписанта паспорта и имени (`ns_key/2`, Р300), в SQLite — знаковое 64-битное. Записи упорядочены одним
+  процессом. Для планов скачивания есть отдельные читатели WAL (ReadPool).
   """
 
   use GenServer
@@ -186,13 +186,12 @@ defmodule Kitsunebi.Index do
   def transaction(fun, prepared \\ []),
     do: GenServer.call(__MODULE__, {:transaction, fun, prepared}, :infinity)
 
-  if Mix.env() == :test do
-    @impl true
-    def init({:reader, path}) do
-      {:ok, conn} = Sqlite3.open(path, mode: :readonly)
-      :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
-      {:ok, conn}
-    end
+  @impl true
+  def init({:reader, path}) do
+    {:ok, conn} = Sqlite3.open(path, mode: :readonly)
+    :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
+    :ok = Sqlite3.execute(conn, "PRAGMA query_only = ON")
+    {:ok, conn}
   end
 
   @impl true
@@ -319,6 +318,20 @@ defmodule Kitsunebi.Index do
 
   @impl true
   def handle_call({:query, sql, params}, _from, conn), do: {:reply, run(conn, sql, params), conn}
+
+  def handle_call({:snapshot, fun}, _from, conn) do
+    :ok = Sqlite3.execute(conn, "BEGIN")
+
+    try do
+      result = with_prepared(conn, [], %{}, fun)
+      :ok = Sqlite3.execute(conn, "COMMIT")
+      {:reply, result, conn}
+    rescue
+      _ ->
+        :ok = Sqlite3.execute(conn, "ROLLBACK")
+        {:reply, :reader_unavailable, conn}
+    end
+  end
 
   def handle_call({:transaction, fun, prepared}, _from, conn) do
     :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE")
