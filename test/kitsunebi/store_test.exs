@@ -233,6 +233,9 @@ defmodule Kitsunebi.StoreTest do
     {:ok, _} = Store.ref(ns, keep.hash)
     Store.collect(-1)
 
+    planned =
+      Kitsunebi.ReadPool.read(fn q -> Store.stream(ns, keep.hash, 0, keep.size - 1, q) end)
+
     original = read(ns, keep.hash, 0, keep.size - 1)
 
     # Пока идёт бэкап (метка в каталоге данных), старые шарды остаются: копия найдёт их куски.
@@ -253,6 +256,7 @@ defmodule Kitsunebi.StoreTest do
     Store.compact(0.9, 0)
     File.rm!(hold)
     File.rm!(keep_since)
+    assert Enum.join(planned) == original
     assert read(ns, keep.hash, 0, keep.size - 1) == original
     for shard <- moved, do: refute(File.exists?(Shards.path(shard)))
     assert length(drop) == 5

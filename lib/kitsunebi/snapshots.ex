@@ -15,16 +15,18 @@ defmodule Kitsunebi.Snapshots do
 
   def valid?(_), do: false
 
-  def contains?(ns, "*", hash),
+  def contains?(ns, branch, hash, q \\ &Index.query/2)
+
+  def contains?(ns, "*", hash, q),
     do:
-      Index.query("SELECT 1 FROM snapshot_objects WHERE ns=?1 AND hash=?2 LIMIT 1", [
+      q.("SELECT 1 FROM snapshot_objects WHERE ns=?1 AND hash=?2 LIMIT 1", [
         ns,
         {:blob, hash}
       ]) != []
 
-  def contains?(ns, branch, hash),
+  def contains?(ns, branch, hash, q),
     do:
-      Index.query("SELECT 1 FROM snapshot_objects WHERE ns=?1 AND branch=?2 AND hash=?3", [
+      q.("SELECT 1 FROM snapshot_objects WHERE ns=?1 AND branch=?2 AND hash=?3", [
         ns,
         branch,
         {:blob, hash}

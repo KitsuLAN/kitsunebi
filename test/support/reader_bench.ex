@@ -56,31 +56,35 @@ defmodule Kitsunebi.ReaderBench do
   end
 
   # Python supervises the Rust binary, receiving only the public key and test directory.
-  def compare(c, root, data, next, publish) do
+  def compare(c, root, data, next, publish, mode) do
     dir = Application.fetch_env!(:kitsunebi, :data_dir)
     path = Path.join(dir, "index.sqlite3")
     {delta, _} = :timer.tc(fn -> publish.(next, 2) end)
-    File.write!(Path.join(dir, "issuers"), c.issuer, [:exclusive])
-    IO.puts(Jason.encode!(%{reader_dir: dir, first_delta_us: delta, clients: @clients}))
-    port = IO.gets("") |> String.trim() |> String.to_integer()
-    true = port in 1..65535
 
-    readers =
-      for _ <- 1..4 do
-        {:ok, pid} = GenServer.start_link(Index, {:reader, path})
-        pid
+    port =
+      if mode == "compare" do
+        File.write!(Path.join(dir, "issuers"), c.issuer, [:exclusive])
+        IO.puts(Jason.encode!(%{reader_dir: dir, first_delta_us: delta, clients: @clients}))
+        port = IO.gets("") |> String.trim() |> String.to_integer()
+        true = port in 1..65535
+        port
+      else
+        IO.puts(Jason.encode!(%{first_delta_us: delta, clients: @clients}))
+        nil
       end
 
     {:ok, server} =
       Bandit.start_link(
-        plug: {ReaderProbe, readers: readers, measure: false},
+        plug: {ReaderProbe, readers: [Index], measure: false},
         ip: {127, 0, 0, 1},
         port: 0
       )
 
     {:ok, {_, wal_port}} = ThousandIsland.listener_info(server)
     url = fn p -> "http://127.0.0.1:#{p}/v1/ns/bench:project" end
-    endpoints = %{beam: c.url, beam4: url.(wal_port), rust: url.(port)}
+    endpoints = %{beam: url.(wal_port), beam4: c.url}
+
+    endpoints = if port, do: Map.put(endpoints, :rust, url.(port)), else: endpoints
 
     orders = [
       [:beam, :beam4, :rust],
@@ -92,7 +96,8 @@ defmodule Kitsunebi.ReaderBench do
     ]
 
     try do
-      for {mode, i} <- Enum.with_index(List.flatten(orders)) do
+      for {mode, i} <-
+            Enum.with_index(Enum.filter(List.flatten(orders), &Map.has_key?(endpoints, &1))) do
         targets = targets(Map.fetch!(endpoints, mode) <> "/blob/" <> root, data)
         Enum.each(targets, &read(c, &1))
         measure(c, targets, path, mode, i, :idle, fn -> :ok end)
@@ -102,7 +107,6 @@ defmodule Kitsunebi.ReaderBench do
       end
     after
       Supervisor.stop(server)
-      Enum.each(readers, &GenServer.stop/1)
     end
   end
 

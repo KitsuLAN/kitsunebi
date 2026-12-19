@@ -72,9 +72,9 @@ defmodule Kitsunebi.Passport do
   end
 
   @doc "Обычное чтение или адрес из истории разрешённой ветви. Без обмена на короткий ключ."
-  def download_header(token, ns, hash) do
+  def download_header(token, ns, hash, q \\ &Kitsunebi.Index.query/2) do
     with {:ok, claims} <- download_grant(token, ns) do
-      download_object(claims, ns, hash)
+      download_object(claims, ns, hash, q)
     end
   end
 
@@ -96,15 +96,17 @@ defmodule Kitsunebi.Passport do
     end
   end
 
-  def download_object(%{"action" => "snapshot:read", "namespace" => ns} = claims, ns, hash) do
+  def download_object(claims, ns, hash, q \\ &Kitsunebi.Index.query/2)
+
+  def download_object(%{"action" => "snapshot:read", "namespace" => ns} = claims, ns, hash, q) do
     key = Kitsunebi.Index.ns_key(claims["iss"], ns)
 
-    if Kitsunebi.Snapshots.contains?(key, claims["branch"], hash),
+    if Kitsunebi.Snapshots.contains?(key, claims["branch"], hash, q),
       do: {:ok, claims},
       else: {:error, :forbidden}
   end
 
-  def download_object(claims, ns, hash), do: scope(claims, "cas:download", ns, hash)
+  def download_object(claims, ns, hash, _q), do: scope(claims, "cas:download", ns, hash)
 
   @doc """
   Паспорт на обмен для короткого ключа узла (Р366 KitsuLAN, `Kitsunebi.NodeKey`): подпись, срок и
