@@ -279,4 +279,21 @@ fn disk_space(path: String) -> Option<(u64, u64)> {
     Some((stat.f_blocks as u64 * unit, stat.f_bavail as u64 * unit))
 }
 
+// Reader takes a shared flock on this directory until it has opened every
+// file in its current window. A busy shard is retried by the next collection.
+#[rustler::nif(schedule = "DirtyIo")]
+fn retire_local_shard(dir: String, id: u64) -> bool {
+    let path = std::path::Path::new(&dir);
+    let Ok(directory) = std::fs::File::open(path) else {
+        return false;
+    };
+    if directory.try_lock().is_err() {
+        return false;
+    }
+    match std::fs::remove_file(path.join(format!("{id:08}.shard"))) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 rustler::init!("Elixir.Kitsunebi.Native");

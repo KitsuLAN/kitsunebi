@@ -188,7 +188,9 @@ defmodule Kitsunebi.ReaderContractTest do
 
     for base <- urls, method <- [:get, :head] do
       url = base <> "/ns/#{a.ns}/blob/" <> hex
-      assert fetch(url, method, auth(a)).status == 200
+      response = fetch(url, method, auth(a))
+      assert response.status == 200
+      assert response.headers["content-length"] == ["0"]
 
       for spec <- ["0-", "-1", "0-0"] do
         r = fetch(url, method, [{"range", "bytes=" <> spec} | auth(a)])

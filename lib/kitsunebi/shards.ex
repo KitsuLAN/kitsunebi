@@ -141,13 +141,14 @@ defmodule Kitsunebi.Shards do
   @doc "Удалить шард (сжатие, `Kitsunebi.Store.compact/2`): файл, объект S3 и его куски в кеше."
   @spec delete(pos_integer()) :: :ok | {:error, term()}
   def delete(shard) do
-    File.rm(path(shard))
-
     if S3.configured?() do
+      File.rm(path(shard))
       Cache.drop(shard)
       S3.delete(S3.shard_key(shard))
     else
-      :ok
+      if Kitsunebi.Native.retire_local_shard(dir(), shard),
+        do: :ok,
+        else: {:error, :retire_deferred}
     end
   end
 
