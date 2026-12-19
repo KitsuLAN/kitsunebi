@@ -10,9 +10,7 @@ defmodule Kitsunebi.Ingest do
   @spec finish(integer(), %Store.Upload{}) :: {:ok, map()} | {:error, term()}
   def finish(ns, up) do
     with {:ok, info} <- Store.finish(up) do
-      with :skip <- Kitsunebi.Images.process(ns, info.hash, info.mime),
-           :skip <- Kitsunebi.Video.process(ns, info.hash, info.mime),
-           do: Kitsunebi.TorrentFile.process(ns, info.hash, info.size)
+      describe(ns, info)
 
       {:ok, stored} = Store.stat(ns, info.hash)
 
@@ -25,6 +23,19 @@ defmodule Kitsunebi.Ingest do
          meta: stored.meta
        }}
     end
+  end
+
+  def finish_batch(ns, entries) do
+    with {:ok, infos} <- Store.put_batch(ns, entries) do
+      Enum.each(infos, &describe(ns, &1))
+      :ok
+    end
+  end
+
+  defp describe(ns, info) do
+    with :skip <- Kitsunebi.Images.process(ns, info.hash, info.mime),
+         :skip <- Kitsunebi.Video.process(ns, info.hash, info.mime),
+         do: Kitsunebi.TorrentFile.process(ns, info.hash, info.size)
   end
 
   @doc "Ответ клиенту по результату `finish/2`."

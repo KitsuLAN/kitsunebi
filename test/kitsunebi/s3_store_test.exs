@@ -100,6 +100,26 @@ defmodule Kitsunebi.S3StoreTest do
     end)
   end
 
+  test "пакет не виден до успешной синхронизации с S3, повтор сохраняет оба объекта" do
+    with_s3(fn ->
+      ns = ns()
+
+      entries =
+        for size <- [256, 4096] do
+          data = random(size)
+          {Kitsunebi.Native.blake3_hash(data), data}
+        end
+
+      FakeS3.fail_next(6)
+      assert {:error, :storage} = Store.put_batch(ns, entries)
+      for {hash, _} <- entries, do: assert(Store.stat(ns, hash) == :not_found)
+      FakeS3.fail_next(0)
+      assert :ok = Shards.sync()
+      assert {:ok, [_, _]} = Store.put_batch(ns, entries)
+      for {hash, data} <- entries, do: assert(read(ns, hash, 0, byte_size(data) - 1) == data)
+    end)
+  end
+
   test "большая загрузка — несколько шардов, загрузка ждёт все" do
     with_s3(fn ->
       ns = ns()
@@ -294,7 +314,7 @@ defmodule Kitsunebi.S3StoreTest do
 
       key = "node/" <> Kitsunebi.S3.shard_key(shard)
       object = FakeS3.objects()[key]
-      <<head::binary-size(offset + 10), byte, tail::binary>> = object
+      <<head::binary-size(^offset + 10), byte, tail::binary>> = object
       :ok = FakeS3.put(key, <<head::binary, Bitwise.bxor(byte, 0xFF), tail::binary>>)
       cache = Cache.bytes()
 

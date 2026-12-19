@@ -14,7 +14,16 @@ defmodule SnapshotBench do
     Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
     {:ok, pid} = Bandit.start_link(plug: Kitsunebi.HTTP.Router, ip: {127, 0, 0, 1}, port: 0)
     {:ok, {_, port}} = ThousandIsland.listener_info(pid)
-    c = %{issuer: issuer, key: key, url: "http://127.0.0.1:#{port}/v1/ns/#{@ns}"}
+
+    batch =
+      case System.argv() do
+        [_, "batch"] -> true
+        [] -> false
+        [_] -> false
+        _ -> raise "usage: snapshot_bench.exs [count [batch]]"
+      end
+
+    c = %{batch: batch, issuer: issuer, key: key, url: "http://127.0.0.1:#{port}/v1/ns/#{@ns}"}
 
     c =
       Map.merge(c, %{
@@ -24,6 +33,7 @@ defmodule SnapshotBench do
 
     IO.puts(
       Jason.encode!(%{
+        batch: batch,
         files: count,
         bytes_per_file: @size,
         workers: @workers,
@@ -135,7 +145,12 @@ defmodule SnapshotBench do
         url: c.url <> path,
         method: method,
         body: body,
-        headers: [{"authorization", "Bearer " <> token}],
+        headers:
+          [{"authorization", "Bearer " <> token}] ++
+            if(String.starts_with?(path, "/batch/"),
+              do: [{"content-type", "application/octet-stream"}],
+              else: []
+            ),
         retry: false,
         redirect: false,
         decode_body: false,
@@ -145,6 +160,19 @@ defmodule SnapshotBench do
 
     if r.status != status, do: raise("#{method} #{path} returned #{r.status}")
     r.body
+  end
+
+  # Only change the small file transport. The manifest operations remain identical.
+  defp upload(%{batch: true} = c, label, items) when label in ["files", "delta"] do
+    measure(label, Enum.chunk_every(items, 128), @workers, fn group ->
+      records =
+        for {meta, data} <- group do
+          hash = Base.decode16!(meta.blake3, case: :lower)
+          <<hash::binary, byte_size(data)::32, data::binary>>
+        end
+
+      send_batch(c, "upload", c.upload, records, group)
+    end)
   end
 
   defp upload(c, label, items) do
@@ -234,6 +262,39 @@ defmodule SnapshotBench do
   defp checkout(c, root, v) do
     poll(c, "head", 1, v)
     read_manifest(c, root, v)["files"]
+  end
+
+  defp send_batch(c, kind, token, records, group) do
+    n = length(group)
+    body = IO.iodata_to_binary([<<"KNB1", n::16>>, records])
+    reply = request(c, :post, "/batch/" <> kind, token, 200, body)
+    <<"KNB1", ^n::16, rows::binary>> = reply
+
+    <<>> =
+      Enum.reduce(group, rows, fn item,
+                                  <<hash::binary-size(32), status::16, len::32,
+                                    data::binary-size(len), tail::binary>> ->
+        hex = Base.encode16(hash, case: :lower)
+
+        case item do
+          {%{blake3: ^hex}, _} ->
+            true = status == 201 and len == 0
+
+          %{"blake3" => ^hex} ->
+            true = status == 200 and len == @size and Native.blake3_hash(data) == hash
+        end
+
+        tail
+      end)
+
+    {byte_size(body), byte_size(reply)}
+  end
+
+  defp fetch(%{batch: true} = c, label, files) do
+    measure(label, Enum.chunk_every(files, 128), @workers, fn group ->
+      records = for item <- group, do: Base.decode16!(item["blake3"], case: :lower)
+      send_batch(c, "download", c.read, records, group)
+    end)
   end
 
   defp fetch(c, label, files) do
