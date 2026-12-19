@@ -12,6 +12,18 @@ if System.get_env("KITSUNEBI_TRUSTED_ISSUERS"),
 if file = System.get_env("KITSUNEBI_TRUSTED_ISSUERS_FILE"),
   do: config(:kitsunebi, trusted_issuers_file: file)
 
+if System.get_env("KITSUNEBI_ADMIN_ISSUERS"),
+  do: config(:kitsunebi, admin_issuers: list.("KITSUNEBI_ADMIN_ISSUERS"))
+
+if file = System.get_env("KITSUNEBI_ADMIN_ISSUERS_FILE"),
+  do: config(:kitsunebi, admin_issuers_file: file)
+
+if System.get_env("KITSUNEBI_STATS_ISSUERS"),
+  do: config(:kitsunebi, stats_issuers: list.("KITSUNEBI_STATS_ISSUERS"))
+
+if file = System.get_env("KITSUNEBI_STATS_ISSUERS_FILE"),
+  do: config(:kitsunebi, stats_issuers_file: file)
+
 if System.get_env("KITSUNEBI_CORS_ORIGINS"),
   do: config(:kitsunebi, cors_origins: list.("KITSUNEBI_CORS_ORIGINS"))
 
