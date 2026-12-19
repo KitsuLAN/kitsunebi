@@ -58,7 +58,7 @@ defmodule Kitsunebi.Shards do
   @spec read_run(pos_integer(), [{non_neg_integer(), pos_integer()}], keyword()) ::
           {:ok, [binary()]} | {:error, term()}
   def read_run(shard, parts, opts \\ []) do
-    case read_local(shard, parts) do
+    case local_read(shard, parts) do
       {:error, :enoent} ->
         cond do
           not S3.configured?() -> {:error, :enoent}
@@ -69,6 +69,13 @@ defmodule Kitsunebi.Shards do
       result ->
         result
     end
+  end
+
+  if Mix.env() == :test do
+    defp local_read(shard, parts),
+      do: Kitsunebi.ReaderProbe.time(:shard, fn -> read_local(shard, parts) end)
+  else
+    defp local_read(shard, parts), do: read_local(shard, parts)
   end
 
   defp read_object(shard, [{from, _} | _] = parts) do

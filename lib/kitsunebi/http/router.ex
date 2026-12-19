@@ -675,12 +675,18 @@ defmodule Kitsunebi.HTTP.Router do
       conn = send_chunked(conn, status)
 
       Enum.reduce_while(Store.stream(ns, hash, first, last), conn, fn data, conn ->
-        case chunk(conn, data) do
+        case send_part(conn, data) do
           {:ok, conn} -> {:cont, conn}
           {:error, _closed} -> {:halt, conn}
         end
       end)
     end
+  end
+
+  if Mix.env() == :test do
+    defp send_part(conn, data), do: Kitsunebi.ReaderProbe.time(:send, fn -> chunk(conn, data) end)
+  else
+    defp send_part(conn, data), do: chunk(conn, data)
   end
 
   # Один диапазон: `bytes=a-b`, `bytes=a-`, `bytes=-n`.
@@ -689,7 +695,7 @@ defmodule Kitsunebi.HTTP.Router do
   defp range(["bytes=" <> spec], size) do
     case String.split(spec, "-", parts: 2) do
       ["", suffix] ->
-        with {n, ""} when n > 0 <- Integer.parse(suffix),
+        with {n, ""} when n > 0 and size > 0 <- Integer.parse(suffix),
              do: {max(size - n, 0), size - 1},
              else: (_ -> :unsatisfiable)
 
