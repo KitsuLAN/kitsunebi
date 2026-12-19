@@ -5,7 +5,7 @@ defmodule Kitsunebi.Snapshots do
   и имя. Ревизии только добавляются. Объекты удерживаются отдельно от cas:ref
   один раз на ветвь, пока существует вся история.
   """
-  alias Kitsunebi.{Index, ManifestGraph}
+  alias Kitsunebi.{Index, ManifestGraph, SnapshotObjects}
 
   @max 9_223_372_036_854_775_807
   @fields "branch, revision, manifest, author, created_at, restored_from"
@@ -104,12 +104,17 @@ defmodule Kitsunebi.Snapshots do
       # Без чтения шардов на повторе или уже известном конфликте.
       with :ready <- Index.transaction(&check(&1, proposal)),
            {:ok, root, objects} <- prepare(proposal) do
-        Index.transaction(fn q ->
-          with :ready <- check(q, proposal),
-               true <- ManifestGraph.present?(q, ns, objects) || {:error, :missing_object} do
-            commit(q, proposal, root, objects)
-          end
-        end)
+        plan = SnapshotObjects.plan(objects)
+
+        Index.transaction(
+          fn q ->
+            with :ready <- check(q, proposal),
+                 true <- SnapshotObjects.present?(q, ns, plan) || {:error, :missing_object} do
+              commit(q, proposal, root, plan)
+            end
+          end,
+          SnapshotObjects.prepared(plan)
+        )
       end
     else
       false -> {:error, :bad_request}
@@ -176,18 +181,12 @@ defmodule Kitsunebi.Snapshots do
     with {:ok, objects} <- ManifestGraph.resolve(p.ns, p.target), do: {:ok, p.target, objects}
   end
 
-  defp commit(q, p, root, objects) do
+  defp commit(q, p, root, plan) do
     rev = p.expected + 1
     now = System.system_time(:second)
     source = if is_integer(p.target), do: p.target
 
-    Enum.each(objects, fn {hash, _} ->
-      q.("INSERT OR IGNORE INTO snapshot_objects (ns,branch,hash) VALUES (?1,?2,?3)", [
-        p.ns,
-        p.branch,
-        {:blob, hash}
-      ])
-    end)
+    SnapshotObjects.hold(q, p.ns, p.branch, plan)
 
     q.(
       """

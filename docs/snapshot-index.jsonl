@@ -1,0 +1,10 @@
+{"mode":"single","retained":100001,"plan_us":0,"transaction_us":2427026,"check_us":884331,"hold_us":1517978}
+{"mode":"single","retained":101001,"plan_us":0,"transaction_us":1605916,"check_us":881573,"hold_us":707065}
+{"mode":"prepared","retained":100001,"plan_us":0,"transaction_us":1471471,"check_us":650010,"hold_us":797066}
+{"mode":"prepared","retained":101001,"plan_us":0,"transaction_us":1865065,"check_us":1347516,"hold_us":500990}
+{"mode":"prepared_sorted","retained":100001,"plan_us":35920,"transaction_us":1191914,"check_us":659103,"hold_us":502859}
+{"mode":"prepared_sorted","retained":101001,"plan_us":43555,"transaction_us":1098229,"check_us":645234,"hold_us":438868}
+{"mode":"bulk","retained":100001,"plan_us":44019,"transaction_us":378365,"check_us":268305,"hold_us":88695}
+{"mode":"bulk","retained":101001,"plan_us":35319,"transaction_us":346628,"check_us":263641,"hold_us":68256}
+{"mode":"bulk_prepared","retained":100001,"plan_us":43174,"transaction_us":205226,"check_us":103052,"hold_us":77848}
+{"mode":"bulk_prepared","retained":101001,"plan_us":34317,"transaction_us":180234,"check_us":105082,"hold_us":58812}
