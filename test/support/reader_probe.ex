@@ -11,6 +11,21 @@ defmodule Kitsunebi.ReaderProbe do
     readers = Keyword.fetch!(opts, :readers)
     {worker, _} = Integer.parse(id)
     reader = Enum.at(readers, rem(worker, length(readers)))
+
+    if Keyword.get(opts, :measure, true) do
+      measure(conn, id, reader)
+    else
+      Process.put(__MODULE__, {:plain, reader})
+
+      try do
+        Router.call(conn, Router.init([]))
+      after
+        Process.delete(__MODULE__)
+      end
+    end
+  end
+
+  defp measure(conn, id, reader) do
     Process.put(__MODULE__, reader)
     Process.put(:metrics, %{queue: 0, sql: 0, reply: 0, shard: 0, send: 0, queries: 0})
     started = now_us()
@@ -31,6 +46,9 @@ defmodule Kitsunebi.ReaderProbe do
       nil ->
         GenServer.call(Index, {:query, sql, params}, :infinity)
 
+      {:plain, reader} ->
+        GenServer.call(reader, {:query, sql, params}, :infinity)
+
       pid ->
         t = now_us()
         {start, elapsed, rows} = GenServer.call(pid, {:measured, sql, params}, :infinity)
@@ -44,7 +62,7 @@ defmodule Kitsunebi.ReaderProbe do
   end
 
   def time(key, fun) do
-    if Process.get(__MODULE__) do
+    if Process.get(__MODULE__) && Process.get(:metrics) do
       {elapsed, result} = :timer.tc(fun)
       add(key, elapsed)
       result

@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("READER_BIN", ROOT / "reader/target/debug/kitsunebi-reader")).resolve()
-ENV = {k: v for k, v in os.environ.items() if not k.startswith("KITSUNEBI_")}
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("KITSUNEBI_") and k != "READER_FAULT"}
 HEADERS = ("accept-ranges", "content-type", "etag", "content-range", "content-length",
            "cache-control", "x-content-type-options", "content-security-policy",
            "content-disposition", "referrer-policy", "cross-origin-resource-policy")

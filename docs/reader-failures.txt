@@ -1,0 +1,12 @@
+tail 4 0 729383 SIGKILL, cold Reader and recovered writer OK
+transaction 128 SIGKILL, cold Reader and recovered writer OK
+cold-transaction 128 SIGKILL, cold Reader and recovered writer OK
+compact: 18 relocations, 4 initial shards removed, 924 ranges + full stream OK
+tail 4 118963 802374 SIGKILL, cold Reader and recovered writer OK
+transaction 128 SIGKILL, cold Reader and recovered writer OK
+cold-transaction 128 SIGKILL, cold Reader and recovered writer OK
+compact: 18 relocations, 4 initial shards removed, 998 ranges + full stream OK
+tail 4 98483 803782 SIGKILL, cold Reader and recovered writer OK
+transaction 128 SIGKILL, cold Reader and recovered writer OK
+cold-transaction 128 SIGKILL, cold Reader and recovered writer OK
+compact: 18 relocations, 4 initial shards removed, 917 ranges + full stream OK
