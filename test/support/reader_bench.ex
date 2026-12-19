@@ -31,11 +31,7 @@ defmodule Kitsunebi.ReaderBench do
       {:ok, {_, port}} = ThousandIsland.listener_info(server)
       url = "http://127.0.0.1:#{port}/v1/ns/bench:project/blob/" <> root
 
-      targets =
-        for j <- 0..(@clients - 1) do
-          offset = div((byte_size(data) - 16384) * j, @clients - 1)
-          {j, url, offset, binary_part(data, offset, 16384)}
-        end
+      targets = targets(url, data)
 
       try do
         for target <- targets, do: read(c, target)
@@ -52,9 +48,67 @@ defmodule Kitsunebi.ReaderBench do
     :ets.delete(ReaderProbe)
   end
 
+  defp targets(url, data) do
+    for j <- 0..(@clients - 1) do
+      offset = div((byte_size(data) - 16384) * j, @clients - 1)
+      {j, url, offset, binary_part(data, offset, 16384)}
+    end
+  end
+
+  # Python supervises the Rust binary, receiving only the public key and test directory.
+  def compare(c, root, data, next, publish) do
+    dir = Application.fetch_env!(:kitsunebi, :data_dir)
+    path = Path.join(dir, "index.sqlite3")
+    {delta, _} = :timer.tc(fn -> publish.(next, 2) end)
+    File.write!(Path.join(dir, "issuers"), c.issuer, [:exclusive])
+    IO.puts(Jason.encode!(%{reader_dir: dir, first_delta_us: delta, clients: @clients}))
+    port = IO.gets("") |> String.trim() |> String.to_integer()
+    true = port in 1..65535
+
+    readers =
+      for _ <- 1..4 do
+        {:ok, pid} = GenServer.start_link(Index, {:reader, path})
+        pid
+      end
+
+    {:ok, server} =
+      Bandit.start_link(
+        plug: {ReaderProbe, readers: readers, measure: false},
+        ip: {127, 0, 0, 1},
+        port: 0
+      )
+
+    {:ok, {_, wal_port}} = ThousandIsland.listener_info(server)
+    url = fn p -> "http://127.0.0.1:#{p}/v1/ns/bench:project" end
+    endpoints = %{beam: c.url, beam4: url.(wal_port), rust: url.(port)}
+
+    orders = [
+      [:beam, :beam4, :rust],
+      [:rust, :beam4, :beam],
+      [:beam4, :rust, :beam],
+      [:beam, :rust, :beam4],
+      [:rust, :beam, :beam4],
+      [:beam4, :beam, :rust]
+    ]
+
+    try do
+      for {mode, i} <- Enum.with_index(List.flatten(orders)) do
+        targets = targets(Map.fetch!(endpoints, mode) <> "/blob/" <> root, data)
+        Enum.each(targets, &read(c, &1))
+        measure(c, targets, path, mode, i, :idle, fn -> :ok end)
+        rev = i + 3
+        hex = if rem(rev, 2) == 0, do: next, else: root
+        measure(c, targets, path, mode, i, :publish, fn -> publish.(hex, rev) end)
+      end
+    after
+      Supervisor.stop(server)
+      Enum.each(readers, &GenServer.stop/1)
+    end
+  end
+
   defp measure(c, targets, path, n, i, phase, write) do
     [[0, 0, 0]] = Index.query("PRAGMA wal_checkpoint(TRUNCATE)")
-    :ets.delete_all_objects(ReaderProbe)
+    if is_integer(n), do: :ets.delete_all_objects(ReaderProbe)
     parent = self()
 
     tasks =
@@ -88,14 +142,18 @@ defmodule Kitsunebi.ReaderBench do
     wall = System.monotonic_time(:microsecond) - start
     # Plug can return just after the client gets the last byte.
     rows =
-      Enum.map(responses, fn {id, elapsed} ->
-        [{^id, t}] = :ets.lookup(ReaderProbe, id)
-        true = t.queries >= 3 and t.shard >= 0
+      Enum.map(responses, fn
+        {_, elapsed} when is_atom(n) ->
+          %{http: elapsed}
 
-        Map.merge(t, %{
-          http: elapsed,
-          other: t.server - t.queue - t.sql - t.reply - t.shard - t.send
-        })
+        {id, elapsed} ->
+          [{^id, t}] = :ets.lookup(ReaderProbe, id)
+          true = t.queries >= 3 and t.shard >= 0
+
+          Map.merge(t, %{
+            http: elapsed,
+            other: t.server - t.queue - t.sql - t.reply - t.shard - t.send
+          })
       end)
 
     fields =

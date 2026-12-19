@@ -103,15 +103,20 @@ File.write!(
   })
 )
 
-# Only a sentinel in the isolated fixture directory, never a live shard.
-sentinel = 999_999_999
-File.write!(Kitsunebi.Shards.path(sentinel), "fixture", [:exclusive])
-IO.puts("FIXTURE READY")
-"locked\n" = IO.gets("")
-{:error, :retire_deferred} = Kitsunebi.Shards.delete(sentinel)
-IO.puts("DEFERRED")
-"unlocked\n" = IO.gets("")
-:ok = Kitsunebi.Shards.delete(sentinel)
-IO.puts("RETIRED")
-"stop\n" = IO.gets("")
-:ok = Application.stop(:kitsunebi)
+if System.get_env("READER_FAULT") do
+  Code.require_file("faults.exs", __DIR__)
+  ReaderFaults.run(dir, a.id)
+else
+  # Only a sentinel in the isolated fixture directory, never a live shard.
+  sentinel = 999_999_999
+  File.write!(Kitsunebi.Shards.path(sentinel), "fixture", [:exclusive])
+  IO.puts("FIXTURE READY")
+  "locked\n" = IO.gets("")
+  {:error, :retire_deferred} = Kitsunebi.Shards.delete(sentinel)
+  IO.puts("DEFERRED")
+  "unlocked\n" = IO.gets("")
+  :ok = Kitsunebi.Shards.delete(sentinel)
+  IO.puts("RETIRED")
+  "stop\n" = IO.gets("")
+  :ok = Application.stop(:kitsunebi)
+end
