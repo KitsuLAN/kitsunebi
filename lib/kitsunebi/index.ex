@@ -169,8 +169,15 @@ defmodule Kitsunebi.Index do
     key
   end
 
+  # Замеры отдельными соединениями доступны только в тестовой сборке.
+  if Mix.env() == :test do
+    defp dispatch(sql, params), do: Kitsunebi.ReaderProbe.query(sql, params)
+  else
+    defp dispatch(sql, params), do: GenServer.call(__MODULE__, {:query, sql, params}, :infinity)
+  end
+
   @doc "Строки запроса: список списков значений."
-  def query(sql, params \\ []), do: GenServer.call(__MODULE__, {:query, sql, params}, :infinity)
+  def query(sql, params \\ []), do: dispatch(sql, params)
 
   @doc """
   Функция получает запросы одной транзакции. SQL из prepared компилируется
@@ -178,6 +185,15 @@ defmodule Kitsunebi.Index do
   """
   def transaction(fun, prepared \\ []),
     do: GenServer.call(__MODULE__, {:transaction, fun, prepared}, :infinity)
+
+  if Mix.env() == :test do
+    @impl true
+    def init({:reader, path}) do
+      {:ok, conn} = Sqlite3.open(path, mode: :readonly)
+      :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
+      {:ok, conn}
+    end
+  end
 
   @impl true
   def init(opts) do
@@ -289,6 +305,15 @@ defmodule Kitsunebi.Index do
       :ok
     else
       _ -> :ok
+    end
+  end
+
+  if Mix.env() == :test do
+    @impl true
+    def handle_call({:measured, sql, params}, _from, conn) do
+      started = System.monotonic_time(:microsecond)
+      {elapsed, rows} = :timer.tc(fn -> run(conn, sql, params) end)
+      {:reply, {started, elapsed, rows}, conn}
     end
   end
 

@@ -3,6 +3,11 @@ unless Mix.env() == :test and
          not Enum.any?(System.get_env(), fn {k, _} -> String.starts_with?(k, "KITSUNEBI_") end),
        do: raise("use MIX_ENV=test without KITSUNEBI_* overrides")
 
+if List.last(System.argv()) == "readers" and String.to_integer(hd(System.argv())) < 1000,
+  do: raise("readers requires at least 1000 files")
+
+Mix.Task.run("app.start")
+
 defmodule SnapshotBench do
   alias Kitsunebi.{Native, Passport}
   @ns "bench:project"
@@ -17,10 +22,10 @@ defmodule SnapshotBench do
 
     batch =
       case System.argv() do
-        [_, "batch"] -> true
+        [_, mode] when mode in ["batch", "readers"] -> true
         [] -> false
         [_] -> false
-        _ -> raise "usage: snapshot_bench.exs [count [batch]]"
+        _ -> raise "usage: snapshot_bench.exs [count [batch|readers]]"
       end
 
     c = %{batch: batch, issuer: issuer, key: key, url: "http://127.0.0.1:#{port}/v1/ns/#{@ns}"}
@@ -50,6 +55,36 @@ defmodule SnapshotBench do
     [[span]] = Kitsunebi.Index.query("SELECT SUM(length) FROM shards")
     IO.puts(Jason.encode!(%{objects: count, payload: payload, shard_lengths: span}))
     root = publish(c, files, 1)
+
+    if List.last(System.argv()) == "readers" do
+      changed = Enum.map(1..div(count, 100), &file(&1, 2))
+      upload(c, "delta", changed)
+      updated = changed ++ Enum.drop(files, length(changed))
+      data = manifest(updated, 2, [])
+      next = hash(data)
+      upload(c, "manifest_2", [{%{blake3: next}, data}])
+
+      publish = fn hex, v ->
+        ticket =
+          token(c, "snapshot:write", %{
+            "branch" => "main",
+            "resource" => "blake3:" <> hex,
+            "sub" => "editor"
+          })
+
+        body = Jason.encode!(%{expected: v - 1, operation: "op-#{v}", manifest: hex})
+
+        %{"revision" => ^v, "manifest" => ^hex} =
+          request(c, :post, "/snapshots/main", ticket, 201, body) |> Jason.decode!()
+      end
+
+      Kitsunebi.ReaderBench.run(c, root, manifest(files, 1, []), next, publish)
+    else
+      checkout_bench(c, root, files, count)
+    end
+  end
+
+  defp checkout_bench(c, root, files, count) do
     first = checkout(c, root, 1)
     ^count = length(first)
     true = MapSet.size(MapSet.new(first, & &1["blake3"])) == count
