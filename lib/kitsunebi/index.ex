@@ -133,6 +133,10 @@ defmodule Kitsunebi.Index do
       updated_at INTEGER NOT NULL)
     """,
     """
+    CREATE TABLE IF NOT EXISTS mirror_graphs (
+      ns INTEGER NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (ns, name))
+    """,
+    """
     CREATE TABLE IF NOT EXISTS mirror_files (
       ns INTEGER NOT NULL, name TEXT NOT NULL, hash BLOB NOT NULL, PRIMARY KEY (ns, name, hash))
     """

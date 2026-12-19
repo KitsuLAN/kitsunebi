@@ -475,16 +475,20 @@ defmodule Kitsunebi.Store do
   файле.
   """
   def ref(ns, hash) do
-    Index.transaction(fn q ->
-      for target <- [hash | derived(q, ns, hash)] do
-        q.("UPDATE objects SET refs = refs + 1, released_at = NULL WHERE ns = ?1 AND hash = ?2", [
-          ns,
-          {:blob, target}
-        ])
-      end
-    end)
-
+    Index.transaction(fn q -> ref_in(q, ns, hash) end)
     stat(ns, hash)
+  end
+
+  @doc false
+  def ref_in(q, ns, hash) do
+    for target <- [hash | derived(q, ns, hash)] do
+      q.("UPDATE objects SET refs = refs + 1, released_at = NULL WHERE ns = ?1 AND hash = ?2", [
+        ns,
+        {:blob, target}
+      ])
+    end
+
+    :ok
   end
 
   @doc """
@@ -492,22 +496,26 @@ defmodule Kitsunebi.Store do
   сборщика.
   """
   def unref(ns, hash) do
+    Index.transaction(fn q -> unref_in(q, ns, hash) end)
+    stat(ns, hash)
+  end
+
+  @doc false
+  def unref_in(q, ns, hash) do
     now = System.system_time(:second)
 
-    Index.transaction(fn q ->
-      for target <- [hash | derived(q, ns, hash)] do
-        q.(
-          """
-          UPDATE objects SET refs = MAX(refs - 1, 0),
-            released_at = CASE WHEN refs <= 1 THEN ?3 ELSE released_at END
-          WHERE ns = ?1 AND hash = ?2
-          """,
-          [ns, {:blob, target}, now]
-        )
-      end
-    end)
+    for target <- [hash | derived(q, ns, hash)] do
+      q.(
+        """
+        UPDATE objects SET refs = MAX(refs - 1, 0),
+          released_at = CASE WHEN refs <= 1 THEN ?3 ELSE released_at END
+        WHERE ns = ?1 AND hash = ?2
+        """,
+        [ns, {:blob, target}, now]
+      )
+    end
 
-    stat(ns, hash)
+    :ok
   end
 
   @doc """

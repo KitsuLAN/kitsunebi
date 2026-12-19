@@ -33,16 +33,19 @@ defmodule Kitsunebi.Release do
   поля), `:not_public`, `:no_manifest` (манифеста нет в неймспейсе), `:stale` (номер не больше
   прежнего).
   """
-  def put(token) when is_binary(token) and byte_size(token) <= @max_token do
+  def put(token), do: put(token, fn _ -> :ok end)
+
+  @doc "Для зеркала: обновить ссылки в той же транзакции, что и принятый указатель."
+  def put(token, on_accept) when is_binary(token) and byte_size(token) <= @max_token do
     with {:ok, pointer} <- verify(token),
          ns = Index.ns_key(pointer.issuer, pointer.namespace),
          true <- Store.public?(ns) || {:error, :not_public},
          :ok <- manifest_present(ns, pointer.manifest) do
-      store(ns, pointer, token)
+      store(ns, pointer, token, on_accept)
     end
   end
 
-  def put(_token), do: {:error, :invalid}
+  def put(_token, _on_accept), do: {:error, :invalid}
 
   @doc "Проверить подпись и поля указателя: `{:ok, указатель}` или `{:error, :invalid}`."
   def verify(token) do
@@ -200,13 +203,14 @@ defmodule Kitsunebi.Release do
   end
 
   # Тот же указатель ещё раз — не ошибка: издатель повторяет отправку после обрыва.
-  defp store(ns, pointer, token) do
+  defp store(ns, pointer, token, on_accept) do
     Index.transaction(fn query ->
       case query.("SELECT seq, token FROM releases WHERE ns = ?1 AND name = ?2", [
              ns,
              pointer.name
            ]) do
         [[_seq, ^token]] ->
+          :ok = on_accept.(query)
           {:ok, pointer.seq}
 
         [[seq, _token]] when seq >= pointer.seq ->
@@ -230,6 +234,7 @@ defmodule Kitsunebi.Release do
             ]
           )
 
+          :ok = on_accept.(query)
           {:ok, pointer.seq}
       end
     end)
