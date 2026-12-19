@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.HTTP.Batch do
+  @moduledoc "Пакеты целых объектов. Формат и ограничения описаны в docs/contracts/batch.md."
+  import Plug.Conn
+  alias Kitsunebi.{Index, Ingest, Native, Passport, Retention, Store}
+
+  @count 128
+  @object 64 * 1024
+  @payload 2 * 1024 * 1024
+  @type_name "application/octet-stream"
+
+  def handle(conn, kind, claims) do
+    limit = if kind == :upload, do: @payload + 36 * @count + 6, else: 32 * @count + 6
+    max = claims["max_bytes"]
+
+    cond do
+      kind == :upload and not (is_integer(max) and max > 0) ->
+        error(conn, 403, "passport_forbidden")
+
+      get_req_header(conn, "content-type") != [@type_name] ->
+        error(conn, 415, "unsupported_media_type")
+
+      true ->
+        case read_body(conn, length: limit + 1, read_length: limit + 1) do
+          {:ok, data, conn} when byte_size(data) <= limit ->
+            process(conn, kind, claims, data)
+
+          {:more, _, conn} ->
+            error(conn, 413, "batch_limit")
+
+          {:ok, _, conn} ->
+            error(conn, 413, "batch_limit")
+
+          {:error, _} ->
+            error(conn, 400, "bad_request")
+        end
+    end
+  end
+
+  defp process(conn, kind, claims, <<"KNB1", count::16, body::binary>>) when count in 1..@count do
+    ns = Index.ns_key(claims["iss"], claims["namespace"])
+
+    case execute(kind, claims, ns, count, body) do
+      {:ok, results} ->
+        conn
+        |> put_resp_content_type(@type_name, nil)
+        |> send_resp(200, [<<"KNB1", count::16>>, results])
+
+      {:error, :format} ->
+        error(conn, 400, "bad_request")
+
+      {:error, :limit} ->
+        error(conn, 413, "batch_limit")
+
+      {:error, :no_space} ->
+        error(conn, 507, "insufficient_storage")
+
+      {:error, _} ->
+        error(conn, 503, "storage_unavailable")
+    end
+  end
+
+  defp process(conn, _, _, _), do: error(conn, 400, "bad_request")
+
+  defp execute(:upload, claims, ns, count, body) do
+    total = byte_size(body) - count * 36
+
+    cond do
+      total < 0 ->
+        {:error, :format}
+
+      total > min(@payload, claims["max_bytes"]) ->
+        {:error, :limit}
+
+      true ->
+        with {:ok, entries} <- parse(body, count, []) do
+          valid = for {hash, 201, data} <- entries, do: {hash, data}
+
+          with :ok <- store(ns, Enum.uniq_by(valid, &elem(&1, 0))) do
+            {:ok, Enum.map(entries, fn {hash, status, _} -> result(hash, status) end)}
+          end
+        end
+    end
+  end
+
+  defp execute(:download, claims, ns, count, body) when byte_size(body) == 32 * count do
+    hashes = for <<hash::binary-size(32) <- body>>, do: hash
+
+    {items, _} =
+      Enum.map_reduce(hashes, @payload, fn hash, left ->
+        case read(claims, ns, hash, left) do
+          {:ok, data} -> {result(hash, 200, data), left - byte_size(data)}
+          {:error, status} -> {result(hash, status), left}
+        end
+      end)
+
+    {:ok, items}
+  end
+
+  defp execute(_, _, _, _, _), do: {:error, :format}
+
+  defp store(_, []), do: :ok
+
+  defp store(ns, entries) do
+    size = Enum.sum(Enum.map(entries, fn {_, data} -> byte_size(data) end))
+    with :ok <- Retention.make_room(size), do: Ingest.finish_batch(ns, entries)
+  end
+
+  defp parse(<<>>, 0, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp parse(<<hash::binary-size(32), size::32, data::binary-size(size), tail::binary>>, n, acc)
+       when n > 0 do
+    status =
+      cond do
+        size > @object -> 413
+        Native.blake3_hash(data) != hash -> 422
+        true -> 201
+      end
+
+    parse(tail, n - 1, [{hash, status, data} | acc])
+  end
+
+  defp parse(_, _, _), do: {:error, :format}
+
+  defp read(claims, ns, hash, left) do
+    with {:ok, _} <- Passport.download_object(claims, claims["namespace"], hash),
+         {:ok, %{on_node: true, size: size}} <- Store.stat(ns, hash) do
+      cond do
+        size > @object -> {:error, 413}
+        size > left -> {:error, 429}
+        true -> bytes(ns, hash, size)
+      end
+    else
+      {:error, :forbidden} -> {:error, 403}
+      :not_found -> {:error, 404}
+      {:ok, %{on_node: false}} -> {:error, 503}
+    end
+  end
+
+  defp bytes(ns, hash, size) do
+    data = if size == 0, do: <<>>, else: Store.stream(ns, hash, 0, size - 1) |> Enum.join()
+
+    if byte_size(data) == size and Native.blake3_hash(data) == hash,
+      do: {:ok, data},
+      else: {:error, 503}
+  rescue
+    RuntimeError -> {:error, 503}
+  end
+
+  defp result(hash, status, data \\ <<>>),
+    do: [<<hash::binary, status::16, byte_size(data)::32>>, data]
+
+  defp error(conn, status, reason) do
+    conn
+    |> put_resp_header("kitsunebi-error", reason)
+    |> put_resp_content_type("application/json")
+    |> send_resp(status, Jason.encode!(%{error: reason}))
+  end
+end

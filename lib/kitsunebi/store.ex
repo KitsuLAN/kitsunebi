@@ -77,10 +77,7 @@ defmodule Kitsunebi.Store do
   свежие куски этой загрузки остаются мусором для компакции.
   """
   def finish(%Upload{} = up, opts \\ []) do
-    up = cut(up, true)
-    {hash, pairs} = Native.tree_finish(up.tree)
-    up = add_outboard(up, pairs)
-    up = %{up | outboard: cut(up.outboard, true)}
+    {up, hash} = prepare(up)
 
     # S3 (Р345): не отдались байты — загрузка не подтверждается.
     with :ok <- storage_sync() do
@@ -88,6 +85,31 @@ defmodule Kitsunebi.Store do
         expected when is_binary(expected) and expected != hash -> {:error, :mismatch}
         _ -> commit(up, hash)
       end
+    end
+  end
+
+  # Complete every tree before syncing the shared shards. Only then may the
+  # transaction expose references to these bytes.
+  defp prepare(up) do
+    up = cut(up, true)
+    {hash, pairs} = Native.tree_finish(up.tree)
+    up = add_outboard(up, pairs)
+    {%{up | outboard: cut(up.outboard, true)}, hash}
+  end
+
+  @doc "Записать проверенные мелкие объекты с общей синхронизацией и транзакцией."
+  def put_batch(_ns, []), do: {:ok, []}
+
+  def put_batch(ns, entries) do
+    prepared =
+      Enum.map(entries, fn {hash, data} ->
+        {:ok, up} = feed(upload(ns, byte_size(data)), data)
+        {up, ^hash} = prepare(up)
+        {up, hash}
+      end)
+
+    with :ok <- storage_sync() do
+      transaction(prepared)
     end
   end
 
@@ -113,52 +135,54 @@ defmodule Kitsunebi.Store do
   end
 
   defp commit(up, hash) do
-    mime = Mime.sniff(up.head)
-    manifest = Enum.reverse(up.manifest)
+    with {:ok, [info]} <- transaction([{up, hash}]), do: {:ok, info}
+  end
+
+  defp transaction(prepared) do
     now = System.system_time(:second)
 
-    result =
-      Index.transaction(fn q ->
-        insert_outboard(q, hash, up.outboard)
+    Index.transaction(fn q ->
+      {:ok, Enum.map(prepared, fn {up, hash} -> commit_one(q, up, hash, now) end)}
+    end)
+  end
 
-        case q.("SELECT size, mime, on_node FROM objects WHERE ns = ?1 AND hash = ?2", [
-               up.ns,
-               {:blob, hash}
-             ]) do
-          [[size, existing, 1]] ->
-            # Такой файл есть; свежими в этой загрузке бывают только испорченные куски — на место.
-            insert_chunks(q, up.fresh)
-            %{hash: hash, size: size, mime: existing}
+  defp commit_one(q, up, hash, now) do
+    mime = Mime.sniff(up.head)
+    manifest = Enum.reverse(up.manifest)
+    insert_outboard(q, hash, up.outboard)
 
-          [[size, existing, 0]] ->
-            # Копию узел отпускал (Ш6г): байты вернулись — манифест каждому отпущенному объекту.
-            insert_chunks(q, up.fresh)
+    case q.("SELECT size, mime, on_node FROM objects WHERE ns = ?1 AND hash = ?2", [
+           up.ns,
+           {:blob, hash}
+         ]) do
+      [[size, existing, 1]] ->
+        # Такой файл есть; свежими в этой загрузке бывают только испорченные куски — на место.
+        insert_chunks(q, up.fresh)
+        %{hash: hash, size: size, mime: existing}
 
-            for [ns] <-
-                  q.("SELECT ns FROM objects WHERE hash = ?1 AND on_node = 0", [{:blob, hash}]) do
-              insert_manifest(q, ns, hash, manifest)
+      [[size, existing, 0]] ->
+        # Копию узел отпускал (Ш6г): байты вернулись — манифест каждому отпущенному объекту.
+        insert_chunks(q, up.fresh)
 
-              q.("UPDATE objects SET on_node = 1 WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
-            end
+        for [ns] <-
+              q.("SELECT ns FROM objects WHERE hash = ?1 AND on_node = 0", [{:blob, hash}]) do
+          insert_manifest(q, ns, hash, manifest)
 
-            %{hash: hash, size: size, mime: existing}
-
-          [] ->
-            insert_chunks(q, up.fresh)
-
-            q.(
-              "INSERT INTO objects (ns, hash, size, mime, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-              [up.ns, {:blob, hash}, up.total, mime, now]
-            )
-
-            insert_manifest(q, up.ns, hash, manifest)
-            %{hash: hash, size: up.total, mime: mime}
+          q.("UPDATE objects SET on_node = 1 WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
         end
-      end)
 
-    case result do
-      {:error, error} -> {:error, error}
-      info -> {:ok, info}
+        %{hash: hash, size: size, mime: existing}
+
+      [] ->
+        insert_chunks(q, up.fresh)
+
+        q.(
+          "INSERT INTO objects (ns, hash, size, mime, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+          [up.ns, {:blob, hash}, up.total, mime, now]
+        )
+
+        insert_manifest(q, up.ns, hash, manifest)
+        %{hash: hash, size: up.total, mime: mime}
     end
   end
 

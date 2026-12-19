@@ -101,6 +101,14 @@ defmodule Kitsunebi.HTTP.Router do
     send_resp(conn, 200, "ok")
   end
 
+  post "/v1/ns/:ns/batch/upload" do
+    batch(conn, ns, :upload)
+  end
+
+  post "/v1/ns/:ns/batch/download" do
+    batch(conn, ns, :download)
+  end
+
   # Места нет и после отпуска копий (Ш6г) — `507`: загрузка не начинается.
   put "/v1/ns/:ns/blob" do
     with {:ok, claims} <- authorize(conn, "cas:upload", ns, nil),
@@ -746,6 +754,22 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   defp hold_changes(_), do: :error
+
+  defp batch(conn, ns, kind) do
+    conn = conn |> secure_headers() |> put_resp_header("cache-control", "private, no-store")
+    token = header_passport(conn)
+
+    grant =
+      case kind do
+        :upload -> Passport.verify(token, "cas:upload", ns, nil)
+        :download -> Passport.download_grant(token, ns)
+      end
+
+    case grant do
+      {:ok, claims} -> Kitsunebi.HTTP.Batch.handle(conn, kind, claims)
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
 
   defp snapshot(conn, ns, branch, request) do
     conn = put_resp_header(conn, "cache-control", "private, no-store")

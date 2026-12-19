@@ -73,21 +73,38 @@ defmodule Kitsunebi.Passport do
 
   @doc "Обычное чтение или адрес из истории разрешённой ветви. Без обмена на короткий ключ."
   def download_header(token, ns, hash) do
+    with {:ok, claims} <- download_grant(token, ns) do
+      download_object(claims, ns, hash)
+    end
+  end
+
+  @doc "Проверка паспорта чтения в начале запроса. Для каждого адреса обязателен download_object/3."
+  def download_grant(token, ns) do
     with {:ok, claims} <- signed(token, "JWT"),
          :ok <- check_time(claims, System.system_time(:second)) do
-      if claims["action"] == "snapshot:read" do
-        with :ok <- snapshot_scope(claims, "snapshot:read", ns) do
-          key = Kitsunebi.Index.ns_key(claims["iss"], ns)
+      cond do
+        claims["action"] == "snapshot:read" ->
+          with :ok <- snapshot_scope(claims, "snapshot:read", ns), do: {:ok, claims}
 
-          if Kitsunebi.Snapshots.contains?(key, claims["branch"], hash),
-            do: {:ok, claims},
-            else: {:error, :forbidden}
-        end
-      else
-        scope(claims, "cas:download", ns, hash)
+        claims["action"] in ["cas:download", "cas:swarm"] and claims["namespace"] == ns and
+            (claims["resource"] == "*" or file_resource?(claims["resource"])) ->
+          {:ok, claims}
+
+        true ->
+          {:error, :forbidden}
       end
     end
   end
+
+  def download_object(%{"action" => "snapshot:read", "namespace" => ns} = claims, ns, hash) do
+    key = Kitsunebi.Index.ns_key(claims["iss"], ns)
+
+    if Kitsunebi.Snapshots.contains?(key, claims["branch"], hash),
+      do: {:ok, claims},
+      else: {:error, :forbidden}
+  end
+
+  def download_object(claims, ns, hash), do: scope(claims, "cas:download", ns, hash)
 
   @doc """
   Паспорт на обмен для короткого ключа узла (Р366 KitsuLAN, `Kitsunebi.NodeKey`): подпись, срок и
