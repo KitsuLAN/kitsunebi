@@ -7,11 +7,19 @@ defmodule Kitsunebi.HTTP.Snapshots do
   def handle(conn, claims, ns, branch, request) do
     key = Index.ns_key(claims["iss"], ns)
 
-    result =
-      if is_nil(branch) or Snapshots.valid?(branch),
-        do: dispatch(fetch_query_params(conn), claims, key, branch, request),
-        else: {:error, :bad_request}
+    cond do
+      not is_nil(branch) and not Snapshots.valid?(branch) ->
+        error(conn, 400, :bad_request)
 
+      request == :publish ->
+        publish(conn, claims, key, branch)
+
+      true ->
+        respond(conn, dispatch(fetch_query_params(conn), claims, key, branch, request))
+    end
+  end
+
+  defp respond(conn, result) do
     case result do
       {:ok, item} ->
         json(conn, 200, item)
@@ -69,12 +77,20 @@ defmodule Kitsunebi.HTTP.Snapshots do
     end
   end
 
-  defp dispatch(conn, claims, ns, branch, :publish) do
-    with {:ok, body, _} <- read_body(conn, length: 4096),
-         {:ok, doc} <- Jason.decode(body) do
-      Snapshots.publish(ns, branch, claims, doc)
-    else
-      _ -> {:error, :bad_request}
+  # Preserve Bandit's read state even for malformed or oversized bodies.
+  defp publish(conn, claims, ns, branch) do
+    case read_body(conn, length: 4096) do
+      {:ok, body, conn} ->
+        case Jason.decode(body) do
+          {:ok, doc} -> respond(conn, Snapshots.publish(ns, branch, claims, doc))
+          _ -> error(conn, 400, :bad_request)
+        end
+
+      {:more, _, conn} ->
+        error(conn, 400, :bad_request)
+
+      {:error, _} ->
+        error(conn, 400, :bad_request)
     end
   end
 
