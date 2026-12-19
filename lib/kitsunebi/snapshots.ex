@@ -5,7 +5,7 @@ defmodule Kitsunebi.Snapshots do
   и имя. Ревизии только добавляются. Объекты удерживаются отдельно от cas:ref
   один раз на ветвь, пока существует вся история.
   """
-  alias Kitsunebi.{Index, ManifestGraph, SnapshotObjects}
+  alias Kitsunebi.{Index, ManifestGraph, SnapshotEvents, SnapshotObjects}
 
   @max 9_223_372_036_854_775_807
   @fields "branch, revision, manifest, author, created_at, restored_from"
@@ -76,6 +76,43 @@ defmodule Kitsunebi.Snapshots do
     end
   end
 
+  @doc "События после подтверждённой ревизии. При разрыве истории клиент заново получает снимок."
+  def events(ns, branch, cursor) do
+    case get(ns, branch, 0) do
+      {:error, :not_found} when cursor in [nil, 0] ->
+        []
+
+      {:error, :not_found} ->
+        [{:reset, %{branch: branch, revision: 0, manifest: nil}}]
+
+      {:ok, head} when is_nil(cursor) ->
+        [{:snapshot, head}]
+
+      {:ok, %{revision: ^cursor}} ->
+        []
+
+      {:ok, head} when head.revision < cursor or head.revision - cursor > 100 ->
+        [{:reset, head}]
+
+      {:ok, head} when head.revision == cursor + 1 ->
+        [{:snapshot, head}]
+
+      {:ok, head} ->
+        rows =
+          Index.query(
+            """
+              SELECT #{@fields} FROM snapshot_revisions WHERE ns=?1 AND branch=?2
+              AND revision>?3 AND revision<=?4 ORDER BY revision
+            """,
+            [ns, branch, cursor, head.revision]
+          )
+
+        if length(rows) == head.revision - cursor,
+          do: Enum.map(rows, &{:snapshot, record(&1)}),
+          else: [{:reset, head}]
+    end
+  end
+
   defp record([branch, rev, root, author, at, source]) do
     %{
       branch: branch,
@@ -115,6 +152,7 @@ defmodule Kitsunebi.Snapshots do
           end,
           SnapshotObjects.prepared(plan)
         )
+        |> notify(ns, branch)
       end
     else
       false -> {:error, :bad_request}
@@ -123,6 +161,14 @@ defmodule Kitsunebi.Snapshots do
   end
 
   def publish(_, _, _, _), do: {:error, :bad_request}
+
+  # Только после COMMIT. При повторе запроса ревизия уже существует.
+  defp notify({:created, _} = result, ns, branch) do
+    SnapshotEvents.wake({ns, branch})
+    result
+  end
+
+  defp notify(result, _, _), do: result
 
   defp target(%{"manifest" => hex}) when is_binary(hex) and byte_size(hex) == 64 do
     case Base.decode16(hex, case: :lower) do

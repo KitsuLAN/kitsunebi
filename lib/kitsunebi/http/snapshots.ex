@@ -11,11 +11,42 @@ defmodule Kitsunebi.HTTP.Snapshots do
       not is_nil(branch) and not Snapshots.valid?(branch) ->
         error(conn, 400, :bad_request)
 
+      request == :events ->
+        events(fetch_query_params(conn), claims, key, branch)
+
       request == :publish ->
         publish(conn, claims, key, branch)
 
       true ->
         respond(conn, dispatch(fetch_query_params(conn), claims, key, branch, request))
+    end
+  end
+
+  defp events(conn, claims, key, branch) do
+    cursor =
+      case get_req_header(conn, "last-event-id") do
+        [] -> Map.get(conn.query_params, "after")
+        [id] -> id
+        _ -> :invalid
+      end
+
+    parsed =
+      case cursor do
+        nil -> {:ok, nil}
+        "0" -> {:ok, 0}
+        text -> number(text)
+      end
+
+    cond do
+      claims["exp"] <= System.system_time(:second) ->
+        error(conn, 401, :passport_expired)
+
+      parsed == {:error, :bad_request} ->
+        error(conn, 400, :bad_request)
+
+      true ->
+        {:ok, after_revision} = parsed
+        Kitsunebi.HTTP.SnapshotStream.open(conn, claims, key, branch, after_revision)
     end
   end
 
