@@ -160,14 +160,36 @@ defmodule Kitsunebi.HTTP.Router do
     tree(conn, ns, hex, :size_proof)
   end
 
+  get "/v1/ns/:ns/snapshots" do
+    snapshot(conn, ns, nil, :branches)
+  end
+
+  get "/v1/ns/:ns/snapshots/:branch" do
+    snapshot(conn, ns, branch, :head)
+  end
+
+  get "/v1/ns/:ns/snapshots/:branch/history" do
+    snapshot(conn, ns, branch, :history)
+  end
+
+  get "/v1/ns/:ns/snapshots/:branch/:revision" do
+    snapshot(conn, ns, branch, {:revision, revision})
+  end
+
+  post "/v1/ns/:ns/snapshots/:branch" do
+    snapshot(conn, ns, branch, :publish)
+  end
+
   # Публичный неймспейс (Р307 KitsuLAN): его файлы читаются без паспорта. Ставит и снимает подписант.
   put "/v1/ns/:ns/public" do
     case authorize(conn, "ns:public", ns, nil) do
       {:ok, claims} ->
         with {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 1024),
              {:ok, %{"public" => public?}} when is_boolean(public?) <- Jason.decode(body) do
-          :ok = Store.set_public(Index.ns_key(claims["iss"], ns), claims["iss"], ns, public?)
-          json(conn, 200, %{public: public?})
+          case Store.set_public(Index.ns_key(claims["iss"], ns), claims["iss"], ns, public?) do
+            :ok -> json(conn, 200, %{public: public?})
+            {:error, :private_snapshots} -> error(conn, 409, "private_snapshots")
+          end
         else
           _ -> error(conn, 400, "bad_request")
         end
@@ -422,7 +444,7 @@ defmodule Kitsunebi.HTTP.Router do
   defp serve(conn, ns, hex, authorized) do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorized do
-      serve_object(conn, Index.ns_key(claims["iss"], ns), hash, hex)
+      serve_object(private_cache(conn, claims), Index.ns_key(claims["iss"], ns), hash, hex)
     else
       :bad_hash -> send_resp(conn, 404, "")
       {:error, reason} -> deny(conn, reason)
@@ -725,10 +747,26 @@ defmodule Kitsunebi.HTTP.Router do
 
   defp hold_changes(_), do: :error
 
+  defp snapshot(conn, ns, branch, request) do
+    conn = put_resp_header(conn, "cache-control", "private, no-store")
+    action = if request == :publish, do: "snapshot:write", else: "snapshot:read"
+
+    with {:ok, claims} <- Passport.snapshot(header_passport(conn), action, ns, branch) do
+      Kitsunebi.HTTP.Snapshots.handle(conn, claims, ns, branch, request)
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
   defp authorize(conn, action, ns, hash) do
     case credential(conn) do
-      nil -> {:error, :invalid}
-      token -> check(token, action, ns, hash)
+      nil ->
+        {:error, :invalid}
+
+      token ->
+        if action == "cas:download" and token == header_passport(conn) and not NodeKey.key?(token),
+          do: Passport.download_header(token, ns, hash),
+          else: check(token, action, ns, hash)
     end
   end
 
@@ -766,7 +804,7 @@ defmodule Kitsunebi.HTTP.Router do
   defp tree(conn, ns, hex, kind) do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorize(conn, "cas:download", ns, hash) do
-      tree_object(conn, Index.ns_key(claims["iss"], ns), hash, kind)
+      tree_object(private_cache(conn, claims), Index.ns_key(claims["iss"], ns), hash, kind)
     else
       :bad_hash -> send_resp(conn, 404, "")
       {:error, reason} -> deny(conn, reason)
@@ -807,6 +845,9 @@ defmodule Kitsunebi.HTTP.Router do
 
   # Файл по адресу не меняется: кешировать на год. Публичный (Р307) — всем кешам по пути, остальное —
   # только браузеру того, кто скачал.
+  defp private_cache(conn, %{"action" => "snapshot:read"}), do: assign(conn, :snapshot, true)
+  defp private_cache(conn, _), do: conn
+  defp cache_control(%{assigns: %{snapshot: true}}), do: "private, no-store"
   defp cache_control(%{assigns: %{public: true}}), do: "public, max-age=31536000, immutable"
   defp cache_control(_conn), do: "private, max-age=31536000, immutable"
 

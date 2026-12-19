@@ -250,15 +250,18 @@ defmodule Kitsunebi.Store do
   паспорта, по адресу (`public_ns/1`). Подписант и имя — чтобы показать неймспейс и найти его по имени.
   """
   def set_public(ns, issuer, name, true) do
-    Index.query(
-      """
-      INSERT INTO public_namespaces (ns, issuer, name, since) VALUES (?1, ?2, ?3, ?4)
-      ON CONFLICT (ns) DO NOTHING
-      """,
-      [ns, issuer, name, System.system_time(:second)]
-    )
+    Index.transaction(fn q ->
+      if q.("SELECT 1 FROM snapshot_revisions WHERE ns = ?1 LIMIT 1", [ns]) == [] do
+        q.(
+          "INSERT OR IGNORE INTO public_namespaces (ns,issuer,name,since) VALUES (?1,?2,?3,?4)",
+          [ns, issuer, name, System.system_time(:second)]
+        )
 
-    :ok
+        :ok
+      else
+        {:error, :private_snapshots}
+      end
+    end)
   end
 
   def set_public(ns, _issuer, _name, false) do
@@ -576,16 +579,21 @@ defmodule Kitsunebi.Store do
   снимаются, объекты остаются без копии (`on_node` 0) — со ссылками ядра, сроком и торрентом. Байты
   кусков, на которые больше никто не ссылается, — мусор для компакции.
   """
-  def release_copy(hash) do
+  def release_copy(hash, reason \\ :retention) when reason in [:retention, :repair] do
     Index.transaction(fn q ->
-      for [ns] <- q.("SELECT ns FROM objects WHERE hash = ?1 AND on_node = 1", [{:blob, hash}]) do
-        drop_manifest(q, ns, hash)
-        q.("UPDATE objects SET on_node = 0 WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
-      end
+      if reason != :repair and
+           q.("SELECT 1 FROM snapshot_objects WHERE hash = ?1 LIMIT 1", [{:blob, hash}]) != [] do
+        :protected
+      else
+        for [ns] <- q.("SELECT ns FROM objects WHERE hash = ?1 AND on_node = 1", [{:blob, hash}]) do
+          drop_manifest(q, ns, hash)
+          q.("UPDATE objects SET on_node = 0 WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
+        end
 
-      q.("DELETE FROM chunks WHERE refs <= 0", [])
-      q.("DELETE FROM damaged WHERE chunk NOT IN (SELECT hash FROM chunks)", [])
-      :ok
+        q.("DELETE FROM chunks WHERE refs <= 0", [])
+        q.("DELETE FROM damaged WHERE chunk NOT IN (SELECT hash FROM chunks)", [])
+        :ok
+      end
     end)
   end
 
@@ -636,6 +644,7 @@ defmodule Kitsunebi.Store do
       """
       SELECT o.hash, MAX(o.size), MAX(o.hold_until), MAX(o.healthy_people) FROM objects o
       WHERE o.hash IN (SELECT hash FROM torrents)
+      AND NOT EXISTS (SELECT 1 FROM snapshot_objects s WHERE s.hash = o.hash)
       GROUP BY o.hash
       HAVING MIN(o.on_node) = 1 AND SUM(o.pins) = 0 AND SUM(o.hold_until IS NULL) = 0
         AND MAX(o.hold_until) <= ?1
@@ -658,6 +667,7 @@ defmodule Kitsunebi.Store do
             """
             SELECT MIN(o.ns), o.hash FROM objects o
             WHERE o.hash NOT IN (SELECT hash FROM torrents)
+            AND NOT EXISTS (SELECT 1 FROM snapshot_objects s WHERE s.hash = o.hash)
             GROUP BY o.hash
             HAVING MIN(o.on_node) = 1 AND SUM(o.pins) = 0 AND SUM(o.hold_until IS NULL) = 0
               AND MAX(o.hold_until) <= ?1
@@ -852,7 +862,10 @@ defmodule Kitsunebi.Store do
     Index.transaction(fn q ->
       dead =
         q.(
-          "SELECT ns, hash FROM objects WHERE refs = 0 AND COALESCE(released_at, created_at) <= ?1",
+          """
+          SELECT ns, hash FROM objects o WHERE refs = 0 AND COALESCE(released_at, created_at) <= ?1
+          AND NOT EXISTS (SELECT 1 FROM snapshot_objects s WHERE s.ns = o.ns AND s.hash = o.hash)
+          """,
           [cutoff]
         )
 

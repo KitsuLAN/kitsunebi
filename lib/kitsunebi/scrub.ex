@@ -216,7 +216,7 @@ defmodule Kitsunebi.Scrub do
         swarms != [] and Peer.configured?(),
         Tracker.counts(swarms).seeders > 0 do
       Logger.warning("проверка диска: файл #{hex(hash)} собирается из роя заново")
-      :ok = Store.release_copy(hash)
+      :ok = Store.release_copy(hash, :repair)
       Recall.serve(hash)
     end
 
