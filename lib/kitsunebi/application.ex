@@ -29,7 +29,8 @@ defmodule Kitsunebi.Application do
         # Статистика узла для панели администратора KitsuLAN (Р299).
         Kitsunebi.Stats,
         # Зеркало публичного (Р307, В3): за кем следит — `Kitsunebi.Follow`.
-        Kitsunebi.Mirror
+        Kitsunebi.Mirror,
+        {Registry, keys: :duplicate, name: Kitsunebi.SnapshotEvents}
       ] ++ Kitsunebi.Resumable.child_specs() ++ http()
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: Kitsunebi.Supervisor)

@@ -1,0 +1,6 @@
+{"run": 1, "seconds": 16, "phase": "idle", "clients": {"poll": {"requests": 16, "sent": 7904, "received": 5856}, "sse": {"requests": 1, "sent": 546, "received": 276}}}
+{"run": 1, "phase": "active", "traffic": {"requests": 0, "sent": 0, "received": 2492}, "transport": "sse", "delay_us": [1997, 2239, 1983, 3063, 2086, 2021, 2529, 2614, 1708, 1777, 1692, 1900]}
+{"run": 1, "phase": "active", "traffic": {"requests": 16, "sent": 7904, "received": 5861}, "transport": "poll", "delay_us": [776953, 525858, 274509, 24553, 775055, 526564, 275163, 26848, 775948, 526624, 275741, 25524]}
+{"run": 2, "seconds": 16, "phase": "idle", "clients": {"poll": {"requests": 16, "sent": 7904, "received": 5856}, "sse": {"requests": 1, "sent": 546, "received": 276}}}
+{"run": 2, "phase": "active", "traffic": {"requests": 0, "sent": 0, "received": 2492}, "transport": "sse", "delay_us": [2693, 2128, 2664, 1260, 2172, 2545, 2776, 2360, 2844, 1636, 2030, 1918]}
+{"run": 2, "phase": "active", "traffic": {"requests": 16, "sent": 7904, "received": 5861}, "transport": "poll", "delay_us": [775684, 526060, 275847, 25712, 775268, 525895, 276793, 25633, 774529, 525631, 275849, 24957]}

@@ -2,6 +2,7 @@
 defmodule Kitsunebi.SnapshotsTest do
   use ExUnit.Case, async: false
   alias Kitsunebi.{Index, Passport, Store}
+  alias Kitsunebi.SnapshotClient, as: Client
 
   setup do
     {pub, key} = :crypto.generate_key(:eddsa, :ed25519)
@@ -10,6 +11,15 @@ defmodule Kitsunebi.SnapshotsTest do
     old = Application.get_env(:kitsunebi, :trusted_issuers, [])
     Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
     on_exit(fn -> Application.put_env(:kitsunebi, :trusted_issuers, old) end)
+    old_interval = Application.get_env(:kitsunebi, :snapshot_heartbeat_ms)
+    Application.put_env(:kitsunebi, :snapshot_heartbeat_ms, 100)
+
+    on_exit(fn ->
+      if old_interval,
+        do: Application.put_env(:kitsunebi, :snapshot_heartbeat_ms, old_interval),
+        else: Application.delete_env(:kitsunebi, :snapshot_heartbeat_ms)
+    end)
+
     pid = start_supervised!({Bandit, plug: Kitsunebi.HTTP.Router, ip: {127, 0, 0, 1}, port: 0})
     {:ok, {_, port}} = ThousandIsland.listener_info(pid)
     %{key: key, issuer: issuer, ns: ns, base: "http://127.0.0.1:#{port}/v1/ns/#{ns}"}
@@ -406,5 +416,114 @@ defmodule Kitsunebi.SnapshotsTest do
 
     assert post(c, "main", root, 0, "create").status == 201
     assert held(ns) == [[513]]
+  end
+
+  defp watch(c, cursor, token \\ nil) do
+    Client.connect(c.base <> "/snapshots/main", token || read(c)) |> Client.stream(cursor)
+  end
+
+  test "SSE follows commits, not conflicts or replays, and resumes in order", c do
+    root = manifest(c)
+    stream = watch(c, nil)
+    assert {"cache-control", "private, no-store, no-transform"} in stream.headers
+    assert {"x-accel-buffering", "no"} in stream.headers
+    assert {"content-type", "text/event-stream; charset=utf-8"} in stream.headers
+    assert post(c, "draft", root, 0, "other").status == 201
+    first = post(c, "main", root, 0, "one")
+    {{"snapshot", one}, stream} = Client.event(stream)
+    assert one == json(first)
+    assert post(c, "main", root, 0, "one").status == 200
+    assert post(c, "main", root, 0, "stale").status == 409
+    assert post(c, "main", root, 1, "two").status == 201
+    {{"snapshot", %{"revision" => 2}}, stream} = Client.event(stream)
+    Client.close(stream)
+    assert post(c, "main", 1, 2, "restore").status == 201
+    assert post(c, "main", root, 3, "four").status == 201
+    resumed = watch(c, 2, read(c, "*"))
+    {{"snapshot", %{"revision" => 3, "restored_from" => 1}}, resumed} = Client.event(resumed)
+    {{"snapshot", %{"revision" => 4}}, resumed} = Client.event(resumed)
+    Client.close(resumed)
+    {{"snapshot", %{"revision" => 4}}, latest} = Client.event(watch(c, nil))
+    Client.close(latest)
+  end
+
+  test "SSE resets a stale or future cursor and the head can be recovered", c do
+    root = manifest(c)
+
+    for n <- 1..101 do
+      assert post(c, "main", root, n - 1, "pub#{n}").status == 201
+    end
+
+    for cursor <- [0, 102] do
+      {{"reset", item}, stream} = Client.event(watch(c, cursor))
+      assert item == json(call(c, "/snapshots/main", read(c)))
+      assert item["manifest"] == root
+      assert call(c, "/blob/" <> root, read(c)).status == 200
+      Client.close(stream)
+    end
+
+    stream =
+      Enum.reduce(2..101, watch(c, 1), fn n, stream ->
+        {{"snapshot", %{"revision" => ^n}}, next} = Client.event(stream)
+        next
+      end)
+
+    assert post(c, "main", root, 101, "next").status == 201
+    {{"snapshot", %{"revision" => 102}}, stream} = Client.event(stream)
+    Client.close(stream)
+  end
+
+  test "SSE rejects other branches, URL credentials, expired grants and bad cursors", c do
+    path = "/snapshots/main/events"
+    assert call(c, path, read(c, "draft")).status == 403
+    assert call(c, path <> "?passport=" <> read(c), nil).status == 401
+    assert call(c, path, sign(c, "cas:download", %{"resource" => "*"})).status == 403
+
+    expired =
+      sign(c, "snapshot:read", %{"branch" => "main", "exp" => System.system_time(:second) - 1})
+
+    assert call(c, path, expired).status == 401
+
+    for value <- ["-1", "00", "9223372036854775808", "oops"] do
+      assert call(c, path <> "?after=" <> value, read(c)).status == 400
+    end
+
+    r =
+      Req.get!(c.base <> path,
+        headers: [{"authorization", "Bearer " <> read(c)}, {"last-event-id", "-1"}],
+        retry: false
+      )
+
+    assert r.status == 400
+  end
+
+  test "SSE reconciles a committed revision without a wake and stops on issuer removal", c do
+    assert post(c, "main", manifest(c), 0, "one").status == 201
+    {{"snapshot", %{"revision" => 1}}, stream} = Client.event(watch(c, nil))
+
+    # Имитируем остановку издателя между COMMIT и отправкой сигнала.
+    Index.query(
+      """
+      INSERT INTO snapshot_revisions (ns,branch,revision,manifest,author,created_at,operation)
+      SELECT ns,branch,2,manifest,author,created_at,'silent'
+      FROM snapshot_revisions WHERE ns=?1 AND branch='main' AND revision=1
+      """,
+      [Index.ns_key(c.issuer, c.ns)]
+    )
+
+    {{"snapshot", %{"revision" => 2}}, stream} = Client.event(stream)
+    Application.put_env(:kitsunebi, :trusted_issuers, [])
+    assert {:done, _} = Client.event(stream)
+    Client.close(stream)
+  end
+
+  test "SSE closes at exp even without a new publication", c do
+    token =
+      sign(c, "snapshot:read", %{"branch" => "main", "exp" => System.system_time(:second) + 2})
+
+    stream = watch(c, 0, token)
+    assert {:done, _} = Client.event(stream)
+    Client.close(stream)
+    assert Registry.lookup(Kitsunebi.SnapshotEvents, {Index.ns_key(c.issuer, c.ns), "main"}) == []
   end
 end

@@ -180,6 +180,10 @@ defmodule Kitsunebi.HTTP.Router do
     snapshot(conn, ns, branch, :history)
   end
 
+  get "/v1/ns/:ns/snapshots/:branch/events" do
+    snapshot(conn, ns, branch, :events)
+  end
+
   get "/v1/ns/:ns/snapshots/:branch/:revision" do
     snapshot(conn, ns, branch, {:revision, revision})
   end
@@ -1281,7 +1285,7 @@ defmodule Kitsunebi.HTTP.Router do
       )
       |> put_resp_header(
         "access-control-allow-headers",
-        "authorization, content-type, kitsunebi-passport, range, upload-complete, upload-offset, upload-length, upload-draft-interop-version"
+        "authorization, content-type, kitsunebi-passport, last-event-id, range, upload-complete, upload-offset, upload-length, upload-draft-interop-version"
       )
       |> put_resp_header("access-control-expose-headers", @exposed_headers)
       |> put_resp_header("access-control-max-age", "600")
