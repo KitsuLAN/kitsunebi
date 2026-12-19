@@ -81,11 +81,12 @@ defmodule Kitsunebi.MirrorTest do
   end
 
   # Версия на источнике: файлы, манифест, указатель с номером `seq`.
-  defp publish(ctx, seq, files) do
+  defp publish(ctx, seq, files, includes \\ []) do
     manifest =
       Jason.encode!(%{
         format: "kitsunebi-release/1",
         name: "Сборка",
+        includes: includes,
         version: "#{seq}",
         files:
           for(
@@ -205,6 +206,109 @@ defmodule Kitsunebi.MirrorTest do
     Agent.update(:fake_origin, &%{&1 | blobs: Map.put(&1.blobs, hex(good), good)})
     Mirror.sync_all()
     assert public(good).resp_body == good
+  end
+
+  test "nested includes survive collection, failed upgrade and disappear on replacement", ctx do
+    bytes = unique("knowledge")
+
+    leaf =
+      Jason.encode!(%{
+        format: "kitsunebi-release/1",
+        name: "base",
+        version: "1",
+        files: [%{path: "base.pgknowledge", blake3: hex(bytes), size: byte_size(bytes)}]
+      })
+
+    mid =
+      Jason.encode!(%{
+        format: "kitsunebi-release/1",
+        name: "mid",
+        version: "1",
+        files: [],
+        includes: [hex(leaf)]
+      })
+
+    first = publish(ctx, 1, [], [hex(mid), hex(leaf)])
+
+    Agent.update(:fake_origin, fn s ->
+      %{s | blobs: Map.merge(s.blobs, Map.new([bytes, leaf, mid], &{hex(&1), &1}))}
+    end)
+
+    Mirror.sync_all()
+    Kitsunebi.Store.collect(0)
+    for data <- [mid, leaf, bytes], do: assert(public(data).resp_body == data)
+
+    for {seq, missing} <- [{2, hex("absent")}, {3, "invalid"}] do
+      publish(ctx, seq, [], [missing])
+      Mirror.sync_all()
+      assert Jason.decode!(call(:get, release_path(ctx)).resp_body) == %{"pointers" => [first]}
+      assert public(bytes).resp_body == bytes
+    end
+
+    publish(ctx, 4, [{"other", unique("new")}])
+    Mirror.sync_all()
+    for data <- [mid, leaf, bytes], do: assert(public(data).status == 404)
+  end
+
+  test "failed graph bookkeeping rolls back pointer and both sets of references", ctx do
+    before_file = unique("previous")
+    after_file = unique("next")
+    publish(ctx, 1, [{"file", before_file}])
+    Mirror.sync_all()
+    publish(ctx, 2, [{"file", after_file}])
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+
+    Index.query(
+      "CREATE TEMP TRIGGER fail_graph BEFORE INSERT ON mirror_graphs BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+      []
+    )
+
+    try do
+      Mirror.sync_all()
+      assert Release.seq(ns, "Сборка") == 1
+      assert public(before_file).resp_body == before_file
+      assert public(after_file).status == 404
+    after
+      Index.query("DROP TRIGGER fail_graph", [])
+    end
+
+    Mirror.sync_all()
+    assert Release.seq(ns, "Сборка") == 2
+    assert public(after_file).resp_body == after_file
+  end
+
+  test "an old mirror can complete an unchanged signed version", ctx do
+    data = unique("legacy dependency")
+
+    child =
+      Jason.encode!(%{
+        format: "kitsunebi-release/1",
+        name: "dep",
+        version: "1",
+        files: [%{path: "demo", blake3: hex(data), size: byte_size(data)}]
+      })
+
+    publish(ctx, 1, [], [hex(child)])
+
+    Agent.update(:fake_origin, fn s ->
+      %{s | blobs: Map.merge(s.blobs, Map.new([data, child], &{hex(&1), &1}))}
+    end)
+
+    Mirror.sync_all()
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+    Index.query("DELETE FROM mirror_graphs WHERE ns = ?1", [ns])
+
+    for bytes <- [child, data] do
+      hash = Native.blake3_hash(bytes)
+      Index.query("DELETE FROM mirror_files WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
+      Kitsunebi.Store.unref(ns, hash)
+    end
+
+    Kitsunebi.Store.collect(0)
+    assert public(data).status == 404
+    Mirror.sync_all()
+    assert public(data).resp_body == data
+    assert Release.seq(ns, "Сборка") == 1
   end
 
   test "a pointer signed by someone the mirror does not follow is ignored", ctx do

@@ -31,6 +31,10 @@ defmodule Kitsunebi.Mirror do
   @interval 300_000
   @first_pass 10_000
   @timeout 60_000
+  @max_manifest 32 * 1024 * 1024
+  @manifest_budget 64 * 1024 * 1024
+  @max_includes 256
+  @max_files 200_000
   @max_json 4 * 1024 * 1024
   # Предел одного файла зеркала (1 ТиБ): файлы релиза приняты издателем, узел просто их держит.
   @max_file 1_099_511_627_776
@@ -98,29 +102,59 @@ defmodule Kitsunebi.Mirror do
     with {:ok, %{"pointers" => tokens}} when is_list(tokens) <-
            get_json(sources, "/v1/public/releases/" <> path) do
       for token <- tokens,
-          {:ok, %{issuer: ^issuer} = pointer} <- [Release.verify(token)],
-          pointer.seq > (Release.seq(ns, pointer.name) || 0),
+          {:ok, %{issuer: ^issuer, namespace: ^name} = pointer} <- [Release.verify(token)],
+          needs_sync?(ns, pointer, token),
           do: take(ns, pointer, token, sources)
     end
 
     :ok
   end
 
+  # Старое зеркало могло принять тот же подписанный указатель, удерживая
+  # только корень и прямые файлы. Один раз достраиваем граф без перевыпуска.
+  defp needs_sync?(ns, pointer, token) do
+    case Index.query(
+           """
+           SELECT r.seq, r.token, g.seq FROM releases r
+           LEFT JOIN mirror_graphs g ON g.ns = r.ns AND g.name = r.name
+           WHERE r.ns = ?1 AND r.name = ?2
+           """,
+           [ns, pointer.name]
+         ) do
+      [] -> true
+      [[seq, ^token, done]] -> pointer.manifest != nil and seq != done
+      [[seq, _, _]] -> pointer.seq > seq
+    end
+  end
+
   defp mine?({:ok, %{issuer: issuer}}, issuer), do: true
   defp mine?(_verified, _issuer), do: false
 
-  # Версия релиза: манифест и файлы — к себе, ссылки — на них, прежняя версия — прочь, указатель.
+  # Указатель, ссылки и отметку о полном графе меняем одной транзакцией.
   defp take(ns, %{manifest: nil} = pointer, token, _sources) do
-    hold(ns, pointer.name, MapSet.new())
-    Release.put(token)
+    Release.put(token, fn q ->
+      hold(q, ns, pointer.name, MapSet.new())
+      q.("DELETE FROM mirror_graphs WHERE ns = ?1 AND name = ?2", [ns, pointer.name])
+      :ok
+    end)
   end
 
   defp take(ns, pointer, token, sources) do
-    with :ok <- download(ns, pointer.manifest, sources),
-         {:ok, hashes} <- files_of(ns, pointer.manifest),
-         :ok <- Enum.reduce_while(hashes, :ok, &download_each(ns, &1, sources, &2)) do
-      hold(ns, pointer.name, MapSet.new([pointer.manifest | hashes]))
-      Release.put(token)
+    with {:ok, hashes} <-
+           closure(ns, sources, [pointer.manifest], MapSet.new(), MapSet.new(), @manifest_budget),
+         :ok <- Enum.reduce_while(hashes, :ok, &download_each(ns, &1, sources, &2)),
+         {:ok, _} <-
+           Release.put(token, fn q ->
+             hold(q, ns, pointer.name, hashes)
+
+             q.(
+               "INSERT OR REPLACE INTO mirror_graphs (ns, name, seq) VALUES (?1, ?2, ?3)",
+               [ns, pointer.name, pointer.seq]
+             )
+
+             :ok
+           end) do
+      :ok
     else
       error ->
         Logger.warning("зеркало: версия не взята, повтор в следующий проход: #{inspect(error)}")
@@ -129,22 +163,46 @@ defmodule Kitsunebi.Mirror do
   end
 
   defp download_each(ns, hash, sources, :ok) do
-    case download(ns, hash, sources) do
+    case download(ns, hash, sources, @max_file) do
       :ok -> {:cont, :ok}
       error -> {:halt, error}
     end
   end
 
-  # Адреса файлов из манифеста (формат проверят клиенты; зеркалу нужны только адреса).
-  defp files_of(ns, manifest) do
-    with {:ok, %{size: size}} <- Store.stat(ns, manifest),
-         body = ns |> Store.stream(manifest, 0, max(size - 1, 0)) |> Enum.join(),
-         {:ok, %{"files" => files}} when is_list(files) <- Jason.decode(body),
-         hashes = for(%{"blake3" => hex} <- files, {:ok, h} <- [decode_hash(hex)], do: h),
-         true <- length(hashes) == length(files) do
-      {:ok, Enum.uniq(hashes)}
-    else
-      _ -> {:error, :bad_manifest}
+  # Сначала проверяем граф манифестов. Повторный путь к общей зависимости
+  # не создаёт вторую ссылку. До успеха всего обхода старая версия остаётся.
+  defp closure(_, _, [], seen, files, _), do: {:ok, MapSet.union(seen, files)}
+
+  defp closure(ns, sources, [hash | rest], seen, files, budget) do
+    cond do
+      MapSet.member?(seen, hash) ->
+        closure(ns, sources, rest, seen, files, budget)
+
+      MapSet.size(seen) >= @max_includes + 1 or budget <= 0 ->
+        {:error, :manifest_limit}
+
+      true ->
+        limit = min(@max_manifest, budget)
+
+        with :ok <- download(ns, hash, sources, limit),
+             {:ok, %{size: size}} when size > 0 and size <= limit <- Store.stat(ns, hash),
+             body = ns |> Store.stream(hash, 0, size - 1) |> Enum.join(),
+             {:ok, %{"format" => "kitsunebi-release/1", "files" => entries} = manifest}
+             when is_list(entries) <- Jason.decode(body),
+             links when is_list(links) and length(links) <= @max_includes <-
+               Map.get(manifest, "includes", []),
+             children = for(hex <- links, {:ok, h} <- [decode_hash(hex)], do: h),
+             true <- length(children) == length(links),
+             true <- length(entries) <= @max_files,
+             hashes = for(%{"blake3" => hex} <- entries, {:ok, h} <- [decode_hash(hex)], do: h),
+             true <- length(hashes) == length(entries),
+             all = Enum.into(hashes, files),
+             true <- MapSet.size(all) <= @max_files do
+          closure(ns, sources, children ++ rest, MapSet.put(seen, hash), all, budget - size)
+        else
+          {:error, _} = error -> error
+          _ -> {:error, :bad_manifest}
+        end
     end
   end
 
@@ -154,17 +212,19 @@ defmodule Kitsunebi.Mirror do
   defp decode_hash(_hex), do: :error
 
   # Ссылки релиза — ровно на `wanted`: новое — ссылка, ушедшее из версии — снятие.
-  defp hold(ns, name, wanted) do
+  defp hold(q, ns, name, wanted) do
     held =
       MapSet.new(
-        Index.query("SELECT hash FROM mirror_files WHERE ns = ?1 AND name = ?2", [ns, name]),
+        q.("SELECT hash FROM mirror_files WHERE ns = ?1 AND name = ?2", [ns, name]),
         &hd/1
       )
 
     for hash <- MapSet.difference(wanted, held) do
-      Store.ref(ns, hash)
+      # Пока загружались остальные файлы, сборщик мог успеть удалить первый.
+      [[1]] = q.("SELECT 1 FROM objects WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
+      Store.ref_in(q, ns, hash)
 
-      Index.query("INSERT OR IGNORE INTO mirror_files (ns, name, hash) VALUES (?1, ?2, ?3)", [
+      q.("INSERT OR IGNORE INTO mirror_files (ns, name, hash) VALUES (?1, ?2, ?3)", [
         ns,
         name,
         {:blob, hash}
@@ -172,9 +232,9 @@ defmodule Kitsunebi.Mirror do
     end
 
     for hash <- MapSet.difference(held, wanted) do
-      Store.unref(ns, hash)
+      Store.unref_in(q, ns, hash)
 
-      Index.query("DELETE FROM mirror_files WHERE ns = ?1 AND name = ?2 AND hash = ?3", [
+      q.("DELETE FROM mirror_files WHERE ns = ?1 AND name = ?2 AND hash = ?3", [
         ns,
         name,
         {:blob, hash}
@@ -185,14 +245,14 @@ defmodule Kitsunebi.Mirror do
   end
 
   # Файл уже здесь — не качается; иначе — у источников по порядку, целиком, с проверкой адреса.
-  defp download(ns, hash, sources) do
+  defp download(ns, hash, sources, limit) do
     if match?({:ok, _}, Store.stat(ns, hash)) do
       :ok
     else
       hex = Base.encode16(hash, case: :lower)
 
       Enum.reduce_while(sources, {:error, :no_source}, fn source, _ ->
-        up = Store.upload(ns, @max_file)
+        up = Store.upload(ns, limit)
 
         with {:ok, up} <- stream(source <> "/v1/public/" <> hex, up, &Store.feed(&2, &1)),
              {:ok, _} <- Store.finish(up, expect: hash) do
