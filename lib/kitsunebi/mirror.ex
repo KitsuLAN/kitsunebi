@@ -31,10 +31,6 @@ defmodule Kitsunebi.Mirror do
   @interval 300_000
   @first_pass 10_000
   @timeout 60_000
-  @max_manifest 32 * 1024 * 1024
-  @manifest_budget 64 * 1024 * 1024
-  @max_includes 256
-  @max_files 200_000
   @max_json 4 * 1024 * 1024
   # Предел одного файла зеркала (1 ТиБ): файлы релиза приняты издателем, узел просто их держит.
   @max_file 1_099_511_627_776
@@ -89,7 +85,13 @@ defmodule Kitsunebi.Mirror do
 
   defp sync_namespace(issuer, name, sources) do
     ns = Index.ns_key(issuer, name)
-    :ok = Store.set_public(ns, issuer, name, true)
+
+    with :ok <- Store.set_public(ns, issuer, name, true) do
+      sync_public(ns, issuer, name, sources)
+    end
+  end
+
+  defp sync_public(ns, issuer, name, sources) do
     path = URI.encode(name, &URI.char_unreserved?/1)
 
     with {:ok, %{"sources" => tokens}} when is_list(tokens) <-
@@ -140,12 +142,14 @@ defmodule Kitsunebi.Mirror do
   end
 
   defp take(ns, pointer, token, sources) do
-    with {:ok, hashes} <-
-           closure(ns, sources, [pointer.manifest], MapSet.new(), MapSet.new(), @manifest_budget),
+    with {:ok, objects} <-
+           Kitsunebi.ManifestGraph.resolve(ns, pointer.manifest, &download(ns, &1, sources, &2)),
+         hashes = Map.keys(objects),
          :ok <- Enum.reduce_while(hashes, :ok, &download_each(ns, &1, sources, &2)),
          {:ok, _} <-
            Release.put(token, fn q ->
-             hold(q, ns, pointer.name, hashes)
+             true = Kitsunebi.ManifestGraph.present?(q, ns, objects)
+             hold(q, ns, pointer.name, MapSet.new(hashes))
 
              q.(
                "INSERT OR REPLACE INTO mirror_graphs (ns, name, seq) VALUES (?1, ?2, ?3)",
@@ -169,48 +173,6 @@ defmodule Kitsunebi.Mirror do
     end
   end
 
-  # Сначала проверяем граф манифестов. Повторный путь к общей зависимости
-  # не создаёт вторую ссылку. До успеха всего обхода старая версия остаётся.
-  defp closure(_, _, [], seen, files, _), do: {:ok, MapSet.union(seen, files)}
-
-  defp closure(ns, sources, [hash | rest], seen, files, budget) do
-    cond do
-      MapSet.member?(seen, hash) ->
-        closure(ns, sources, rest, seen, files, budget)
-
-      MapSet.size(seen) >= @max_includes + 1 or budget <= 0 ->
-        {:error, :manifest_limit}
-
-      true ->
-        limit = min(@max_manifest, budget)
-
-        with :ok <- download(ns, hash, sources, limit),
-             {:ok, %{size: size}} when size > 0 and size <= limit <- Store.stat(ns, hash),
-             body = ns |> Store.stream(hash, 0, size - 1) |> Enum.join(),
-             {:ok, %{"format" => "kitsunebi-release/1", "files" => entries} = manifest}
-             when is_list(entries) <- Jason.decode(body),
-             links when is_list(links) and length(links) <= @max_includes <-
-               Map.get(manifest, "includes", []),
-             children = for(hex <- links, {:ok, h} <- [decode_hash(hex)], do: h),
-             true <- length(children) == length(links),
-             true <- length(entries) <= @max_files,
-             hashes = for(%{"blake3" => hex} <- entries, {:ok, h} <- [decode_hash(hex)], do: h),
-             true <- length(hashes) == length(entries),
-             all = Enum.into(hashes, files),
-             true <- MapSet.size(all) <= @max_files do
-          closure(ns, sources, children ++ rest, MapSet.put(seen, hash), all, budget - size)
-        else
-          {:error, _} = error -> error
-          _ -> {:error, :bad_manifest}
-        end
-    end
-  end
-
-  defp decode_hash(hex) when is_binary(hex) and byte_size(hex) == 64,
-    do: Base.decode16(hex, case: :lower)
-
-  defp decode_hash(_hex), do: :error
-
   # Ссылки релиза — ровно на `wanted`: новое — ссылка, ушедшее из версии — снятие.
   defp hold(q, ns, name, wanted) do
     held =
@@ -220,8 +182,6 @@ defmodule Kitsunebi.Mirror do
       )
 
     for hash <- MapSet.difference(wanted, held) do
-      # Пока загружались остальные файлы, сборщик мог успеть удалить первый.
-      [[1]] = q.("SELECT 1 FROM objects WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
       Store.ref_in(q, ns, hash)
 
       q.("INSERT OR IGNORE INTO mirror_files (ns, name, hash) VALUES (?1, ?2, ?3)", [

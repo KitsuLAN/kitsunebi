@@ -20,6 +20,25 @@ const CHUNK_MIN: usize = 16 * 1024;
 const CHUNK_AVG: usize = 64 * 1024;
 const CHUNK_MAX: usize = 256 * 1024;
 
+/// Разбираем тот же манифест, что клиент. Подтверждаем адрес самих байтов.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn manifest_graph<'a>(env: Env<'a>, root: Binary, data: Binary) -> rustler::Term<'a> {
+    use rustler::Encoder;
+    if blake3::hash(data.as_slice()).as_bytes() != root.as_slice() {
+        return rustler::types::atom::error().encode(env);
+    }
+    let Ok(doc) = kitsunebi_core::release::Manifest::parse(data.as_slice()) else {
+        return rustler::types::atom::error().encode(env);
+    };
+    let files: Vec<_> = doc
+        .files
+        .iter()
+        .map(|f| (to_binary(env, &f.blake3), f.size))
+        .collect();
+    let children: Vec<_> = doc.includes.iter().map(|h| to_binary(env, h)).collect();
+    (rustler::types::atom::ok(), files, children).encode(env)
+}
+
 /// Потоковый BLAKE3: файл хешируется по мере прихода байтов.
 pub struct HasherResource(Mutex<blake3::Hasher>);
 

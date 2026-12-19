@@ -139,22 +139,26 @@ defmodule Kitsunebi.Retention do
         {:halt, {released, over}}
       else
         before = Store.live_bytes()
-        release(candidate)
-        {:cont, {released + 1, over - (before - Store.live_bytes())}}
+        count = if release(candidate), do: released + 1, else: released
+        {:cont, {count, over - (before - Store.live_bytes())}}
       end
     end)
     |> elem(0)
   end
 
   defp release(candidate) do
-    :ok = Store.release_copy(candidate.hash)
+    case Store.release_copy(candidate.hash) do
+      :protected ->
+        false
 
-    Logger.info(
-      "удержание: копия #{Base.encode16(candidate.hash, case: :lower)} отпущена" <>
-        if(candidate.healthy, do: " — рой здоров", else: " — нужно место")
-    )
+      :ok ->
+        Logger.info(
+          "удержание: копия #{Base.encode16(candidate.hash, case: :lower)} отпущена" <>
+            if(candidate.healthy, do: " — рой здоров", else: " — нужно место")
+        )
 
-    true
+        true
+    end
   end
 
   # На сколько байтов узел выйдет за бюджет, добавив `extra`; не больше нуля — уложится.

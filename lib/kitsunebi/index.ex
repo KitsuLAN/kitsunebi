@@ -133,6 +133,19 @@ defmodule Kitsunebi.Index do
       updated_at INTEGER NOT NULL)
     """,
     """
+    CREATE TABLE IF NOT EXISTS snapshot_revisions (
+      ns INTEGER NOT NULL, branch TEXT NOT NULL, revision INTEGER NOT NULL,
+      manifest BLOB NOT NULL, author TEXT NOT NULL, created_at INTEGER NOT NULL,
+      operation TEXT NOT NULL, restored_from INTEGER,
+      PRIMARY KEY (ns, branch, revision), UNIQUE (ns, branch, operation))
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS snapshot_objects (
+      ns INTEGER NOT NULL, branch TEXT NOT NULL, hash BLOB NOT NULL,
+      PRIMARY KEY (ns, branch, hash))
+    """,
+    "CREATE INDEX IF NOT EXISTS snapshot_objects_by_hash ON snapshot_objects (hash, ns)",
+    """
     CREATE TABLE IF NOT EXISTS mirror_graphs (
       ns INTEGER NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (ns, name))
     """,

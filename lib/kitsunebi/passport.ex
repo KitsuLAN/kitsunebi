@@ -43,6 +43,52 @@ defmodule Kitsunebi.Passport do
 
   def verify(_token, _action, _namespace, _hash, _now), do: {:error, :invalid}
 
+  @doc "Паспорта снимков принимаются только в заголовке. Ветвь обязательна, включая явное *."
+  def snapshot(token, action, ns, branch) do
+    with {:ok, claims} <- signed(token, "JWT"),
+         :ok <- check_time(claims, System.system_time(:second)),
+         :ok <- snapshot_scope(claims, action, ns),
+         true <- branch == nil or claims["branch"] in ["*", branch] do
+      {:ok, claims}
+    else
+      false -> {:error, :forbidden}
+      error -> error
+    end
+  end
+
+  defp snapshot_scope(claims, action, ns) do
+    branch = claims["branch"]
+    author = claims["sub"]
+
+    if claims["action"] == action and claims["namespace"] == ns and
+         (branch == "*" or Kitsunebi.Snapshots.valid?(branch)) and
+         ((action == "snapshot:read" and is_nil(claims["resource"])) or
+            (action == "snapshot:write" and is_binary(author) and byte_size(author) in 1..128 and
+               String.trim(author) != "")) do
+      :ok
+    else
+      {:error, :forbidden}
+    end
+  end
+
+  @doc "Обычное чтение или адрес из истории разрешённой ветви. Без обмена на короткий ключ."
+  def download_header(token, ns, hash) do
+    with {:ok, claims} <- signed(token, "JWT"),
+         :ok <- check_time(claims, System.system_time(:second)) do
+      if claims["action"] == "snapshot:read" do
+        with :ok <- snapshot_scope(claims, "snapshot:read", ns) do
+          key = Kitsunebi.Index.ns_key(claims["iss"], ns)
+
+          if Kitsunebi.Snapshots.contains?(key, claims["branch"], hash),
+            do: {:ok, claims},
+            else: {:error, :forbidden}
+        end
+      else
+        scope(claims, "cas:download", ns, hash)
+      end
+    end
+  end
+
   @doc """
   Паспорт на обмен для короткого ключа узла (Р366 KitsuLAN, `Kitsunebi.NodeKey`): подпись, срок и
   неймспейс — как у `verify/5`; действие — то, что ходит в адресах: скачивание или пропуск в рой,

@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.ManifestGraph do
+  @moduledoc "Проверка составного манифеста v1. Результат — адреса и ожидаемые размеры всех объектов."
+  alias Kitsunebi.{Native, Store}
+  @max_manifest 32 * 1024 * 1024
+  @budget 64 * 1024 * 1024
+
+  def resolve(ns, root, fetch \\ fn _, _ -> :ok end) do
+    visit(ns, fetch, [root], MapSet.new(), %{}, @budget)
+  end
+
+  defp visit(_, _, [], _, objects, _), do: {:ok, objects}
+
+  defp visit(ns, fetch, [hash | rest], seen, objects, budget) do
+    cond do
+      MapSet.member?(seen, hash) ->
+        visit(ns, fetch, rest, seen, objects, budget)
+
+      MapSet.size(seen) >= 257 or budget <= 0 ->
+        {:error, :manifest_limit}
+
+      true ->
+        limit = min(@max_manifest, budget)
+
+        with :ok <- fetch.(hash, limit),
+             {:ok, %{size: size, on_node: true}} when size > 0 and size <= limit <-
+               Store.stat(ns, hash),
+             {:ok, body} <- read(ns, hash, size),
+             {:ok, files, children} <- Native.manifest_graph(hash, body),
+             {:ok, all} <- merge([{hash, size} | files], objects),
+             true <- map_size(all) - MapSet.size(seen) - 1 <= 200_000 do
+          visit(ns, fetch, children ++ rest, MapSet.put(seen, hash), all, budget - size)
+        else
+          {:error, _} = error -> error
+          :not_found -> {:error, :missing_object}
+          {:ok, %{on_node: false}} -> {:error, :missing_object}
+          false -> {:error, :manifest_limit}
+          _ -> {:error, :bad_manifest}
+        end
+    end
+  end
+
+  defp read(ns, hash, size) do
+    {:ok, Store.stream(ns, hash, 0, size - 1) |> Enum.join()}
+  rescue
+    RuntimeError -> {:error, :storage_error}
+  end
+
+  # Под блокировкой индекса: за время обхода мог пройти сборщик.
+  def present?(q, ns, objects) do
+    Enum.all?(objects, fn {hash, size} ->
+      q.("SELECT size FROM objects WHERE ns=?1 AND hash=?2 AND on_node=1", [ns, {:blob, hash}]) ==
+        [[size]]
+    end)
+  end
+
+  defp merge(entries, objects) do
+    Enum.reduce_while(entries, {:ok, objects}, fn {hash, size}, {:ok, acc} ->
+      if Map.get(acc, hash, size) == size do
+        {:cont, {:ok, Map.put(acc, hash, size)}}
+      else
+        {:halt, {:error, :bad_manifest}}
+      end
+    end)
+  end
+end
