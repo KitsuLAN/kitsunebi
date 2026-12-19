@@ -4,3 +4,4 @@ data
 priv/native
 native/*/target
 .git
+reader/target

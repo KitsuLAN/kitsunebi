@@ -83,6 +83,8 @@ defmodule Kitsunebi.Native do
   @doc "Диск с каталогом (Ш6г): `{всего, свободно}` байтов или `nil`."
   def disk_space(_path), do: :erlang.nif_error(:nif_not_loaded)
 
+  def retire_local_shard(_dir, _id), do: :erlang.nif_error(:nif_not_loaded)
+
   def sha1(_data), do: :erlang.nif_error(:nif_not_loaded)
   def sha256(_data), do: :erlang.nif_error(:nif_not_loaded)
 end

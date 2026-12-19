@@ -664,7 +664,8 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
-  defp stream_body(conn, status, _ns, _hash, _first, _last, 0), do: send_resp(conn, status, "")
+  defp stream_body(conn, status, _ns, _hash, _first, _last, 0),
+    do: conn |> put_resp_header("content-length", "0") |> send_resp(status, "")
 
   defp stream_body(conn, status, ns, hash, first, last, _size) do
     conn = put_resp_header(conn, "content-length", Integer.to_string(last - first + 1))

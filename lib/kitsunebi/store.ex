@@ -1010,8 +1010,10 @@ defmodule Kitsunebi.Store do
               [System.system_time(:second) - retire_after | keep_params]
             ) do
         # На диске — файл, в S3 — объект (Р345).
-        Shards.delete(shard)
-        Index.query("DELETE FROM shards WHERE id = ?1", [shard])
+        # Если Reader открывает файлы, повторим удаление при следующей сборке.
+        if Shards.delete(shard) == :ok do
+          Index.query("DELETE FROM shards WHERE id = ?1", [shard])
+        end
       end
     end
 
