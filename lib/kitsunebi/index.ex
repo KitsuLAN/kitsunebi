@@ -172,8 +172,12 @@ defmodule Kitsunebi.Index do
   @doc "Строки запроса: список списков значений."
   def query(sql, params \\ []), do: GenServer.call(__MODULE__, {:query, sql, params}, :infinity)
 
-  @doc "Несколько запросов одной транзакцией; функция получает `query/2` этой транзакции."
-  def transaction(fun), do: GenServer.call(__MODULE__, {:transaction, fun}, :infinity)
+  @doc """
+  Функция получает запросы одной транзакции. SQL из prepared компилируется
+  один раз на транзакцию. Все параметры задаются заново при каждом вызове.
+  """
+  def transaction(fun, prepared \\ []),
+    do: GenServer.call(__MODULE__, {:transaction, fun, prepared}, :infinity)
 
   @impl true
   def init(opts) do
@@ -291,11 +295,11 @@ defmodule Kitsunebi.Index do
   @impl true
   def handle_call({:query, sql, params}, _from, conn), do: {:reply, run(conn, sql, params), conn}
 
-  def handle_call({:transaction, fun}, _from, conn) do
+  def handle_call({:transaction, fun, prepared}, _from, conn) do
     :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE")
 
     try do
-      result = fun.(fn sql, params -> run(conn, sql, params) end)
+      result = with_prepared(conn, prepared, %{}, fun)
       :ok = Sqlite3.execute(conn, "COMMIT")
       {:reply, result, conn}
     rescue
@@ -307,6 +311,30 @@ defmodule Kitsunebi.Index do
 
   @impl true
   def terminate(_reason, conn), do: Sqlite3.close(conn)
+
+  defp with_prepared(conn, [], prepared, fun) do
+    fun.(fn sql, params ->
+      case Map.fetch(prepared, sql) do
+        :error ->
+          run(conn, sql, params)
+
+        {:ok, statement} ->
+          :ok = Sqlite3.reset(statement)
+          :ok = Sqlite3.bind(statement, params)
+          collect(conn, statement, [])
+      end
+    end)
+  end
+
+  defp with_prepared(conn, [sql | rest], prepared, fun) do
+    {:ok, statement} = Sqlite3.prepare(conn, sql)
+
+    try do
+      with_prepared(conn, rest, Map.put(prepared, sql, statement), fun)
+    after
+      Sqlite3.release(conn, statement)
+    end
+  end
 
   defp run(conn, sql, params) do
     {:ok, statement} = Sqlite3.prepare(conn, sql)

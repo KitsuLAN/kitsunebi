@@ -296,4 +296,115 @@ defmodule Kitsunebi.SnapshotsTest do
 
     assert call(c, "/snapshots/main", read(c), :post, "{}").status == 403
   end
+
+  defp many_files(c) do
+    ns = Index.ns_key(c.issuer, c.ns)
+
+    objects =
+      for i <- 1..512 do
+        bytes = <<ns::signed-64, i::32>>
+        {Kitsunebi.Native.blake3_hash(bytes), bytes}
+      end
+
+    for batch <- Enum.chunk_every(objects, 128) do
+      {:ok, _} = Store.put_batch(ns, batch)
+    end
+
+    files =
+      objects
+      |> Enum.sort()
+      |> Enum.with_index(fn {hash, data}, i ->
+        %{path: "f#{i}", size: byte_size(data), blake3: Base.encode16(hash, case: :lower)}
+      end)
+
+    {ns, files}
+  end
+
+  defp held(ns), do: Index.query("SELECT count(*) FROM snapshot_objects WHERE ns=?1", [ns])
+
+  test "full groups, last short group, competing heads, repeats and restoration", c do
+    {ns, files} = many_files(c)
+    a = manifest(c, Enum.take(files, 511))
+    b = manifest(c, files)
+
+    tasks =
+      for root <- [a, b] do
+        Task.async(fn -> {root, post(c, "main", root, 0, root)} end)
+      end
+
+    [{winner, ok}, {loser, conflict}] =
+      Task.await_many(tasks) |> Enum.sort_by(fn {_, r} -> r.status end)
+
+    assert ok.status == 201
+    assert conflict.status == 409
+    assert json(conflict)["current"] == 1
+    assert held(ns) == if(winner == a, do: [[512]], else: [[513]])
+    assert post(c, "main", loser, 1, "second").status == 201
+    assert post(c, "main", winner, 0, winner).status == 200
+    assert held(ns) == [[514]]
+    assert json(post(c, "main", 1, 2, "restore"))["manifest"] == winner
+    assert held(ns) == [[514]]
+
+    for root <- [a, b, List.last(files).blake3] do
+      assert call(c, "/blob/" <> root, read(c)).status == 200
+    end
+  end
+
+  test "reject missing, offline and wrong-size objects across group boundaries without partial access",
+       c do
+    {ns, files} = many_files(c)
+
+    for {idx, size} <- [{0, 0}, {300, 13}, {511, 18_446_744_073_709_551_615}] do
+      bad = manifest(c, List.update_at(files, idx, &%{&1 | size: size}))
+      assert post(c, "main", bad, 0, "create").status == 422
+      assert held(ns) == [[0]]
+    end
+
+    missing =
+      manifest(c, files ++ [%{path: "absent", size: 12, blake3: String.duplicate("f", 64)}])
+
+    assert post(c, "main", missing, 0, "create").status == 422
+    root = manifest(c, files)
+    hash = Base.decode16!(Enum.at(files, 300).blake3, case: :lower)
+
+    set_local = fn value ->
+      Index.query("UPDATE objects SET on_node=?1 WHERE ns=?2 AND hash=?3", [
+        value,
+        ns,
+        {:blob, hash}
+      ])
+    end
+
+    try do
+      set_local.(0)
+      assert post(c, "main", root, 0, "create").status == 422
+      assert held(ns) == [[0]]
+    after
+      set_local.(1)
+    end
+
+    assert post(c, "main", root, 0, "create").status == 201
+    assert held(ns) == [[513]]
+  end
+
+  test "a late SQL failure rolls back every group and releases prepared statements", c do
+    {ns, files} = many_files(c)
+    root = manifest(c, files)
+
+    Index.query("""
+      CREATE TEMP TRIGGER fail_head BEFORE INSERT ON snapshot_revisions
+      WHEN NEW.ns = #{ns} BEGIN SELECT RAISE(ABORT,'test rollback'); END
+    """)
+
+    try do
+      assert post(c, "main", root, 0, "create").status == 500
+      assert held(ns) == [[0]]
+      assert call(c, "/snapshots/main", read(c)).status == 404
+    after
+      Index.query("DROP TRIGGER fail_head")
+    end
+
+    assert post(c, "main", root, 0, "create").status == 201
+    assert held(ns) == [[513]]
+  end
 end
