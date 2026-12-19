@@ -87,6 +87,41 @@ defmodule Kitsunebi.SnapshotsTest do
     call(c, "/snapshots/" <> branch, write(c, branch, author, target), :post, body)
   end
 
+  test "a split publication body preserves the next request on the same connection", c do
+    root = manifest(c)
+    body = Jason.encode!(%{operation: "split", expected: 0, manifest: root})
+    %{port: port, path: path} = URI.parse(c.base)
+
+    {:ok, socket} =
+      :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false, nodelay: true])
+
+    url = "#{path}/snapshots/main"
+
+    headers =
+      "POST #{url} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer #{write(c, "main", "a", root)}\r\nContent-Length: #{byte_size(body)}\r\n\r\n"
+
+    :ok = :gen_tcp.send(socket, headers)
+    # Give Bandit time to start reading the body separately from the headers.
+    Process.sleep(50)
+    :ok = :gen_tcp.send(socket, body)
+    {:ok, first} = :gen_tcp.recv(socket, 12, 2000)
+    assert first =~ "HTTP/1.1 201"
+
+    :ok =
+      :gen_tcp.send(
+        socket,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Padding: #{String.duplicate("x", 200)}\r\n\r\n"
+      )
+
+    rest =
+      Stream.repeatedly(fn -> :gen_tcp.recv(socket, 0, 2000) end)
+      |> Enum.take_while(&match?({:ok, _}, &1))
+      |> Enum.map_join(&elem(&1, 1))
+
+    :gen_tcp.close(socket)
+    assert rest =~ "HTTP/1.1 200"
+  end
+
   test "two HTTP authors, conflicting writes, replay after rollback and history", c do
     {a, _, _} = package(c, "alpha")
     {b, _, _} = package(c, "beta")
