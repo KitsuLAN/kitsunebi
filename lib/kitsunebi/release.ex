@@ -3,7 +3,7 @@ defmodule Kitsunebi.Release do
   @moduledoc """
   Указатели релизов публичных неймспейсов (Р307 KitsuLAN): «последний манифест такого-то названия в
   неймспейсе», с номером, подписанный издателем — подписантом неймспейса. Формат — `kitsunebi-core`
-  (`release`) и контракт `docs/contracts/kitsunebi_release.md` в KitsuLAN: JWS `EdDSA` с
+  (`release`) и контракт `docs/contracts/README.md`: JWS `EdDSA` с
   `typ: kitsunebi-release`, поля `iss`, `namespace`, `name`, `seq`, `manifest` (адрес; у отозванного
   релиза — `null`), `withdrawn`, `iat`. Манифест — обычный файл неймспейса; указатель — единственное
   изменяемое.

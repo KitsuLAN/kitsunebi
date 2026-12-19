@@ -8,7 +8,7 @@ defmodule Kitsunebi.ReleaseTest do
   alias Kitsunebi.{Passport, Release}
   alias Kitsunebi.HTTP.Router
 
-  # Общий вектор контракта (`docs/contracts/kitsunebi_release.md` в KitsuLAN, `kitsunebi-core`):
+  # Общий вектор контракта (`docs/contracts/README.md`, `kitsunebi-core`):
   # ключ из 32 байтов 7.
   @vector_issuer "kitsulan:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
   @vector_token "eyJhbGciOiJFZERTQSIsInR5cCI6ImtpdHN1bmViaS1yZWxlYXNlIn0.eyJpYXQiOjE3OTYwODMyMDAsImlzcyI6ImtpdHN1bGFuOmVhNGE2YzYzZTI5YzUyMGFiZWY1NTA3YjEzMmVjNWY5OTU0Nzc2YWViZWJlN2I5MjQyMWVlYTY5MTQ0NmQyMmMiLCJtYW5pZmVzdCI6IjVhOGJlMmVjNTZmOWYyNGM3YzFhNGNkNTVhNWE4ZTNhOGExYzNhMmJlMWU1M2UxYmQzYTBiNmRiZTdlNThjMjIiLCJuYW1lIjoi0KHQsdC-0YDQutCwIFdvVyIsIm5hbWVzcGFjZSI6ImtpdHN1bGFuOnB1YmxpYzoxIiwic2VxIjozLCJ3aXRoZHJhd24iOmZhbHNlfQ.eo8wXDXQj__LRJq3JlILHAOLwbDOl10T2x7sh5CRt9OYjtKbi03-G-w-uQg7Qwdi5GjA25n3zSrEVcpTwFxHAg"
@@ -46,16 +46,6 @@ defmodule Kitsunebi.ReleaseTest do
     |> Router.call(Router.init([]))
   end
 
-  defp jws(header, claims, private) do
-    input =
-      Base.url_encode64(Jason.encode!(header), padding: false) <>
-        "." <> Base.url_encode64(Jason.encode!(claims), padding: false)
-
-    input <>
-      "." <>
-      Base.url_encode64(:crypto.sign(:eddsa, :none, input, [private, :ed25519]), padding: false)
-  end
-
   defp pointer(ctx, fields) do
     %{
       "iss" => ctx.issuer,
@@ -67,7 +57,7 @@ defmodule Kitsunebi.ReleaseTest do
       "iat" => ctx.now
     }
     |> Map.merge(fields)
-    |> then(&jws(%{"alg" => "EdDSA", "typ" => "kitsunebi-release"}, &1, ctx.private))
+    |> Passport.sign(ctx.private, "kitsunebi-release")
   end
 
   defp upload(ctx, data) do
@@ -219,7 +209,7 @@ defmodule Kitsunebi.ReleaseTest do
       "withdrawn" => false
     }
 
-    assert jws(%{"alg" => "EdDSA", "typ" => "kitsunebi-release"}, claims, private) ==
+    assert Passport.sign(claims, private, "kitsunebi-release") ==
              @vector_token
   end
 
@@ -232,7 +222,7 @@ defmodule Kitsunebi.ReleaseTest do
       "iat" => ctx.now
     }
     |> Map.merge(fields)
-    |> then(&jws(%{"alg" => "EdDSA", "typ" => "kitsunebi-sources"}, &1, ctx.private))
+    |> Passport.sign(ctx.private, "kitsunebi-sources")
   end
 
   test "a list of sources is kept per public namespace and given back as it came", ctx do
@@ -325,7 +315,7 @@ defmodule Kitsunebi.ReleaseTest do
       "sources" => ["https://chat.example/files", "https://mirror.example"]
     }
 
-    assert jws(%{"alg" => "EdDSA", "typ" => "kitsunebi-sources"}, claims, private) ==
+    assert Passport.sign(claims, private, "kitsunebi-sources") ==
              @sources_token
 
     assert {:error, :invalid} = Release.verify_sources(@vector_token)

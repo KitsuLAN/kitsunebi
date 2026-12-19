@@ -2,7 +2,7 @@
 defmodule Kitsunebi.Passport do
   @moduledoc """
   Паспорт — короткоживущее разрешение на действие с файлами одного неймспейса (контракт
-  `docs/contracts/kitsunebi_passport.md` в KitsuLAN). JWT, подпись Ed25519 (`alg` — только `EdDSA`).
+  `docs/contracts/README.md`). JWT, подпись Ed25519 (`alg` — только `EdDSA`).
 
   - `iss` — `kitsulan:<hex открытого ключа, 64 символа>`; ключ берётся из самого `iss`, а доверяет
     узел только подписантам из своего списка (`trusted_issuers`).
@@ -89,8 +89,11 @@ defmodule Kitsunebi.Passport do
   def verify_node(_token, _action, _now), do: {:error, :invalid}
 
   @doc "Подписать паспорт ключом `private` (32 байта) — для тестов и инструментов."
-  def sign(claims, private) do
-    header = encode(%{"alg" => "EdDSA", "typ" => "JWT"})
+  def sign(claims, private), do: sign(claims, private, "JWT")
+
+  @doc "Подписать поля документа v1. Тип задаёт издатель, поля проверяет получатель."
+  def sign(claims, private, typ) when typ in ["JWT", "kitsunebi-release", "kitsunebi-sources"] do
+    header = encode(%{"alg" => "EdDSA", "typ" => typ})
     payload = encode(claims)
     input = header <> "." <> payload
     signature = :crypto.sign(:eddsa, :none, input, [private, :ed25519])
