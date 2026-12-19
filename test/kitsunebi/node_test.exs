@@ -12,7 +12,29 @@ defmodule Kitsunebi.NodeTest do
     {public, private} = :crypto.generate_key(:eddsa, :ed25519)
     {_, stranger} = :crypto.generate_key(:eddsa, :ed25519)
     issuer = Passport.issuer(public)
+
+    for key <- [
+          :trusted_issuers,
+          :admin_issuers,
+          :stats_issuers,
+          :trusted_issuers_file,
+          :admin_issuers_file,
+          :stats_issuers_file,
+          :follow
+        ] do
+      original = Application.fetch_env(:kitsunebi, key)
+      Application.delete_env(:kitsunebi, key)
+
+      on_exit(fn ->
+        case original do
+          {:ok, value} -> Application.put_env(:kitsunebi, key, value)
+          :error -> Application.delete_env(:kitsunebi, key)
+        end
+      end)
+    end
+
     Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
+    Application.put_env(:kitsunebi, :admin_issuers, [issuer])
     on_exit(fn -> Settings.put_max_bytes(nil) end)
     Stats.forget()
     now = System.system_time(:second)
@@ -23,7 +45,12 @@ defmodule Kitsunebi.NodeTest do
       |> Passport.sign(key || private)
     end
 
-    %{sign: sign, stranger: stranger, ns: "kitsulan:guild:#{System.unique_integer([:positive])}"}
+    %{
+      issuer: issuer,
+      sign: sign,
+      stranger: stranger,
+      ns: "kitsulan:guild:#{System.unique_integer([:positive])}"
+    }
   end
 
   defp call(method, path, token, body \\ "") do
@@ -44,6 +71,90 @@ defmodule Kitsunebi.NodeTest do
 
     conn = call(:put, "/v1/ns/#{ctx.ns}/blob", token, data)
     assert conn.status == 201
+  end
+
+  defp another(ctx) do
+    {public, private} = :crypto.generate_key(:eddsa, :ed25519)
+    issuer = Passport.issuer(public)
+
+    %{
+      ctx
+      | issuer: issuer,
+        sign: fn claims, _ -> ctx.sign.(Map.put(claims, "iss", issuer), private) end
+    }
+  end
+
+  defp no_settings(ctx, status) do
+    token = node(ctx, "node:settings")
+    assert call(:get, "/v1/node/settings", token).status == status
+    assert call(:put, "/v1/node/settings", token, ~s({"max_bytes":123})).status == status
+    assert Settings.max_bytes() == nil
+  end
+
+  test "same namespace, separate usage and settings", ctx do
+    publisher = another(ctx)
+    Application.put_env(:kitsunebi, :trusted_issuers, [ctx.issuer, publisher.issuer])
+    upload(ctx, "first")
+    upload(publisher, "second")
+    request = Jason.encode!(%{namespaces: [ctx.ns], issuer: ctx.issuer})
+
+    for action <- ["node:usage", "node:stats"] do
+      token = node(publisher, action)
+      assert call(:get, "/v1/node/stats", token).status == 403
+      assert body(call(:post, "/v1/node/usage", token, request))[ctx.ns]["bytes"] == 6
+    end
+
+    assert call(:get, "/v1/node/stats", node(ctx, "node:usage")).status == 403
+    no_settings(publisher, 403)
+    assert call(:get, "/v1/node/settings", node(ctx, "node:settings")).status == 200
+  end
+
+  test "following a public issuer grants no passport rights", ctx do
+    mirror = another(ctx)
+    Application.put_env(:kitsunebi, :follow, [mirror.issuer <> "@https://example.org"])
+    assert mirror.issuer in Kitsunebi.Follow.issuers()
+    no_settings(mirror, 401)
+    assert call(:get, "/v1/node/stats", node(mirror, "node:stats")).status == 401
+    denied_upload(mirror)
+  end
+
+  defp denied_upload(ctx) do
+    token = ctx.sign.(%{"action" => "cas:upload", "namespace" => ctx.ns, "max_bytes" => 100}, nil)
+    assert call(:put, "/v1/ns/#{ctx.ns}/blob", token, "private").status == 401
+  end
+
+  @tag :tmp_dir
+  test "roles are explicit and a file revocation takes effect on the next request", ctx do
+    path = Path.join(ctx.tmp_dir, "admins")
+    Application.delete_env(:kitsunebi, :admin_issuers)
+    no_settings(ctx, 403)
+    Application.put_env(:kitsunebi, :admin_issuers_file, path)
+    no_settings(ctx, 403)
+    assert call(:get, "/v1/node/stats", node(ctx, "node:stats")).status == 403
+    File.write!(path, ctx.issuer <> "\n")
+    token = node(ctx, "node:settings")
+    assert call(:get, "/v1/node/settings", token).status == 200
+    File.write!(path, another(ctx).issuer)
+    assert call(:get, "/v1/node/settings", token).status == 403
+    File.write!(path, ctx.issuer)
+    assert call(:get, "/v1/node/settings", token).status == 200
+    File.rm!(path)
+    no_settings(ctx, 403)
+  end
+
+  test "administration and observation alone grant no file or usage rights", ctx do
+    observer = another(ctx)
+    Application.put_env(:kitsunebi, :trusted_issuers, [])
+    Application.put_env(:kitsunebi, :stats_issuers, [observer.issuer])
+    no_settings(observer, 403)
+    assert call(:get, "/v1/node/settings", node(ctx, "node:settings")).status == 200
+
+    for signer <- [ctx, observer] do
+      denied_upload(signer)
+      token = node(signer, "node:stats")
+      assert call(:get, "/v1/node/stats", token).status == 200
+      assert call(:post, "/v1/node/usage", token, ~s({"namespaces":[]})).status == 403
+    end
   end
 
   test "statistics: space, files, swarm, maintenance and build; counted at most once a minute",
@@ -148,6 +259,9 @@ defmodule Kitsunebi.NodeTest do
     # Паспорт неймспейса — не паспорт узла.
     scoped = ctx.sign.(%{"action" => "node:stats", "namespace" => ctx.ns}, nil)
     assert call(:get, "/v1/node/stats", scoped).status == 403
+
+    scoped_file = ctx.sign.(%{"action" => "node:settings", "resource" => "*"}, nil)
+    assert call(:get, "/v1/node/settings", scoped_file).status == 403
 
     download =
       ctx.sign.(%{"action" => "cas:download", "namespace" => ctx.ns, "resource" => "*"}, nil)

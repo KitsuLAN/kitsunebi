@@ -17,9 +17,8 @@ defmodule Kitsunebi.Passport do
     неймспейса (`btih:<hex>` — хеш анонса, 20 байтов; Р357).
   - `ns:public` — сделать неймспейс публичным или снова закрытым (Р307 KitsuLAN): его файлы читаются
     без паспорта. Только подписанту неймспейса, без файла.
-  - Узел целиком (Р299, панель администратора KitsuLAN): `node:stats` — статистика, `node:settings` —
-    настройки; без неймспейса (`verify_node/2`). Узел доверяет их всякому подписанту из списка: в
-    Compose KitsuLAN он один — ядро своего инстанса; объём неймспейсов — только своих.
+  - Без неймспейса и файла: расход издателя (`node:usage`), статистика наблюдателей
+    и администраторов (`node:stats`), настройки администраторов (`node:settings`).
   - `iat` и `exp` обязательны; часы сверяются с допуском. Срок проверяется только в начале запроса:
     большая загрузка может длиться дольше паспорта.
   """
@@ -71,22 +70,51 @@ defmodule Kitsunebi.Passport do
   defp file_resource?(_), do: false
 
   @doc """
-  Проверить паспорт на действие с узлом целиком (Р299): `node:stats` или `node:settings`, без
-  неймспейса и файла. Ошибки — как у `verify/5`.
+  Проверить полномочия подписанта для маршрута узла. Старый паспорт `node:stats`
+  принимается для расхода собственных пространств издателя (Р299).
   """
   def verify_node(token, action, now \\ System.system_time(:second))
 
   def verify_node(token, action, now)
-      when is_binary(token) and action in ["node:stats", "node:settings"] do
-    with {:ok, claims} <- signed(token, "JWT"),
+      when is_binary(token) and action in ["node:usage", "node:stats", "node:settings"] do
+    publishers = trusted_issuers()
+    admins = role_issuers(:admin_issuers, :admin_issuers_file)
+    observers = role_issuers(:stats_issuers, :stats_issuers_file)
+
+    allowed =
+      case action do
+        "node:usage" -> publishers
+        "node:stats" -> admins ++ observers
+        "node:settings" -> admins
+      end
+
+    with {:ok, claims} <- signed(token, "JWT", publishers ++ admins ++ observers),
          :ok <- check_time(claims, now) do
-      if claims["action"] == action and claims["namespace"] in [nil, ""],
-        do: {:ok, claims},
-        else: {:error, :forbidden}
+      matches =
+        claims["action"] == action or
+          (action == "node:usage" and claims["action"] == "node:stats")
+
+      if matches and claims["iss"] in allowed and claims["namespace"] in [nil, ""] and
+           claims["resource"] in [nil, ""],
+         do: {:ok, claims},
+         else: {:error, :forbidden}
     end
   end
 
   def verify_node(_token, _action, _now), do: {:error, :invalid}
+
+  # На редких запросах панели читаем списки заново, чтобы отзыв действовал
+  # даже при двух заменах файла в одну секунду.
+  defp role_issuers(key, file_key) do
+    configured = Application.get_env(:kitsunebi, key, [])
+
+    with path when is_binary(path) <- Application.get_env(:kitsunebi, file_key),
+         {:ok, data} <- File.read(path) do
+      configured ++ String.split(data, ~r/\s+/, trim: true)
+    else
+      _ -> configured
+    end
+  end
 
   @doc "Подписать паспорт ключом `private` (32 байта) — для тестов и инструментов."
   def sign(claims, private), do: sign(claims, private, "JWT")

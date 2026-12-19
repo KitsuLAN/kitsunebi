@@ -2,10 +2,10 @@
 defmodule Kitsunebi.HTTP.Node do
   @moduledoc """
   Узел целиком — для ядра KitsuLAN, его панели администратора (Р299). Паспорт — без неймспейса, с
-  действием `node:stats` или `node:settings` (`Kitsunebi.Passport.verify_node/2`):
+  действием `node:usage`, `node:stats` или `node:settings` (`Kitsunebi.Passport.verify_node/2`):
 
   - `GET /v1/node/stats` (`node:stats`) — статистика узла (`Kitsunebi.Stats`), не старше минуты.
-  - `POST /v1/node/usage` (`node:stats`), тело `{"namespaces": [имя, …]}` — до 1000 имён: сколько
+  - `POST /v1/node/usage` (`node:usage` или прежнее `node:stats`), тело `{"namespaces": [имя, …]}` — до 1000 имён: сколько
     файлов и байтов в каждом неймспейсе подписанта паспорта (Р300).
   - `GET /v1/node/settings` и `PUT` (`node:settings`) — настройки узла (`Kitsunebi.Settings`):
     `{"max_bytes": байты | null}` — бюджет (`null` — 90 % диска); в ответе ещё бюджет в действии
@@ -31,7 +31,7 @@ defmodule Kitsunebi.HTTP.Node do
   end
 
   post "/usage" do
-    with {:ok, claims} <- authorize(conn, "node:stats"),
+    with {:ok, claims} <- authorize(conn, "node:usage"),
          {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 300_000),
          {:ok, %{"namespaces" => names}} when is_list(names) <- Jason.decode(body),
          true <- length(names) <= Stats.max_namespaces(),
