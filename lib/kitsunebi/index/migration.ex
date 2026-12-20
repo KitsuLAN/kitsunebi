@@ -75,7 +75,22 @@ defmodule Kitsunebi.Index.Migration do
            scalar(db, "SELECT count(*) FROM sqlite_schema WHERE type='table'") > 0,
          do: space!(db, path)
 
-      if source == 14, do: validate!(db, 14)
+      if source == 14 do
+        # До К6 схема 14 ещё не содержала снимков. Наличие таблицы
+        # ревизий при утрате ссылок означает повреждение базы.
+        if not exists?(db, "snapshot_revisions") and not exists?(db, "snapshot_objects") do
+          exec!(db, """
+          CREATE TABLE snapshot_objects (
+            ns INTEGER NOT NULL, branch TEXT NOT NULL, hash BLOB NOT NULL,
+            PRIMARY KEY (ns,branch,hash))
+          """)
+
+          exec!(db, "CREATE INDEX snapshot_objects_by_hash ON snapshot_objects(hash,ns)")
+        end
+
+        validate!(db, 14)
+      end
+
       legacy.()
 
       if source < @version do
