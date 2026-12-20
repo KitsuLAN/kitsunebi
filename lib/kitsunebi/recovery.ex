@@ -8,6 +8,97 @@ defmodule Kitsunebi.Recovery do
   alias Exqlite.Sqlite3
   alias Kitsunebi.{Index, Native, Shards}
 
+  @doc "Проверка всех ревизий ветви в отдельно восстановленной локальной копии."
+  def snapshot_receipt!(dir, issuer, namespace, branch) do
+    {:ok, _} = Application.ensure_all_started(:exqlite)
+    path = Path.join(dir, "index.sqlite3")
+    live = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), "index.sqlite3")
+
+    if File.exists?(live) do
+      fields = [:major_device, :minor_device, :inode]
+      check(Map.take(File.stat!(path), fields) != Map.take(File.stat!(live), fields), :live_index)
+    end
+
+    ns = Index.ns_key(issuer, namespace)
+
+    database(dir, "index.sqlite3", fn db ->
+      :ok = Sqlite3.execute(db, "BEGIN")
+
+      history =
+        fold(db, Kitsunebi.SnapshotPreview.history_sql(), [ns, branch], [], fn row, acc ->
+          [row | acc]
+        end)
+        |> Enum.reverse()
+
+      check(length(history) in 1..50_000, :history)
+
+      loader = fn hash, max ->
+        bytes =
+          fold(
+            db,
+            """
+            SELECT c.hash,c.shard,c.offset,c.size,s.length
+            FROM object_chunks m JOIN chunks c ON c.hash=m.chunk
+            JOIN shards s ON s.id=c.shard AND s.retired_at IS NULL
+            WHERE m.ns=?1 AND m.object=?2 ORDER BY m.idx
+            """,
+            [ns, {:blob, hash}],
+            {[], 0},
+            fn location, {acc, n} ->
+              part = chunk(dir, location)
+              check(n + byte_size(part) <= max, :manifest_limit)
+              {[part | acc], n + byte_size(part)}
+            end
+          )
+          |> elem(0)
+          |> Enum.reverse()
+          |> IO.iodata_to_binary()
+
+        check(Native.blake3_hash(bytes) == hash, :manifest_digest)
+        {:ok, bytes}
+      end
+
+      roots = for [_, _, root | _] <- history, uniq: true, do: root
+
+      objects =
+        Enum.reduce(roots, %{}, fn root, acc ->
+          {:ok, graph} = Kitsunebi.ManifestGraph.resolve_with(root, loader)
+
+          Map.merge(acc, graph, fn _, a, b ->
+            check(a == b, :size)
+            a
+          end)
+        end)
+
+      count =
+        fold(
+          db,
+          """
+          SELECT b.hash,o.size,t.size FROM snapshot_objects b
+          LEFT JOIN objects o ON o.ns=b.ns AND o.hash=b.hash AND o.on_node=1
+          LEFT JOIN outboards t ON t.hash=b.hash
+          WHERE b.ns=?1 AND b.branch=?2
+          """,
+          [ns, branch],
+          0,
+          fn [hash, size, proof], n ->
+            check(is_integer(size) and Map.get(objects, hash) == size, :snapshot_object)
+            verify_object(db, dir, ns, hash, size, proof)
+            n + 1
+          end
+        )
+
+      check(count == map_size(objects), :snapshot_union)
+
+      Kitsunebi.NodeKey.snapshot_receipt(
+        File.read!(Path.join(dir, "node_key")),
+        ns,
+        branch,
+        history
+      )
+    end)
+  end
+
   def verify!(dir), do: verify!(dir, dir)
 
   def verify!(dir, traffic_dir) do

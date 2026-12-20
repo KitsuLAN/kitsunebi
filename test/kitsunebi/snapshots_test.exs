@@ -692,4 +692,160 @@ defmodule Kitsunebi.SnapshotsTest do
              "quota_bytes_after_grace" => 0
            } = preview(c, %{keep_last: 1})
   end
+
+  defp backup(c, dir) do
+    live = Application.fetch_env!(:kitsunebi, :data_dir)
+    File.mkdir_p!(dir)
+    Index.query("VACUUM INTO ?1", [Path.join(dir, "index.sqlite3")])
+    File.cp!(Path.join(live, "node_key"), Path.join(dir, "node_key"))
+    File.cp_r!(Path.join(live, "shards"), Path.join(dir, "shards"))
+    Kitsunebi.Recovery.snapshot_receipt!(dir, c.issuer, c.ns, "main")
+  end
+
+  defp pin(c, n, flag) do
+    resource = if flag, do: "pin:#{n}", else: "unpin:#{n}"
+    grant = sign(c, "snapshot:pin", %{"branch" => "main", "resource" => resource})
+    call(c, "/snapshots/main/pin", grant, :post, Jason.encode!(%{revision: n, pinned: flag}))
+  end
+
+  defp prune(c, report, receipt, policy) do
+    grant =
+      sign(c, "snapshot:prune", %{"branch" => "main", "resource" => "prune:" <> report["plan"]})
+
+    body =
+      Jason.encode!(%{
+        plan: report["plan"],
+        as_of: report["as_of"],
+        policy: policy,
+        backup: receipt
+      })
+
+    call(c, "/snapshots/main/prune", grant, :post, body)
+  end
+
+  @tag :tmp_dir
+  test "confirmed pruning, shared objects, gaps, retry and offline recovery", c do
+    ns = Index.ns_key(c.issuer, c.ns)
+    {root, child, data} = package(c, :crypto.strong_rand_bytes(70000))
+    {other, _, _} = package(c, "retained")
+    assert post(c, "main", other, 0, "first").status == 201
+    assert post(c, "main", root, 1, "second").status == 201
+    assert post(c, "main", 1, 2, "restore").status == 201
+    assert post(c, "other", child, 0, "shared").status == 201
+    policy = %{"keep_last" => 1}
+    report = preview(c, policy)
+    receipt = backup(c, c.tmp_dir)
+    assert prune(c, report, String.duplicate("0", 64), policy).status == 403
+    assert prune(c, report, receipt, %{"keep_last" => 2}).status == 409
+    assert pin(c, 99, true).status == 404
+    assert pin(c, 1, true).status == 200
+    assert %{"pinned" => [1], "candidates" => [2]} = preview(c, policy)
+    assert prune(c, report, receipt, policy).status == 409
+    assert pin(c, 1, false).status == 200
+    assert prune(c, report, receipt, policy).status == 409
+    report = preview(c, policy)
+    assert %{"removed" => 2, "replay" => false} = json(prune(c, report, receipt, policy))
+    assert %{"removed" => 2, "replay" => true} = json(prune(c, report, receipt, policy))
+    assert call(c, "/snapshots/main/1", read(c)).status == 404
+    assert %{"restored_from" => 1, "revision" => 3} = json(call(c, "/snapshots/main", read(c)))
+    assert [{:reset, %{revision: 3}}] = Kitsunebi.Snapshots.events(ns, "main", 2)
+    assert post(c, "main", root, 1, "second").status == 410
+    assert post(c, "main", 2, 3, "gone").status == 404
+    assert call(c, "/blob/#{data}/verified", read(c)).status == 403
+    assert call(c, "/blob/#{data}/verified", read(c, "other")).status == 200
+    Store.collect(-1)
+    assert :not_found = Store.stat(ns, Base.decode16!(root, case: :lower))
+    assert call(c, "/blob/#{data}/verified", read(c, "other")).status == 200
+    assert post(c, "main", 3, 3, "next").status == 201
+    assert ^receipt = Kitsunebi.Recovery.snapshot_receipt!(c.tmp_dir, c.issuer, c.ns, "main")
+  end
+
+  @tag :tmp_dir
+  test "rollback on interrupted union replacement, pinned revision and stale backup", c do
+    ns = Index.ns_key(c.issuer, c.ns)
+    {old, _, _} = package(c, "keep")
+    {root, _, _} = package(c, "remove")
+    latest = manifest(c)
+    assert post(c, "main", old, 0, "old").status == 201
+    assert pin(c, 1, true).status == 200
+    assert post(c, "main", root, 1, "to-remove").status == 201
+    assert post(c, "main", latest, 2, "recent").status == 201
+    receipt = backup(c, c.tmp_dir)
+    policy = %{"keep_last" => 1}
+    report = preview(c, policy)
+
+    Index.query(
+      "CREATE TEMP TRIGGER fail_union BEFORE INSERT ON snapshot_objects BEGIN SELECT RAISE(ABORT,'test'); END"
+    )
+
+    try do
+      assert prune(c, report, receipt, policy).status == 500
+    after
+      Index.query("DROP TRIGGER fail_union")
+    end
+
+    assert call(c, "/snapshots/main/2", read(c)).status == 200
+    assert Kitsunebi.Snapshots.contains?(ns, "main", Base.decode16!(root, case: :lower))
+    assert post(c, "main", latest, 3, "race").status == 201
+    assert prune(c, report, receipt, policy).status == 409
+    assert prune(c, preview(c, policy), receipt, policy).status == 403
+    receipt = backup(c, Path.join(c.tmp_dir, "fresh"))
+    assert %{"removed" => 2} = json(prune(c, preview(c, policy), receipt, policy))
+    assert post(c, "main", 1, 4, "restored-pin").status == 201
+    assert preview(c, policy)["pinned"] == [1]
+    reopened = Path.join(c.tmp_dir, "reopened")
+    after_receipt = backup(c, reopened)
+    {:ok, db} = Index.init(path: Path.join(reopened, "index.sqlite3"))
+
+    try do
+      for {table, expected} <- [
+            {"snapshot_pins", 1},
+            {"snapshot_removed", 2},
+            {"snapshot_prunes", 1}
+          ] do
+        {:ok, stmt} =
+          Exqlite.Sqlite3.prepare(
+            db,
+            "SELECT count(*) FROM " <> table <> " WHERE ns=?1 AND branch='main'"
+          )
+
+        :ok = Exqlite.Sqlite3.bind(stmt, [ns])
+        assert {:ok, [[^expected]]} = Exqlite.Sqlite3.fetch_all(db, stmt)
+        Exqlite.Sqlite3.release(db, stmt)
+      end
+    after
+      Exqlite.Sqlite3.close(db)
+    end
+
+    assert ^after_receipt = Kitsunebi.Recovery.snapshot_receipt!(reopened, c.issuer, c.ns, "main")
+    assert call(c, "/snapshots/main/pin", read(c), :post, "{}").status == 403
+
+    assert call(
+             c,
+             "/snapshots/main/prune",
+             sign(c, "snapshot:preview", %{"branch" => "main"}),
+             :post,
+             "{}"
+           ).status == 403
+
+    for path <- Path.wildcard(Path.join(c.tmp_dir, "shards/*.shard")), do: File.write!(path, "")
+
+    assert_raise RuntimeError, fn ->
+      Kitsunebi.Recovery.snapshot_receipt!(c.tmp_dir, c.issuer, c.ns, "main")
+    end
+  end
+
+  test "collection honors explicit file pins and unexpired holds", c do
+    ns = Index.ns_key(c.issuer, c.ns)
+    hash = Base.decode16!(upload(c, "pinned data"), case: :lower)
+    timed = Base.decode16!(upload(c, "held data"), case: :lower)
+    Store.hold(ns, hash, {:pin, true})
+    Store.hold(ns, timed, {:until, System.system_time(:second) + 600})
+    Store.collect(-1)
+    assert {:ok, _} = Store.stat(ns, hash)
+    assert {:ok, _} = Store.stat(ns, timed)
+    Store.hold(ns, hash, {:pin, false})
+    Store.collect(-1)
+    assert :not_found = Store.stat(ns, hash)
+  end
 end

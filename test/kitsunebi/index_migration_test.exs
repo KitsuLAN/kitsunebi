@@ -65,7 +65,16 @@ defmodule Kitsunebi.IndexMigrationTest do
     start(path)
     assert [[15]] == query(path, "PRAGMA user_version")
 
-    assert [["object_chunks"], ["outboards"], ["publisher_replication"], ["snapshot_objects"]] ==
+    assert [
+             ["object_chunks"],
+             ["outboards"],
+             ["publisher_replication"],
+             ["snapshot_objects"],
+             ["snapshot_pin_versions"],
+             ["snapshot_pins"],
+             ["snapshot_prunes"],
+             ["snapshot_removed"]
+           ] ==
              query(path, "SELECT name FROM pragma_table_list WHERE wr=1 ORDER BY name")
 
     assert [[127]] == query(path, "SELECT start FROM object_chunks")

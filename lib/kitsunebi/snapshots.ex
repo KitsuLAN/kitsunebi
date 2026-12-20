@@ -2,7 +2,7 @@
 defmodule Kitsunebi.Snapshots do
   @moduledoc """
   Приватная история на одном ведущем узле. Ключ ветви — неймспейс подписанта
-  и имя. Ревизии только добавляются. Объекты удерживаются отдельно от cas:ref
+  и имя. Номера ревизий не переиспользуются. Объекты удерживаются отдельно от cas:ref
   один раз на ветвь, пока существует вся история.
   """
   alias Kitsunebi.{Index, ManifestGraph, SnapshotEvents, SnapshotObjects}
@@ -96,15 +96,12 @@ defmodule Kitsunebi.Snapshots do
       {:ok, head} when head.revision < cursor or head.revision - cursor > 100 ->
         [{:reset, head}]
 
-      {:ok, head} when head.revision == cursor + 1 ->
-        [{:snapshot, head}]
-
       {:ok, head} ->
         rows =
           Index.query(
             """
               SELECT #{@fields} FROM snapshot_revisions WHERE ns=?1 AND branch=?2
-              AND revision>?3 AND revision<=?4 ORDER BY revision
+              AND revision>?3 AND revision<=?4 AND (?3=0 OR EXISTS (SELECT 1 FROM snapshot_revisions WHERE ns=?1 AND branch=?2 AND revision=?3)) ORDER BY revision
             """,
             [ns, branch, cursor, head.revision]
           )
@@ -202,11 +199,26 @@ defmodule Kitsunebi.Snapshots do
           )
 
         cond do
+          q.("SELECT 1 FROM snapshot_removed WHERE ns=?1 AND branch=?2 AND operation=?3", [
+            p.ns,
+            p.branch,
+            p.op
+          ]) != [] ->
+            {:error, :operation_removed}
+
           current != p.expected ->
             {:conflict, current}
 
           q.("SELECT 1 FROM public_namespaces WHERE ns=?1", [p.ns]) != [] ->
             {:error, :public_namespace}
+
+          is_integer(p.target) and
+              q.("SELECT 1 FROM snapshot_revisions WHERE ns=?1 AND branch=?2 AND revision=?3", [
+                p.ns,
+                p.branch,
+                p.target
+              ]) == [] ->
+            {:error, :not_found}
 
           true ->
             :ready

@@ -6,17 +6,33 @@ defmodule Kitsunebi.HTTP.Snapshots do
 
   # В отличие от чтения истории не регистрируем старые пространства
   # через Quota.bind. Проверка не создаёт строк даже для пустой ветви.
-  def preview(conn, token, ns, branch, scope) do
+  def preview(conn, token, ns, branch, scope),
+    do: manage(conn, token, ns, branch, "snapshot:preview", scope)
+
+  def manage(conn, token, ns, branch, action, scope \\ :publisher) do
     conn = put_resp_header(conn, "cache-control", "private, no-store")
 
-    with {:ok, claims} <- Kitsunebi.Passport.snapshot(token, "snapshot:preview", ns, branch),
+    with {:ok, claims} <- Kitsunebi.Passport.snapshot(token, action, ns, branch),
          true <- Snapshots.valid?(branch) do
-      case read_body(conn, length: 65_536) do
+      case read_body(conn, length: if(action == "snapshot:prune", do: 131_072, else: 65536)) do
         {:ok, bytes, conn} ->
           case Jason.decode(bytes) do
             {:ok, policy} when is_map(policy) ->
               key = Kitsunebi.Index.ns_key(claims["iss"], ns)
-              respond(conn, Kitsunebi.SnapshotPreview.run(key, branch, policy, scope))
+
+              result =
+                case action do
+                  "snapshot:preview" ->
+                    Kitsunebi.SnapshotPreview.run(key, branch, policy, scope)
+
+                  "snapshot:pin" ->
+                    Kitsunebi.SnapshotRetention.pin(key, branch, claims, policy)
+
+                  "snapshot:prune" ->
+                    Kitsunebi.SnapshotRetention.prune(key, branch, claims, policy)
+                end
+
+              respond(conn, result)
 
             _ ->
               error(conn, 400, :bad_request)
@@ -107,6 +123,12 @@ defmodule Kitsunebi.HTTP.Snapshots do
 
       {:error, reason} when reason in [:missing_object, :manifest_limit, :bad_manifest] ->
         error(conn, 422, reason)
+
+      {:error, :operation_removed} ->
+        error(conn, 410, :operation_removed)
+
+      {:error, :backup_required} ->
+        error(conn, 403, :backup_required)
 
       {:error, :history_changed} ->
         error(conn, 409, :history_changed)

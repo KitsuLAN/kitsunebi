@@ -193,6 +193,14 @@ defmodule Kitsunebi.HTTP.Router do
     snapshot(conn, ns, branch, {:revision, revision})
   end
 
+  post "/v1/ns/:ns/snapshots/:branch/pin" do
+    Kitsunebi.HTTP.Snapshots.manage(conn, header_passport(conn), ns, branch, "snapshot:pin")
+  end
+
+  post "/v1/ns/:ns/snapshots/:branch/prune" do
+    Kitsunebi.HTTP.Snapshots.manage(conn, header_passport(conn), ns, branch, "snapshot:prune")
+  end
+
   post "/v1/ns/:ns/snapshots/:branch/preview" do
     Kitsunebi.HTTP.Snapshots.preview(conn, header_passport(conn), ns, branch, :publisher)
   end

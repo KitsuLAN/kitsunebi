@@ -963,9 +963,10 @@ defmodule Kitsunebi.Store do
         q.(
           """
           SELECT ns, hash FROM objects o WHERE refs = 0 AND COALESCE(released_at, created_at) <= ?1
+          AND pins=0 AND (hold_until IS NULL OR hold_until<=?2)
           AND NOT EXISTS (SELECT 1 FROM snapshot_objects s WHERE s.ns = o.ns AND s.hash = o.hash)
           """,
-          [cutoff]
+          [cutoff, System.system_time(:second)]
         )
 
       for [ns, hash] <- dead do

@@ -200,4 +200,19 @@ defmodule Kitsunebi.NodeKey do
   defp sub(2, 0), do: {:ok, "core"}
   defp sub(3, id), do: {:ok, Integer.to_string(id)}
   defp sub(_, _), do: :error
+
+  @doc false
+  def snapshot_receipt(<<secret::binary-size(32)>>, ns, branch, history) do
+    data =
+      :erlang.term_to_binary({:kitsunebi_snapshot_restore_v1, ns, branch, history}, [
+        :deterministic
+      ])
+
+    :crypto.mac(:hmac, :sha256, secret, data) |> Base.encode16(case: :lower)
+  end
+
+  def snapshot_verified?(ns, branch, history, receipt) do
+    expected = snapshot_receipt(:persistent_term.get(@secret), ns, branch, history)
+    :crypto.hash_equals(expected, receipt)
+  end
 end
