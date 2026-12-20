@@ -180,8 +180,21 @@ defmodule Kitsunebi.Index do
   def transaction(fun, prepared \\ []),
     do: GenServer.call(__MODULE__, {:transaction, fun, prepared}, :infinity)
 
-  @impl true
-  def init({:reader, path}) do
+  # Долгий аналитический запрос выполняется в процессе вызывающего,
+  # не занимая соединения коротких чтений HTTP.
+  def readonly_snapshot(fun) do
+    path = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), "index.sqlite3")
+    {:ok, db} = reader(path)
+
+    try do
+      :ok = Sqlite3.execute(db, "BEGIN")
+      fun.(fn sql, args -> run(db, sql, args) end)
+    after
+      Sqlite3.close(db)
+    end
+  end
+
+  defp reader(path) do
     {:ok, conn} = Sqlite3.open(path, mode: :readonly)
     :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
     :ok = Sqlite3.execute(conn, "PRAGMA query_only = ON")
@@ -189,6 +202,8 @@ defmodule Kitsunebi.Index do
   end
 
   @impl true
+  def init({:reader, path}), do: reader(path)
+
   def init(opts) do
     path = Keyword.fetch!(opts, :path)
     File.mkdir_p!(Path.dirname(path))

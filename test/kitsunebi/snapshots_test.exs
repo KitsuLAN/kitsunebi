@@ -526,4 +526,170 @@ defmodule Kitsunebi.SnapshotsTest do
     Client.close(stream)
     assert Registry.lookup(Kitsunebi.SnapshotEvents, {Index.ns_key(c.issuer, c.ns), "main"}) == []
   end
+
+  defp preview(c, policy) do
+    token = sign(c, "snapshot:preview", %{"branch" => "main"})
+    resp = call(c, "/snapshots/main/preview", token, :post, Jason.encode!(policy))
+    assert resp.status == 200, inspect(resp.body)
+    assert Req.Response.get_header(resp, "cache-control") == ["private, no-store"]
+    json(resp)
+  end
+
+  test "preview uses a distinct branch grant and never binds an empty namespace", c do
+    ns = Index.ns_key(c.issuer, c.ns)
+    assert %{"head" => 0, "candidates" => [], "quota_bytes" => 0} = preview(c, %{})
+    assert Index.query("SELECT issuer FROM publisher_namespaces WHERE ns=?1", [ns]) == []
+    path = "/snapshots/main/preview"
+    token = sign(c, "snapshot:preview", %{"branch" => "main"})
+
+    for wrong <- [
+          nil,
+          read(c),
+          sign(c, "snapshot:preview", %{"branch" => "other"}),
+          sign(c, "snapshot:preview", %{"branch" => "main", "resource" => "*"})
+        ] do
+      assert call(c, path, wrong, :post, "{}").status in [401, 403]
+    end
+
+    for invalid <- ["[]", "{", ~s({"keep_last":-1}), ~s({"protected":[1]}), ~s({"apply":true})] do
+      assert call(c, path, token, :post, invalid).status == 400
+    end
+
+    assert call(c, path, token, :post, String.duplicate(" ", 65537)).status == 413
+    assert call(c, "/snapshots/main", token).status in [401, 403]
+  end
+
+  test "nested snapshots, restore, protected revisions, other branches and holds", c do
+    {root, child, _data} = package(c, "old")
+    latest = manifest(c)
+    assert post(c, "main", root, 0, "one").status == 201
+    assert post(c, "main", latest, 1, "two").status == 201
+    assert post(c, "main", 1, 2, "three").status == 201
+    assert post(c, "main", latest, 3, "four").status == 201
+    assert %{"candidates" => [], "retained_objects" => 4} = preview(c, %{})
+
+    assert %{"candidates" => [3, 2], "detached_objects" => 0} =
+             preview(c, %{keep_last: 1, protected: [1]})
+
+    policy = %{"keep_last" => 1}
+
+    assert %{"candidates" => [3, 2, 1], "detached_objects" => 3, "blocked_objects" => 0} =
+             preview(c, policy)
+
+    assert post(c, "other", child, 0, "another").status == 201
+    assert preview(c, policy)["blocked_objects"] == 2
+    ns = Index.ns_key(c.issuer, c.ns)
+    hash = Base.decode16!(root, case: :lower)
+    Store.hold(ns, hash, {:pin, true})
+    assert preview(c, policy)["blocked_objects"] == 3
+    Store.hold(ns, hash, {:pin, false})
+    Store.hold(ns, hash, {:until, System.system_time(:second) + 60})
+    assert preview(c, policy)["blocked_objects"] == 3
+    Store.ref(ns, hash)
+
+    assert {:ok, %{blocked_objects: 3}} =
+             Kitsunebi.SnapshotPreview.run(
+               ns,
+               "main",
+               policy,
+               :publisher,
+               System.system_time(:second) + 90000
+             )
+  end
+
+  test "only an administrator with a publisher grant sees physical savings, including proofs",
+       c do
+    {pub, key} = :crypto.generate_key(:eddsa, :ed25519)
+    admin = Passport.issuer(pub)
+    old = Application.get_env(:kitsunebi, :admin_issuers, [])
+    Application.put_env(:kitsunebi, :admin_issuers, [admin])
+    on_exit(fn -> Application.put_env(:kitsunebi, :admin_issuers, old) end)
+    ns = Index.ns_key(c.issuer, c.ns)
+    now = System.system_time(:second)
+
+    bytes = fn ->
+      [[n]] = Index.query("SELECT coalesce(sum(size),0) FROM chunks", [])
+      n
+    end
+
+    latest = manifest(c)
+    before = bytes.()
+    {root, child, data} = package(c, :crypto.strong_rand_bytes(100_000))
+    delta = bytes.() - before
+    assert post(c, "main", root, 0, "first").status == 201
+    assert post(c, "main", latest, 1, "last").status == 201
+
+    size = fn hex ->
+      [[n]] =
+        Index.query("SELECT size FROM objects WHERE ns=?1 AND hash=?2", [
+          ns,
+          {:blob, Base.decode16!(hex, case: :lower)}
+        ])
+
+      n
+    end
+
+    manifests = size.(root) + size.(child)
+    logical = manifests + size.(data)
+    policy = %{"keep_last" => 1}
+    token = sign(c, "snapshot:preview", %{"branch" => "main"})
+
+    admin_token =
+      Passport.sign(
+        %{"iss" => admin, "action" => "node:settings", "iat" => now, "exp" => now + 60},
+        key
+      )
+
+    request = fn auth, grant ->
+      Req.post!(String.replace(c.base, "/v1/ns/", "/v1/node/snapshots/") <> "/main/preview",
+        headers: [{"authorization", "Bearer " <> auth}, {"kitsunebi-snapshot-passport", grant}],
+        json: policy,
+        decode_body: false,
+        retry: false
+      )
+    end
+
+    assert request.(token, token).status in [401, 403]
+    assert request.(admin_token, read(c)).status in [401, 403]
+
+    state = fn ->
+      for t <-
+            ~w(snapshot_revisions snapshot_objects objects object_chunks outboard_chunks chunks publisher_namespaces),
+          do: Index.query("SELECT * FROM " <> t, [])
+    end
+
+    initial = state.()
+    report = preview(c, policy)
+    refute Map.has_key?(report, "unique_chunk_bytes")
+    refute Map.has_key?(report, "unique_chunks")
+    assert report["quota_bytes"] == 0
+    assert report["grace_bytes"] == logical
+    assert report["quota_bytes_after_grace"] == logical
+
+    assert {:ok, %{quota_bytes: ^logical, grace_bytes: 0}} =
+             Kitsunebi.SnapshotPreview.run(ns, "main", policy, :publisher, now + 90000)
+
+    assert %{"unique_chunk_bytes" => ^delta} = json(request.(admin_token, token))
+    assert initial == state.()
+    assert :ok = Store.copy(ns, Index.ns_key(admin, c.ns), Base.decode16!(data, case: :lower))
+
+    assert %{"unique_chunk_bytes" => ^manifests, "quota_bytes_after_grace" => ^logical} =
+             json(request.(admin_token, token))
+
+    assert Map.delete(report, "as_of") == Map.delete(preview(c, policy), "as_of")
+  end
+
+  test "a retained manifest may still depend on the entire previous revision", c do
+    {root, _, _} = package(c, "base")
+    latest = manifest(c, [], [root])
+    assert post(c, "main", root, 0, "base").status == 201
+    assert post(c, "main", latest, 1, "delta").status == 201
+
+    assert %{
+             "candidates" => [1],
+             "detached_objects" => 0,
+             "retained_objects" => 4,
+             "quota_bytes_after_grace" => 0
+           } = preview(c, %{keep_last: 1})
+  end
 end

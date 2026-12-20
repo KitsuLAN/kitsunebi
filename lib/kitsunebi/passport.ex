@@ -62,7 +62,7 @@ defmodule Kitsunebi.Passport do
 
     if claims["action"] == action and claims["namespace"] == ns and
          (branch == "*" or Kitsunebi.Snapshots.valid?(branch)) and
-         ((action == "snapshot:read" and is_nil(claims["resource"])) or
+         ((action in ["snapshot:read", "snapshot:preview"] and is_nil(claims["resource"])) or
             (action == "snapshot:write" and is_binary(author) and byte_size(author) in 1..128 and
                String.trim(author) != "")) do
       :ok

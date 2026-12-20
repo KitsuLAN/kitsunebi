@@ -14,6 +14,10 @@ defmodule Kitsunebi.ManifestGraph do
       end
     end
 
+    resolve_with(root, load)
+  end
+
+  def resolve_with(root, load) do
     with {:ok, objects, _} <- visit(load, [root], %{}, %{}, @budget, false), do: {:ok, objects}
   end
 
