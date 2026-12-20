@@ -58,6 +58,68 @@ defmodule Kitsunebi.S3StoreTest do
     end
   end
 
+  test "cold S3 outage records a failed retention report and preserves both revisions" do
+    alias Kitsunebi.{SnapshotRules, SnapshotRuns, SnapshotScheduler, Snapshots}
+    issuer = Kitsunebi.Passport.issuer(:crypto.strong_rand_bytes(32))
+    old = Application.get_env(:kitsunebi, :trusted_issuers)
+    Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
+    ns = Kitsunebi.Quota.bind(issuer, "test")
+
+    on_exit(fn ->
+      Application.put_env(:kitsunebi, :trusted_issuers, old || [])
+      Index.query("DELETE FROM snapshot_policies WHERE ns=?1", [ns])
+    end)
+
+    with_s3(fn ->
+      for i <- 0..1 do
+        body =
+          Jason.encode!(%{
+            format: "kitsunebi-release/1",
+            name: "scheduled",
+            version: "#{System.unique_integer([:positive])}",
+            files: [],
+            includes: []
+          })
+
+        {:ok, %{hash: hash}} = put(ns, body)
+        hex = Base.encode16(hash, case: :lower)
+
+        assert {:created, _} =
+                 Snapshots.publish(
+                   ns,
+                   "main",
+                   %{"sub" => "test", "resource" => "blake3:" <> hex},
+                   %{"operation" => "op#{i}", "expected" => i, "manifest" => hex}
+                 )
+      end
+
+      now = (div(System.system_time(:second), 86400) + 1) * 86400
+
+      config = %{
+        "mode" => "report",
+        "policy" => %{"keep_last" => 1},
+        "schedule" => %{"period" => "daily", "at_utc" => "00:00", "window_minutes" => 60}
+      }
+
+      assert {:ok, _} = SnapshotRules.change(ns, "", "admin", :create, config)
+      restart_shards()
+      gets = FakeS3.count("GET")
+      FakeS3.fail_next(5)
+
+      try do
+        SnapshotScheduler.tick(fn -> now end)
+
+        assert {:ok, %{runs: [%{status: "failed", reason: "storage_error", summary: nil}]}} =
+                 SnapshotRuns.list(ns, "", "")
+
+        assert FakeS3.count("GET") > gets
+        assert [[2]] == Index.query("SELECT count(*) FROM snapshot_revisions WHERE ns=?1", [ns])
+      after
+        FakeS3.fail_next(0)
+      end
+    end)
+  end
+
   test "загрузка подтверждена — байты уже в S3; чтение — частью объекта, повтор — из кеша" do
     with_s3(fn ->
       ns = ns()

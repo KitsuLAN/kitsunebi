@@ -10,4 +10,5 @@ config :kitsunebi,
     ),
   shard_max_bytes: 1024 * 1024,
   # Зеркало в тестах проходит только по вызову.
+  snapshot_scheduler: false,
   mirror_interval_ms: :infinity
