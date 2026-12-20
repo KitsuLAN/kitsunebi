@@ -320,6 +320,7 @@ defmodule Kitsunebi.RetentionTest do
        ctx do
     alias Kitsunebi.Replication
     {_, hash} = held(ctx, ctx.ns, data(300_000), ctx.now - 1)
+    on_exit(fn -> Replication.configure(ctx.issuer, "standard", nil) end)
     :ok = Replication.configure(ctx.issuer, "verified", 1)
     seeders(ctx, ctx.ns, hash, 1)
     Retention.run(ctx.now)

@@ -266,6 +266,15 @@ defmodule Kitsunebi.HTTP.Router do
     |> json(200, %{namespaces: namespaces})
   end
 
+  get "/v1/public/replicas/:issuer" do
+    conn = conn |> secure_headers() |> put_resp_header("cache-control", "no-store")
+
+    case Kitsunebi.ReleaseGroup.inventory(issuer) do
+      nil -> send_resp(conn, 404, "")
+      snapshot -> json(conn, 200, snapshot)
+    end
+  end
+
   get "/v1/public/releases/:namespace/:name" do
     case Release.find(namespace, name) do
       [] -> conn |> secure_headers() |> send_resp(404, "")

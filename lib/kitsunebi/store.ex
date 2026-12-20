@@ -764,6 +764,23 @@ defmodule Kitsunebi.Store do
   defdelegate releasable(now), to: Replication
   defdelegate without_torrent(now), to: Replication
 
+  @doc false
+  def discard_unheld(q, ns, hash) do
+    params = [ns, {:blob, hash}]
+
+    if q.(
+         """
+         SELECT 1 FROM objects WHERE ns=?1 AND hash=?2 AND refs=0 AND pins=0
+           AND hold_until IS NULL AND NOT EXISTS
+           (SELECT 1 FROM snapshot_objects WHERE ns=?1 AND hash=?2)
+         """,
+         params
+       ) != [] do
+      drop_manifest(q, ns, hash)
+      q.("DELETE FROM objects WHERE ns=?1 AND hash=?2", params)
+    end
+  end
+
   # Манифест объекта — прочь, ссылки на куски — вниз.
   defp drop_manifest(q, ns, hash) do
     q.(

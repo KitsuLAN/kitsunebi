@@ -98,6 +98,9 @@ cargo run --locked --manifest-path "$core/Cargo.toml" --example check_release --
 - [Политики репликации](replication.md) доступны через GET `/v1/node/replication`
   для издателя и GET/PUT `/v1/node/replication/all` для администратора.
 
+- [Группы серверных копий](release-groups.md) используют публичный каталог
+  GET `/v1/public/replicas/{issuer}` и отчёт GET `/v1/node/replicas` для администратора и наблюдателя.
+
 ## 2. Закрытое пространство
 
 Передавайте паспорт в `Authorization: Bearer <JWT>` или `Kitsunebi-Passport`.

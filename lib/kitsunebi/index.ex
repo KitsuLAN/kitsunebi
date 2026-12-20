@@ -135,6 +135,11 @@ defmodule Kitsunebi.Index do
       PRIMARY KEY (ns, branch, revision), UNIQUE (ns, branch, operation))
     """,
     """
+    CREATE TABLE IF NOT EXISTS replica_floors (
+      ns INTEGER NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, token TEXT NOT NULL,
+      PRIMARY KEY (ns,name))
+    """,
+    """
     CREATE TABLE IF NOT EXISTS mirror_graphs (
       ns INTEGER NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (ns, name))
     """,

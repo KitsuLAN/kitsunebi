@@ -26,7 +26,7 @@ defmodule Kitsunebi.Mirror do
 
   require Logger
 
-  alias Kitsunebi.{Follow, Index, Release, Store}
+  alias Kitsunebi.{Follow, Index, Release, ReleaseGroup, Store}
 
   @interval 300_000
   @first_pass 10_000
@@ -40,6 +40,8 @@ defmodule Kitsunebi.Mirror do
 
   @impl true
   def init(_opts) do
+    ReleaseGroup.init()
+
     # Первый проход — вскоре после запуска; без проходов (`:infinity`, тесты) — никогда.
     case interval() do
       :infinity -> :ok
@@ -63,7 +65,11 @@ defmodule Kitsunebi.Mirror do
 
   @doc "Проход по всем издателям, за которыми узел следит."
   def sync_all do
+    groups = ReleaseGroup.groups()
+    Enum.each(groups, fn {issuer, rule} -> ReleaseGroup.sync(issuer, rule) end)
+
     Follow.followed()
+    |> Enum.reject(fn {issuer, _} -> Map.has_key?(groups, issuer) end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     |> Enum.each(fn {issuer, sources} -> sync(issuer, sources) end)
   end
@@ -146,24 +152,187 @@ defmodule Kitsunebi.Mirror do
            Kitsunebi.ManifestGraph.resolve(ns, pointer.manifest, &download(ns, &1, sources, &2)),
          hashes = Map.keys(objects),
          :ok <- Enum.reduce_while(hashes, :ok, &download_each(ns, &1, sources, &2)),
-         {:ok, _} <-
-           Release.put(token, fn q ->
-             true = Kitsunebi.ManifestGraph.present?(q, ns, objects)
-             hold(q, ns, pointer.name, MapSet.new(hashes))
-
-             q.(
-               "INSERT OR REPLACE INTO mirror_graphs (ns, name, seq) VALUES (?1, ?2, ?3)",
-               [ns, pointer.name, pointer.seq]
-             )
-
-             :ok
-           end) do
+         {:ok, _} <- commit(ns, pointer, token, objects) do
       :ok
     else
       error ->
         Logger.warning("зеркало: версия не взята, повтор в следующий проход: #{inspect(error)}")
         error
     end
+  end
+
+  @doc false
+  def replicate(pointer, token, sources, reclaim) do
+    ns = Kitsunebi.Quota.bind(pointer.issuer, pointer.namespace)
+
+    if is_nil(pointer.manifest) do
+      with :ok <- Store.set_public(ns, pointer.issuer, pointer.namespace, true),
+           {:ok, _} <- take(ns, pointer, token, []) do
+        :ok
+      end
+    else
+      with {:ok, objects, manifests} <-
+             Kitsunebi.ManifestGraph.plan(pointer.manifest, &manifest(sources, &1, &2)),
+           {:ok, missing} <- missing(ns, objects, reclaim),
+           :ok <- fetch_missing(ns, missing, manifests, sources),
+           :ok <- Store.set_public(ns, pointer.issuer, pointer.namespace, true),
+           {:ok, _} <- commit(ns, pointer, token, objects) do
+        :ok
+      end
+    end
+  end
+
+  defp manifest(sources, hash, limit) do
+    path = "/v1/public/" <> Base.encode16(hash, case: :lower)
+
+    Enum.reduce_while(sources, {:error, :no_source}, fn source, _ ->
+      collect = fn data, {size, parts} ->
+        if size + byte_size(data) <= limit,
+          do: {:ok, {size + byte_size(data), [data | parts]}},
+          else: {:error, :too_large}
+      end
+
+      with {:ok, {_, parts}} <- stream(source <> path, {0, []}, collect),
+           body = IO.iodata_to_binary(Enum.reverse(parts)),
+           ^hash <- Kitsunebi.Native.blake3_hash(body) do
+        {:halt, {:ok, body}}
+      else
+        _ -> {:cont, {:error, :bad_manifest}}
+      end
+    end)
+  end
+
+  # Подтверждение из каталога само по себе не даёт разрешения на удаление.
+  # Проверяем каждое тело потоком, не создавая локальную копию.
+  def verify_copy(url, objects) do
+    Enum.all?(objects, fn {hash, size} ->
+      digest = Kitsunebi.Native.blake3_new()
+
+      consume = fn part, left ->
+        if byte_size(part) <= left do
+          :ok = Kitsunebi.Native.blake3_update(digest, part)
+          {:ok, left - byte_size(part)}
+        else
+          {:error, :too_large}
+        end
+      end
+
+      path = url <> "/v1/public/" <> Base.encode16(hash, case: :lower)
+      stream(path, size, consume) == {:ok, 0} and Kitsunebi.Native.blake3_finalize(digest) == hash
+    end)
+  end
+
+  def evict(pointer, token, needed, exclude) do
+    ns = Index.ns_key(pointer.issuer, pointer.namespace)
+    name = pointer.name
+
+    Index.transaction(fn q ->
+      case q.(
+             """
+             SELECT f.hash FROM mirror_files f
+             JOIN mirror_graphs g ON f.ns=g.ns AND f.name=g.name
+             JOIN releases r ON r.ns=g.ns AND r.name=g.name AND g.seq=r.seq
+             JOIN public_namespaces p ON p.ns=r.ns
+             LEFT JOIN publisher_replication policy ON policy.issuer=p.issuer
+             WHERE r.ns=?1 AND r.name=?2 AND r.token=?3 AND coalesce(policy.mode,'standard')<>'keep'
+             """,
+             [ns, name, token]
+           ) do
+        [] ->
+          :protected
+
+        rows ->
+          if Kitsunebi.Quota.remaining(ns, q) < needed do
+            hold(q, ns, name, MapSet.new())
+
+            for [hash] <- rows,
+                not Map.has_key?(exclude, hash),
+                do: Store.discard_unheld(q, ns, hash)
+
+            q.("INSERT OR REPLACE INTO replica_floors(ns,name,seq,token) VALUES (?1,?2,?3,?4)", [
+              ns,
+              name,
+              pointer.seq,
+              token
+            ])
+
+            q.("DELETE FROM mirror_graphs WHERE ns=?1 AND name=?2", [ns, name])
+            q.("DELETE FROM releases WHERE ns=?1 AND name=?2", [ns, name])
+            :ok
+          else
+            :protected
+          end
+      end
+    end)
+  end
+
+  defp missing(ns, objects, reclaim) do
+    case Kitsunebi.ReadPool.read(fn q ->
+           missing =
+             Enum.reject(objects, fn {hash, size} ->
+               q.("SELECT size FROM objects WHERE ns=?1 AND hash=?2 AND on_node=1", [
+                 ns,
+                 {:blob, hash}
+               ]) == [[size]]
+             end)
+
+           {missing, Kitsunebi.Quota.remaining(ns, q)}
+         end) do
+      :reader_unavailable ->
+        {:error, :storage}
+
+      {missing, left} ->
+        bytes = Enum.sum_by(missing, &elem(&1, 1))
+
+        cond do
+          Enum.any?(missing, fn {_, size} -> size > @max_file end) ->
+            {:error, :too_large}
+
+          bytes > 0 and not Kitsunebi.Replenish.space?(bytes, :finish) ->
+            {:error, :no_space}
+
+          left != :infinity and bytes > left and is_nil(reclaim) ->
+            {:error, :quota}
+
+          left != :infinity and bytes > left ->
+            reclaim.(bytes, objects)
+            missing(ns, objects, nil)
+
+          true ->
+            {:ok, missing}
+        end
+    end
+  end
+
+  defp fetch_missing(ns, missing, manifests, sources) do
+    Enum.reduce_while(missing, :ok, fn {hash, size}, _ ->
+      result =
+        case Map.fetch(manifests, hash) do
+          {:ok, body} ->
+            with {:ok, up} <- Store.feed(Store.upload(ns, size), body),
+                 {:ok, _} <- Store.finish(up, expect: hash),
+                 do: :ok
+
+          :error ->
+            download(ns, hash, sources, size)
+        end
+
+      if result == :ok, do: {:cont, :ok}, else: {:halt, result}
+    end)
+  end
+
+  defp commit(ns, pointer, token, objects) do
+    Release.put(token, fn q ->
+      true = Kitsunebi.ManifestGraph.present?(q, ns, objects)
+      hold(q, ns, pointer.name, MapSet.new(Map.keys(objects)))
+
+      q.(
+        "INSERT OR REPLACE INTO mirror_graphs (ns, name, seq) VALUES (?1, ?2, ?3)",
+        [ns, pointer.name, pointer.seq]
+      )
+
+      :ok
+    end)
   end
 
   defp download_each(ns, hash, sources, :ok) do
@@ -206,7 +375,7 @@ defmodule Kitsunebi.Mirror do
 
   # Файл уже здесь — не качается; иначе — у источников по порядку, целиком, с проверкой адреса.
   defp download(ns, hash, sources, limit) do
-    if match?({:ok, _}, Store.stat(ns, hash)) do
+    if match?({:ok, %{on_node: true}}, Store.stat(ns, hash)) do
       :ok
     else
       hex = Base.encode16(hash, case: :lower)
@@ -224,7 +393,8 @@ defmodule Kitsunebi.Mirror do
     end
   end
 
-  defp get_json(sources, path) do
+  @doc false
+  def get_json(sources, path, timeout \\ @timeout) do
     Enum.reduce_while(sources, {:error, :no_source}, fn source, _ ->
       collect = fn data, acc ->
         if IO.iodata_length(acc) + byte_size(data) > @max_json,
@@ -232,7 +402,7 @@ defmodule Kitsunebi.Mirror do
           else: {:ok, [acc, data]}
       end
 
-      with {:ok, body} <- stream(source <> path, [], collect),
+      with {:ok, body} <- stream(source <> path, [], collect, timeout),
            {:ok, json} <- Jason.decode(IO.iodata_to_binary(body)) do
         {:halt, {:ok, json}}
       else
@@ -242,7 +412,7 @@ defmodule Kitsunebi.Mirror do
   end
 
   # `GET` с телом по частям в `fun.(часть, acc)` → `{:ok, acc}` или ошибка; только ответ 200.
-  defp stream(url, acc, fun) do
+  defp stream(url, acc, fun, timeout \\ @timeout) do
     uri = URI.parse(url)
     scheme = if uri.scheme == "https", do: :https, else: :http
     target = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
@@ -251,11 +421,11 @@ defmodule Kitsunebi.Mirror do
            Mint.HTTP.connect(scheme, uri.host, uri.port,
              mode: :passive,
              protocols: [:http1],
-             transport_opts: [timeout: @timeout]
+             transport_opts: [timeout: timeout]
            ) do
       try do
         case Mint.HTTP.request(conn, "GET", target, [{"user-agent", @user_agent}], nil) do
-          {:ok, conn, ref} -> receive_body(conn, ref, {:start, acc}, fun)
+          {:ok, conn, ref} -> receive_body(conn, ref, {:start, acc}, fun, timeout)
           {:error, _conn, reason} -> {:error, reason}
         end
       after
@@ -264,8 +434,8 @@ defmodule Kitsunebi.Mirror do
     end
   end
 
-  defp receive_body(conn, ref, state, fun) do
-    case Mint.HTTP.recv(conn, 0, @timeout) do
+  defp receive_body(conn, ref, state, fun, timeout) do
+    case Mint.HTTP.recv(conn, 0, timeout) do
       {:ok, conn, responses} ->
         Enum.reduce_while(responses, {:more, state}, fn
           {:status, ^ref, 200}, {:more, {:start, acc}} -> {:cont, {:more, {:body, acc}}}
@@ -275,7 +445,7 @@ defmodule Kitsunebi.Mirror do
           _, state -> {:cont, state}
         end)
         |> case do
-          {:more, state} -> receive_body(conn, ref, state, fun)
+          {:more, state} -> receive_body(conn, ref, state, fun, timeout)
           result -> result
         end
 

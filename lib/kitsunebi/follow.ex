@@ -20,5 +20,7 @@ defmodule Kitsunebi.Follow do
   end
 
   @doc "Издатели, за которыми узел следит."
-  def issuers, do: followed() |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+  def issuers do
+    Enum.uniq(Enum.map(followed(), &elem(&1, 0)) ++ Map.keys(Kitsunebi.ReleaseGroup.groups()))
+  end
 end

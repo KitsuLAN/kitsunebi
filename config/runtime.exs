@@ -93,6 +93,9 @@ if bytes = set.("KITSUNEBI_CACHE_BYTES"),
 if System.get_env("KITSUNEBI_FOLLOW", "") != "",
   do: config(:kitsunebi, follow: list.("KITSUNEBI_FOLLOW"))
 
+if groups = set.("KITSUNEBI_RELEASE_GROUPS"),
+  do: config(:kitsunebi, release_groups: Jason.decode!(groups))
+
 if seconds = System.get_env("KITSUNEBI_MIRROR_INTERVAL"),
   do: config(:kitsunebi, mirror_interval_ms: String.to_integer(seconds) * 1000)
 

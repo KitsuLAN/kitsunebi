@@ -435,4 +435,37 @@ defmodule Kitsunebi.RecallTest do
     refute Enum.any?(Agent.get(:fake_peer, & &1.calls), &match?({:recall, ^hex, _}, &1))
     refute on_node?(ctx, ctx.ns, hash)
   end
+
+  test "a refused first background job does not block the next hash", ctx do
+    alias Kitsunebi.Replication
+    on_exit(fn -> Replication.configure(ctx.issuer, "standard", nil) end)
+
+    [{bad, _, _}, {good, hash, bytes}] =
+      for _ <- 1..2 do
+        bytes = :crypto.strong_rand_bytes(300_000)
+        {hex, h, swarm} = released(ctx, ctx.ns, bytes)
+        seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 1)
+        {hex, h, bytes}
+      end
+      |> Enum.sort()
+
+    path = Path.join([ctx.recall_dir, good, "file.bin"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, bytes)
+
+    Agent.update(
+      :fake_peer,
+      &%{&1 | files: Map.delete(&1.files, bad), done: MapSet.put(&1.done, good)}
+    )
+
+    :ok = Replication.configure(ctx.issuer, "keep", nil)
+    assert eventually(fn -> on_node?(ctx, ctx.ns, hash) end)
+
+    assert [^bad, ^good | _] =
+             for(
+               {:recall, hex, _} <- Enum.reverse(Agent.get(:fake_peer, & &1.calls)),
+               hex in [bad, good],
+               do: hex
+             )
+  end
 end
