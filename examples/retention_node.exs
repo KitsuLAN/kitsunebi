@@ -257,10 +257,27 @@ defmodule RetentionTrial do
         do: ScheduledPrune.receipt(dir, a.issuer, "demo", state["files"]["job"]),
         else: Recovery.snapshot_receipt!(dir, a.issuer, "demo", "main")
     else
-      if phase == "seed" do
-        false = File.exists?(Path.join(dir, "index.sqlite3"))
-      else
-        Recovery.verify!(dir)
+      # Only the disposable Garage test can start with remote shards.
+      # Offline restore always verifies all files before starting the server.
+      if s3 = state["garage"] do
+        true = phase in ["seed", "clean", "live"]
+        port = s3["port"]
+        true = is_integer(port) and port in 1024..65535
+
+        Application.put_env(:kitsunebi, :s3,
+          endpoint: "http://127.0.0.1:#{port}",
+          bucket: "shards",
+          region: "garage",
+          access_key_id: s3["id"],
+          secret_access_key: s3["secret"],
+          prefix: "trial"
+        )
+      end
+
+      cond do
+        phase == "seed" -> false = File.exists?(Path.join(dir, "index.sqlite3"))
+        is_nil(state["garage"]) -> Recovery.verify!(dir)
+        true -> true = File.regular?(Path.join(dir, "index.sqlite3"))
       end
 
       Application.put_env(:kitsunebi, :data_dir, dir)
