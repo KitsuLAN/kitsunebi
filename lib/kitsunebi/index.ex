@@ -51,7 +51,9 @@ defmodule Kitsunebi.Index do
   # дополняются при запуске. 11 — публичные неймспейсы (Р307): новая таблица и поиск объекта по
   # содержимому. 12 — указатели релизов (Р307): новая таблица. 13 — списки
   # источников (В3): новая таблица. 14 — файлы релизов зеркала (В3): новая таблица.
-  @version 14
+  # Версия 15 — три таблицы WITHOUT ROWID, единый ключ удержаний.
+  alias Kitsunebi.Index.Migration
+  @version Migration.version()
 
   @schema [
     """
@@ -61,12 +63,6 @@ defmodule Kitsunebi.Index do
       meta TEXT, hold_until INTEGER, pins INTEGER NOT NULL DEFAULT 0,
       on_node INTEGER NOT NULL DEFAULT 1, healthy_people INTEGER, PRIMARY KEY (ns, hash))
     """,
-    """
-    CREATE TABLE IF NOT EXISTS object_chunks (
-      ns INTEGER NOT NULL, object BLOB NOT NULL, idx INTEGER NOT NULL, chunk BLOB NOT NULL,
-      start INTEGER NOT NULL, PRIMARY KEY (ns, object, idx))
-    """,
-    "CREATE INDEX IF NOT EXISTS object_chunks_by_start ON object_chunks (ns, object, start)",
     """
     CREATE TABLE IF NOT EXISTS chunks (
       hash BLOB NOT NULL PRIMARY KEY, shard INTEGER NOT NULL, offset INTEGER NOT NULL,
@@ -97,7 +93,6 @@ defmodule Kitsunebi.Index do
       url TEXT NOT NULL PRIMARY KEY, result TEXT NOT NULL, expires_at INTEGER NOT NULL)
     """,
     "CREATE TABLE IF NOT EXISTS settings (name TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS outboards (hash BLOB NOT NULL PRIMARY KEY, size INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS damaged (chunk BLOB NOT NULL PRIMARY KEY, found_at INTEGER NOT NULL)",
     # Чужие торренты в роях неймспейсов (Р357 KitsuLAN): хеш, по которому анонсируются (v1 или усечённый v2),
     # общий рой гибрида и ссылки ядра.
@@ -139,12 +134,6 @@ defmodule Kitsunebi.Index do
       operation TEXT NOT NULL, restored_from INTEGER,
       PRIMARY KEY (ns, branch, revision), UNIQUE (ns, branch, operation))
     """,
-    """
-    CREATE TABLE IF NOT EXISTS snapshot_objects (
-      ns INTEGER NOT NULL, branch TEXT NOT NULL, hash BLOB NOT NULL,
-      PRIMARY KEY (ns, branch, hash))
-    """,
-    "CREATE INDEX IF NOT EXISTS snapshot_objects_by_hash ON snapshot_objects (hash, ns)",
     """
     CREATE TABLE IF NOT EXISTS mirror_graphs (
       ns INTEGER NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (ns, name))
@@ -199,17 +188,23 @@ defmodule Kitsunebi.Index do
     path = Keyword.fetch!(opts, :path)
     File.mkdir_p!(Path.dirname(path))
     {:ok, conn} = Sqlite3.open(path)
-    :ok = Sqlite3.execute(conn, "PRAGMA journal_mode = WAL")
-    :ok = Sqlite3.execute(conn, "PRAGMA synchronous = FULL")
 
-    # Litestream (Р345) на миг берёт блокировку базы для своей контрольной точки: запрос ждёт, а не
-    # падает с SQLITE_BUSY.
-    :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
-    :ok = Sqlite3.execute(conn, "PRAGMA foreign_keys = OFF")
-    :ok = upgrade(conn)
-    for statement <- @schema, do: :ok = Sqlite3.execute(conn, statement)
-    :ok = Sqlite3.execute(conn, "PRAGMA user_version = #{@version}")
-    {:ok, conn}
+    try do
+      :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
+      :ok = Sqlite3.execute(conn, "PRAGMA foreign_keys = OFF")
+
+      :ok =
+        Migration.upgrade!(conn, path, fn ->
+          :ok = upgrade(conn)
+          Enum.each(@schema, fn sql -> :ok = Sqlite3.execute(conn, sql) end)
+        end)
+
+      {:ok, conn}
+    catch
+      kind, reason ->
+        Sqlite3.close(conn)
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
   end
 
   defp upgrade(conn) do
@@ -233,7 +228,6 @@ defmodule Kitsunebi.Index do
          [] <-
            run(conn, "SELECT 1 FROM pragma_table_info('object_chunks') WHERE name = 'start'", []) do
       for statement <- [
-            "BEGIN IMMEDIATE",
             "ALTER TABLE object_chunks ADD COLUMN start INTEGER NOT NULL DEFAULT 0",
             """
             UPDATE object_chunks SET start = w.start
@@ -242,8 +236,7 @@ defmodule Kitsunebi.Index do
                   FROM object_chunks m JOIN chunks c ON c.hash = m.chunk) AS w
             WHERE object_chunks.ns = w.ns AND object_chunks.object = w.object
               AND object_chunks.idx = w.idx
-            """,
-            "COMMIT"
+            """
           ],
           do: :ok = Sqlite3.execute(conn, statement)
 
@@ -287,7 +280,6 @@ defmodule Kitsunebi.Index do
     with [[version]] when version < @version <- run(conn, "PRAGMA user_version", []),
          [_ | _] <- run(conn, "SELECT 1 FROM pragma_table_info('chunks') WHERE name = 'ns'", []) do
       for statement <- [
-            "BEGIN IMMEDIATE",
             """
             CREATE TABLE chunks_v2 (
               hash BLOB NOT NULL PRIMARY KEY, shard INTEGER NOT NULL, offset INTEGER NOT NULL,
@@ -296,8 +288,7 @@ defmodule Kitsunebi.Index do
             "INSERT OR IGNORE INTO chunks_v2 (hash, shard, offset, size) SELECT hash, shard, offset, size FROM chunks",
             "UPDATE chunks_v2 SET refs = (SELECT COUNT(*) FROM object_chunks m WHERE m.chunk = chunks_v2.hash)",
             "DROP TABLE chunks",
-            "ALTER TABLE chunks_v2 RENAME TO chunks",
-            "COMMIT"
+            "ALTER TABLE chunks_v2 RENAME TO chunks"
           ],
           do: :ok = Sqlite3.execute(conn, statement)
 

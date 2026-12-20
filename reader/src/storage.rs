@@ -19,7 +19,9 @@ use tokio::sync::Mutex;
 
 pub type Hash = [u8; 32];
 const READERS: usize = 4;
-const SCHEMA: i64 = 14;
+fn supported(version: i64) -> bool {
+    matches!(version, 14 | 15)
+}
 pub struct Pool {
     readers: Vec<Arc<Mutex<Connection>>>,
     next: AtomicUsize,
@@ -35,7 +37,7 @@ fn identity(root: &Path) -> std::io::Result<(u64, u64)> {
 fn check(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let journal: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-    if version != SCHEMA || journal != "wal" {
+    if !supported(version) || journal != "wal" {
         return Err(Unavailable);
     }
     db.prepare("SELECT o.on_node, o.mime, o.size, o.refs, p.ns, s.branch, m.start, c.shard, c.offset, c.size
@@ -54,7 +56,8 @@ impl Pool {
             )?;
             db.busy_timeout(Duration::from_secs(2))?;
             db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
-            check(&db).map_err(|_| anyhow::anyhow!("expected Kitsunebi schema v14 in WAL mode"))?;
+            check(&db)
+                .map_err(|_| anyhow::anyhow!("expected Kitsunebi schema v14 or v15 in WAL mode"))?;
             readers.push(Arc::new(Mutex::new(db)));
         }
         anyhow::ensure!(
@@ -88,7 +91,7 @@ impl Pool {
             guard.lock_shared()?;
             let tx = db.transaction()?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-            if version != SCHEMA {
+            if !supported(version) {
                 return Err(Unavailable);
             }
             let result = f(&tx, &dir)?;
