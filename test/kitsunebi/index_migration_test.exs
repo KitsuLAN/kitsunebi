@@ -64,7 +64,10 @@ defmodule Kitsunebi.IndexMigrationTest do
     Process.put({Migration, :rebuilt}, fn _ -> flunk("unexpected rebuild") end)
     start(path)
     assert [[15]] == query(path, "PRAGMA user_version")
-    assert [[3]] == query(path, "SELECT sum(wr) FROM pragma_table_list")
+
+    assert [["object_chunks"], ["outboards"], ["publisher_replication"], ["snapshot_objects"]] ==
+             query(path, "SELECT name FROM pragma_table_list WHERE wr=1 ORDER BY name")
+
     assert [[127]] == query(path, "SELECT start FROM object_chunks")
     assert [[0]] == query(path, "SELECT size FROM outboards")
     assert [[3]] == query(path, "SELECT count(*) FROM snapshot_objects")
@@ -116,5 +119,15 @@ defmodule Kitsunebi.IndexMigrationTest do
 
       assert [[15]] == query(path, "PRAGMA user_version")
     end
+  end
+
+  test "replication rules are additive on schema 15 and survive restart", %{path: path} do
+    start(path)
+    query(path, "DROP TABLE publisher_replication")
+    start(path)
+    query(path, "INSERT INTO publisher_replication VALUES ('issuer','verified',4)")
+    start(path)
+    assert [["issuer", "verified", 4]] == query(path, "SELECT * FROM publisher_replication")
+    assert [[15]] == query(path, "PRAGMA user_version")
   end
 end

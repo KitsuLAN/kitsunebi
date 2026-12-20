@@ -260,4 +260,75 @@ defmodule Kitsunebi.RetentionTest do
     assert upload(ctx, ctx.other, bytes).status == 201
     assert on_node?(ctx, ctx.ns, hash) and on_node?(ctx, ctx.other, hash)
   end
+
+  test "a verified floor survives disk pressure, stale probes and a weaker hold", ctx do
+    alias Kitsunebi.{Probe, Replication}
+    {hex, hash} = held(ctx, ctx.ns, data(300_000), ctx.now - 1)
+    core(ctx, ctx.ns, hex, "hold", %{until: ctx.now - 1, healthy: 1})
+    :ok = Replication.configure(ctx.issuer, "verified", 3)
+    seeders(ctx, ctx.ns, hash, 2)
+    Probe.record(hash, "old", true, ctx.now - 86400)
+    Probe.record(hash, "failed", false, ctx.now)
+    Settings.put_max_bytes(1)
+    Retention.run(ctx.now)
+    assert on_node?(ctx, ctx.ns, hash)
+    assert upload(ctx, ctx.ns, data(100)).status == 507
+    Probe.record(hash, "third", true, ctx.now)
+    Retention.run(ctx.now)
+    refute on_node?(ctx, ctx.ns, hash)
+    :ok = Replication.configure(ctx.issuer, "keep", nil)
+    assert %{missing_files: 1, missing_bytes: 300_000} = Replication.report(ctx.issuer)
+    :ok = Replication.configure(ctx.issuer, "standard", nil)
+  end
+
+  test "a second publisher protects the shared hash until both rules permit release", ctx do
+    alias Kitsunebi.{Quota, Replication}
+    bytes = data(300_000)
+    {hex, hash} = held(ctx, ctx.ns, bytes, ctx.now - 1)
+    core(ctx, ctx.ns, hex, "hold", %{until: ctx.now - 1, healthy: 3})
+    {pub, _} = :crypto.generate_key(:eddsa, :ed25519)
+    issuer = Passport.issuer(pub)
+    ns = Quota.bind(issuer, ctx.other)
+    {:ok, _} = Store.copy_ref(Index.ns_key(ctx.issuer, ctx.ns), ns, hash)
+    {:ok, _} = Store.hold(ns, hash, {:until, ctx.now - 1})
+    seeders(ctx, ctx.ns, hash, 2)
+    :ok = Replication.configure(issuer, "verified", 1)
+    Retention.run(ctx.now)
+    assert on_node?(ctx, ctx.ns, hash)
+    seeders(ctx, ctx.ns, hash, 3)
+    assert Enum.any?(Store.releasable(ctx.now), &(&1.hash == hash))
+    :ok = Replication.configure(issuer, "keep", nil)
+    assert :protected = Store.release_copy(hash, {:healthy, ctx.now})
+    assert :protected = Store.release_copy(hash)
+    Settings.put_max_bytes(1)
+    Retention.run(ctx.now)
+    assert on_node?(ctx, ctx.ns, hash)
+    assert %{missing_files: 0} = Replication.report(issuer)
+    :ok = Replication.configure(issuer, "verified", 1)
+    {:ok, _} = Store.hold(ns, hash, {:pin, true})
+    assert :protected = Store.release_copy(hash, {:healthy, ctx.now})
+    {:ok, _} = Store.hold(ns, hash, {:pin, false})
+    Retention.run(ctx.now)
+    refute on_node?(ctx, ctx.ns, hash)
+    assert %{missing_files: 1} = Replication.report(issuer)
+    Settings.put_max_bytes(nil)
+    assert upload(ctx, ctx.ns, bytes).status == 201
+    assert %{missing_files: 0} = Replication.report(issuer)
+  end
+
+  test "publisher minimum applies without an explicit file threshold and keep permits garbage collection",
+       ctx do
+    alias Kitsunebi.Replication
+    {_, hash} = held(ctx, ctx.ns, data(300_000), ctx.now - 1)
+    :ok = Replication.configure(ctx.issuer, "verified", 1)
+    seeders(ctx, ctx.ns, hash, 1)
+    Retention.run(ctx.now)
+    refute on_node?(ctx, ctx.ns, hash)
+    :ok = Replication.configure(ctx.issuer, "keep", nil)
+    {hex, other} = held(ctx, ctx.ns, data(300_000), ctx.now - 1)
+    refute Enum.any?(Store.without_torrent(ctx.now), fn {_, h} -> h == other end)
+    core(ctx, ctx.ns, hex, "unref")
+    Store.collect(0)
+    assert :not_found = Store.stat(Index.ns_key(ctx.issuer, ctx.ns), other)
+  end
 end

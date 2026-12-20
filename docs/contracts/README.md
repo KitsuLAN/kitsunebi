@@ -95,6 +95,9 @@ cargo run --locked --manifest-path "$core/Cargo.toml" --example check_release --
 - [Лимиты скорости и приоритеты](bandwidth.md) доступны через GET
   `/v1/node/bandwidth` для издателя и GET/PUT `/v1/node/bandwidth/all` для администратора.
 
+- [Политики репликации](replication.md) доступны через GET `/v1/node/replication`
+  для издателя и GET/PUT `/v1/node/replication/all` для администратора.
+
 ## 2. Закрытое пространство
 
 Передавайте паспорт в `Authorization: Bearer <JWT>` или `Kitsunebi-Passport`.

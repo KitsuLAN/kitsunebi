@@ -507,4 +507,41 @@ defmodule Kitsunebi.NodeTest do
       assert %{used_bytes: 6, files: 2} = Quota.get(ctx.issuer)
     end
   end
+
+  test "only administrators change replication and publishers see only their own rule", ctx do
+    other = another(ctx)
+    Application.put_env(:kitsunebi, :trusted_issuers, [ctx.issuer, other.issuer])
+    Application.put_env(:kitsunebi, :stats_issuers, [other.issuer])
+    path = "/v1/node/replication"
+    all = path <> "/all"
+
+    set = fn user, params ->
+      call(:put, all, node(user, "node:settings"), Jason.encode!(params))
+    end
+
+    config = %{issuer: other.issuer, mode: "verified", min_seeders: 4}
+    assert call(:get, path, nil).status == 401
+    assert call(:get, all, node(other, "node:settings")).status == 403
+    assert set.(other, config).status == 403
+
+    for bad <- [
+          %{config | issuer: "unknown"},
+          %{config | mode: "bad"},
+          %{config | min_seeders: 11},
+          %{config | min_seeders: 0},
+          Map.put(config, :extra, 1),
+          Map.delete(config, :mode)
+        ] do
+      assert set.(ctx, bad).status == 400
+    end
+
+    assert %{"mode" => "verified", "min_seeders" => 4} = body(set.(ctx, config))
+    mine = body(call(:get, path, node(other, "node:usage")))
+    assert mine["issuer"] == other.issuer and mine["mode"] == "verified"
+    assert body(call(:get, path, node(ctx, "node:usage")))["mode"] == "standard"
+    assert mine in body(call(:get, all, node(ctx, "node:settings")))["publishers"]
+
+    assert %{"mode" => "standard", "min_seeders" => nil} =
+             body(set.(ctx, %{config | mode: "standard", min_seeders: nil}))
+  end
 end
