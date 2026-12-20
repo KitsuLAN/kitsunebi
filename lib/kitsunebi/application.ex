@@ -31,6 +31,7 @@ defmodule Kitsunebi.Application do
         Kitsunebi.Stats,
         # Зеркало публичного (Р307, В3): за кем следит — `Kitsunebi.Follow`.
         Kitsunebi.Mirror,
+        {Kitsunebi.Traffic, Application.get_env(:kitsunebi, :traffic_dir, data_dir)},
         {Registry, keys: :duplicate, name: Kitsunebi.SnapshotEvents}
       ] ++ Kitsunebi.Resumable.child_specs() ++ http()
 

@@ -3,6 +3,7 @@ mod auth;
 #[cfg(feature = "s3")]
 mod s3;
 mod storage;
+mod traffic;
 
 use auth::{Access, Trust};
 use axum::{
@@ -20,6 +21,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 struct App {
     pool: Pool,
+    traffic: traffic::Traffic,
     backend: storage::Backend,
     trust: Trust,
     origins: Vec<String>,
@@ -178,8 +180,10 @@ async fn stream(
     end: u64,
     first: Vec<storage::Chunk>,
     permit: OwnedSemaphorePermit,
+    issuer: String,
 ) -> Result<Body> {
     let data = window(&app, &obj, pos, end, Some(first)).await?;
+    let meter = app.traffic.clone();
     let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(1);
     tokio::spawn(async move {
         let mut bytes = data;
@@ -204,6 +208,10 @@ async fn stream(
     Ok(Body::from_stream(ReceiverStream::new(rx).map(
         move |next| {
             let _keep_alive = &permit;
+            // Count only frames pulled by HTTP, not prefetched storage windows.
+            if let Ok(ref bytes) = next {
+                meter.sent(&issuer, bytes.len());
+            }
             next
         },
     )))
@@ -226,7 +234,7 @@ async fn serve(
     let tag = format!("\"{hex}\"");
     let state = app.clone();
     // Check credentials before taking the shared directory lock.
-    let (access, headers) = tokio::task::spawn_blocking(move || {
+    let ((access, issuer), headers) = tokio::task::spawn_blocking(move || {
         let issuers = state.trust.issuers()?;
         let access = auth::authorize(ns.as_deref(), &hex, head, &headers, &query, &issuers)?;
         Ok::<_, Error>((access, headers))
@@ -234,7 +242,7 @@ async fn serve(
     .await
     .map_err(|_| Error::Unavailable)??;
     let remote = app.backend.remote();
-    let (access, obj, range, parts) = app
+    let (access, obj, range, parts, issuer) = app
         .pool
         .run(move |db, dir| {
             let dir = (!remote).then_some(dir);
@@ -246,7 +254,12 @@ async fn serve(
                 Part(a, b) => storage::plan(db, dir, &obj, a, b)?,
                 _ => vec![],
             };
-            Ok((access, obj, range, parts))
+            let issuer = if matches!(access, Access::Public) && !parts.is_empty() {
+                traffic::public(db, hash)?
+            } else {
+                issuer
+            };
+            Ok((access, obj, range, parts, issuer))
         })
         .await?;
     let cache = match access {
@@ -286,7 +299,7 @@ async fn serve(
     let body = if head || end == 0 {
         Body::empty()
     } else {
-        stream(app, Arc::new(obj), start, end, parts, permit).await?
+        stream(app, Arc::new(obj), start, end, parts, permit, issuer).await?
     };
     builder
         .header("content-length", end - start)
@@ -375,9 +388,11 @@ async fn ready(State(app): State<Arc<App>>) -> Result<&'static str> {
 async fn main() -> anyhow::Result<()> {
     let backend = storage::Backend::from_env()?;
     let root = PathBuf::from(env::var_os("KITSUNEBI_DATA_DIR").unwrap_or_else(|| "data".into()));
-    let pool = Pool::open(root)?;
+    let pool = Pool::open(root.clone())?;
+    let (traffic, finished) = traffic::Traffic::start(&root)?;
     let app = Arc::new(App {
         pool,
+        traffic,
         backend,
         trust: Trust::from_env(),
         origins: auth::list("KITSUNEBI_CORS_ORIGINS"),
@@ -392,7 +407,21 @@ async fn main() -> anyhow::Result<()> {
     let bind = env::var("KITSUNEBI_READER_LISTEN").unwrap_or_else(|_| "127.0.0.1:4201".into());
     let listener = tokio::net::TcpListener::bind(bind.parse::<std::net::SocketAddr>()?).await?;
     println!("kitsunebi-reader {}", listener.local_addr()?);
-    axum::serve(listener, router).await?;
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _=term.recv()=>{},
+                _=interrupt.recv()=>{},
+            }
+        })
+        .await?;
+    // The last HTTP stream releases its sender after handing off the final frame.
+    finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| anyhow::anyhow!("traffic counters did not drain"))?;
     Ok(())
 }
 

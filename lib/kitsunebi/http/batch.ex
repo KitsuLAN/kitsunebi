@@ -2,7 +2,7 @@
 defmodule Kitsunebi.HTTP.Batch do
   @moduledoc "Пакеты целых объектов. Формат и ограничения описаны в docs/contracts/batch.md."
   import Plug.Conn
-  alias Kitsunebi.{Quota, Ingest, Native, Passport, Retention, Store}
+  alias Kitsunebi.{Quota, Ingest, Native, Passport, Retention, Store, Traffic}
 
   @count 128
   @object 64 * 1024
@@ -12,6 +12,7 @@ defmodule Kitsunebi.HTTP.Batch do
   def handle(conn, kind, claims) do
     limit = if kind == :upload, do: @payload + 36 * @count + 6, else: 32 * @count + 6
     max = claims["max_bytes"]
+    conn = Traffic.attach(conn, claims["iss"])
 
     cond do
       kind == :upload and not (is_integer(max) and max > 0) ->
@@ -21,7 +22,7 @@ defmodule Kitsunebi.HTTP.Batch do
         error(conn, 415, "unsupported_media_type")
 
       true ->
-        case read_body(conn, length: limit + 1, read_length: limit + 1) do
+        case Traffic.read_body(conn, length: limit + 1, read_length: limit + 1) do
           {:ok, data, conn} when byte_size(data) <= limit ->
             process(conn, kind, claims, data)
 
@@ -46,7 +47,7 @@ defmodule Kitsunebi.HTTP.Batch do
       {:ok, results} ->
         conn
         |> put_resp_content_type(@type_name, nil)
-        |> send_resp(200, [<<"KNB1", count::16>>, results])
+        |> Traffic.respond(200, [<<"KNB1", count::16>>, results])
 
       {:error, :format} ->
         error(conn, 400, "bad_request")
@@ -172,6 +173,6 @@ defmodule Kitsunebi.HTTP.Batch do
     conn
     |> put_resp_header("kitsunebi-error", reason)
     |> put_resp_content_type("application/json")
-    |> send_resp(status, Jason.encode!(%{error: reason}))
+    |> Traffic.respond(status, Jason.encode!(%{error: reason}))
   end
 end

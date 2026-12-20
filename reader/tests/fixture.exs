@@ -118,11 +118,13 @@ File.write!(
     ns: ns,
     hex: hex,
     other: other,
+    shared: Base.encode16(Kitsunebi.Native.blake3_hash("public-only"), case: :lower),
     empty: empty,
     small: small,
     boundary: boundary,
     read: sign.(a, %{}),
     foreign: sign.(b, %{}),
+    usage: sign.(a, %{"namespace" => nil, "resource" => nil, "action" => "node:usage"}),
     upload: sign.(a, %{"action" => "cas:upload", "resource" => nil}),
     scoped: sign.(a, %{"resource" => "blake3:" <> hex}),
     expired: sign.(a, %{"exp" => now - 90}),
@@ -156,6 +158,17 @@ cond do
     "stop\n" = IO.gets("")
     :ok = Application.stop(:kitsunebi)
     IO.puts("STOPPED")
+
+  System.get_env("READER_TRAFFIC") == "1" ->
+    shared = Index.ns_key(a.issuer, "fixture:public")
+    :ok = Store.set_public(shared, a.issuer, "fixture:public", true)
+    {common, _} = put.(shared, "public-only")
+    {:ok, _} = Store.ref(shared, common)
+    :ok = Store.copy(shared, b.id, common)
+    {:ok, _} = Store.ref(b.id, common)
+    IO.puts("FIXTURE READY")
+    "stop\n" = IO.gets("")
+    :ok = Application.stop(:kitsunebi)
 
   System.get_env("READER_FAULT") ->
     Code.require_file("faults.exs", __DIR__)

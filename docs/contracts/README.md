@@ -90,6 +90,9 @@ cargo run --locked --manifest-path "$core/Cargo.toml" --example check_release --
 - [Квоты издателей](quotas.md) доступны через GET `/v1/node/quota` для
   собственного расхода и GET/PUT `/v1/node/quotas` для управления.
 
+- [Трафик файлов](traffic.md) доступен через GET `/v1/node/traffic` для издателя
+  и GET `/v1/node/traffic/all` для администратора и наблюдателя.
+
 ## 2. Закрытое пространство
 
 Передавайте паспорт в `Authorization: Bearer <JWT>` или `Kitsunebi-Passport`.

@@ -43,6 +43,29 @@ defmodule Kitsunebi.HTTP.Node do
     end
   end
 
+  get "/traffic" do
+    with {:ok, claims} <- authorize(conn, "node:usage") do
+      traffic(conn, claims["iss"])
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  get "/traffic/all" do
+    with {:ok, _} <- authorize(conn, "node:stats") do
+      traffic(conn, :all)
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  defp traffic(conn, who) do
+    case Kitsunebi.Traffic.report(who) do
+      :unavailable -> error(conn, 503, "traffic_unavailable")
+      result -> json(conn, 200, result)
+    end
+  end
+
   get "/quota" do
     with {:ok, claims} <- authorize(conn, "node:usage") do
       json(conn, 200, Quota.get(claims["iss"]))
