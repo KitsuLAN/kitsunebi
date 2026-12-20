@@ -9,6 +9,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 
 
 def main():
@@ -16,7 +17,17 @@ def main():
     parser.add_argument("--files", type=int, default=100_000)
     parser.add_argument("--revisions", type=int, default=50_000)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--unique", action="store_true",
+                        help="one unique root per revision, with a shared child")
+    parser.add_argument("--keep", type=int, nargs="+", default=[1],
+                        help="keep_last values, tested on the same cold copy")
     args = parser.parse_args()
+    if args.unique and (args.files != 2 * args.revisions or args.files < 100):
+        parser.error("--unique requires two files per revision and at least 100 files")
+    if not args.unique and args.keep != [1]:
+        parser.error("multiple retained roots require --unique")
+    if any(not 1 <= k < args.revisions for k in args.keep):
+        parser.error("--keep must retain at least one revision and remove at least one")
     if not 1 <= args.runs <= 10:
         parser.error("runs must be between 1 and 10")
     env = {k: v for k, v in os.environ.items() if not k.startswith("KITSUNEBI_")}
@@ -41,12 +52,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="prune-") as work:
         source = Path(work) / "cold"
         print(phase("seed", source), flush=True)
+        started = time.monotonic()
         state["receipt"] = phase("receipt", source)
-        for mode in ["normal"] * args.runs + ["full"]:
-            with tempfile.TemporaryDirectory(dir=work) as trial:
-                node = Path(trial) / "node"
-                shutil.copytree(source, node)
-                print(phase(mode, node), flush=True)
+        print("receipt_seconds", round(time.monotonic() - started, 3), flush=True)
+        for keep in sorted(set(args.keep)):
+            state["keep"] = keep
+            print("keep_last", keep, flush=True)
+            failures = ["full"] if keep == max(args.keep) else []
+            for mode in ["normal"] * args.runs + failures:
+                with tempfile.TemporaryDirectory(dir=work) as trial:
+                    node = Path(trial) / "node"
+                    shutil.copytree(source, node)
+                    print(phase(mode, node), flush=True)
 
 
 if __name__ == "__main__":
