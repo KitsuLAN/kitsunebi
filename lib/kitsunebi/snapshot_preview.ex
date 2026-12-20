@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.SnapshotPreview do
+  @moduledoc """
+  Расчёт без записи. Из объединения объектов ветви вычитаем достижимые
+  от оставленных корней. Чужие ссылки на чанки видит только расчёт узла.
+  """
+  alias Kitsunebi.{Index, ManifestGraph, Native, ReadPool, Shards, SnapshotPolicy}
+  @max_manifest_bytes 512 * 1024 * 1024
+  @max_revisions 50_000
+  @max_objects 1_000_000
+  @max_chunks 2_000_000
+  @history """
+  SELECT revision,created_at,manifest FROM snapshot_revisions
+  WHERE ns=?1 AND branch=?2 ORDER BY revision DESC LIMIT #{@max_revisions + 1}
+  """
+
+  def run(ns, branch, policy, scope, now \\ System.system_time(:second))
+      when scope in [:publisher, :admin] do
+    lock = {__MODULE__, self()}
+
+    if :global.set_lock(lock, [node()], 0) do
+      try do
+        preview(ns, branch, policy, scope, now)
+      rescue
+        _ -> {:error, :storage_error}
+      after
+        :global.del_lock(lock, [node()])
+      end
+    else
+      {:error, :busy}
+    end
+  end
+
+  defp preview(ns, branch, policy, scope, now) do
+    {rows, held} =
+      Index.readonly_snapshot(fn q ->
+        rows = q.(@history, [ns, branch])
+
+        [[held]] =
+          q.("SELECT count(*) FROM snapshot_objects WHERE ns=?1 AND branch=?2", [ns, branch])
+
+        {rows, held}
+      end)
+
+    with :ok <- limit(rows, @max_revisions),
+         {:ok, items} <- SnapshotPolicy.plan(rows, policy, now) do
+      {drop, keep} = Enum.split_with(items, &(&1.reasons == []))
+
+      report = %{
+        branch: branch,
+        as_of: now,
+        head: List.first(rows, [0]) |> hd(),
+        candidates: Enum.map(drop, & &1.revision),
+        kept: keep
+      }
+
+      if drop == [] do
+        {:ok, finish(report, %{empty() | retained_objects: held}, scope)}
+      else
+        roots =
+          for {item, [_, _, root]} <- Enum.zip(items, rows),
+              item.reasons != [],
+              uniq: true,
+              do: root
+
+        # Чтение S3 и разбор графов проходят вне транзакции подсчёта.
+        with :ok <- limit(held, @max_objects),
+             {:ok, objects} <- resolve(ns, roots) do
+          Index.readonly_snapshot(fn q ->
+            if q.(@history, [ns, branch]) == rows do
+              count(q, ns, branch, objects, now, scope, report)
+            else
+              {:error, :history_changed}
+            end
+          end)
+        end
+      end
+    end
+  end
+
+  defp limit(rows, n) when is_list(rows) and length(rows) <= n, do: :ok
+  defp limit(count, n) when is_integer(count) and count <= n, do: :ok
+  defp limit(_, _), do: {:error, :preview_limit}
+
+  defp resolve(ns, roots) do
+    # Даже у разных корней может многократно повторяться одна цепочка.
+    budget = :counters.new(2, [:atomics])
+
+    loader = fn hash, limit ->
+      :counters.add(budget, 1, 1)
+
+      if :counters.get(budget, 1) > 100_000 do
+        {:error, :preview_limit}
+      else
+        with {:ok, body} <- load(ns, hash, limit) do
+          :counters.add(budget, 2, byte_size(body))
+
+          if :counters.get(budget, 2) > @max_manifest_bytes,
+            do: {:error, :preview_limit},
+            else: {:ok, body}
+        end
+      end
+    end
+
+    Enum.reduce_while(roots, {:ok, %{}}, fn root, {:ok, acc} ->
+      case ManifestGraph.resolve_with(root, loader) do
+        {:ok, objects} ->
+          merged =
+            Map.merge(acc, objects, fn _, a, b ->
+              if a == b, do: a, else: raise("size mismatch")
+            end)
+
+          if map_size(merged) > @max_objects,
+            do: {:halt, {:error, :preview_limit}},
+            else: {:cont, {:ok, merged}}
+
+        error ->
+          {:halt, error}
+      end
+    end)
+  end
+
+  # Обычный Store.stream помечает повреждения в БД. Здесь даже при ошибке
+  # не меняем данные и не прогреваем кеш S3.
+  defp load(ns, hash, max_bytes) do
+    parts =
+      ReadPool.read(fn q ->
+        q.(
+          """
+          SELECT c.hash,c.shard,c.offset,c.size FROM objects o
+          JOIN object_chunks m ON m.ns=o.ns AND m.object=o.hash
+          JOIN chunks c ON c.hash=m.chunk
+          WHERE o.ns=?1 AND o.hash=?2 AND o.on_node=1 AND o.size BETWEEN 1 AND ?3
+          ORDER BY m.idx
+          """,
+          [ns, {:blob, hash}, max_bytes]
+        )
+      end)
+
+    cond do
+      parts == [] ->
+        {:error, :missing_object}
+
+      Enum.sum(Enum.map(parts, &List.last/1)) > max_bytes ->
+        {:error, :manifest_limit}
+
+      true ->
+        bytes =
+          for [[_, id, _, _] | _] = group <- Shards.runs(parts) do
+            offsets = for [_, _, offset, n] <- group, do: {offset, n}
+            {:ok, data} = Shards.read_run(id, offsets, cache: false)
+            data
+          end
+
+        body = IO.iodata_to_binary(bytes)
+        if Native.blake3_hash(body) == hash, do: {:ok, body}, else: {:error, :storage_error}
+    end
+  end
+
+  defp empty,
+    do: %{
+      retained_objects: 0,
+      detached_objects: 0,
+      blocked_objects: 0,
+      grace_objects: 0,
+      grace_bytes: 0,
+      quota_objects: 0,
+      quota_bytes: 0,
+      chunks: %{}
+    }
+
+  defp count(q, ns, branch, keep, now, scope, report) do
+    rows =
+      q.(
+        """
+        SELECT s.hash,o.size,o.on_node,o.refs,o.pins,o.hold_until,coalesce(o.released_at,o.created_at),
+               EXISTS(SELECT 1 FROM snapshot_objects b WHERE b.hash=s.hash AND b.ns=s.ns AND b.branch<>s.branch)
+        FROM snapshot_objects s LEFT JOIN objects o ON o.ns=s.ns AND o.hash=s.hash
+        WHERE s.ns=?1 AND s.branch=?2 LIMIT #{@max_objects + 1}
+        """,
+        [ns, branch]
+      )
+
+    grace = Application.get_env(:kitsunebi, :collect_grace, 86400)
+
+    with :ok <- limit(rows, @max_objects) do
+      {stats, eligible} =
+        Enum.reduce(rows, {empty(), []}, fn
+          [hash, size, 1, refs, pins, until, at, other], {acc, eligible} ->
+            case Map.fetch(keep, hash) do
+              {:ok, ^size} ->
+                {%{acc | retained_objects: acc.retained_objects + 1}, eligible}
+
+              {:ok, _} ->
+                raise "invalid object size"
+
+              :error ->
+                acc = %{acc | detached_objects: acc.detached_objects + 1}
+
+                cond do
+                  other == 1 or refs > 0 or pins > 0 or (is_integer(until) and until > now) ->
+                    {%{acc | blocked_objects: acc.blocked_objects + 1}, eligible}
+
+                  at > now - grace ->
+                    {%{
+                       acc
+                       | grace_objects: acc.grace_objects + 1,
+                         grace_bytes: acc.grace_bytes + size
+                     }, [hash | eligible]}
+
+                  true ->
+                    {%{
+                       acc
+                       | quota_objects: acc.quota_objects + 1,
+                         quota_bytes: acc.quota_bytes + size
+                     }, [hash | eligible]}
+                end
+            end
+
+          _, _ ->
+            raise "missing snapshot object"
+        end)
+
+      cond do
+        stats.retained_objects != map_size(keep) ->
+          {:error, :missing_object}
+
+        scope == :publisher ->
+          {:ok, finish(report, stats, scope)}
+
+        true ->
+          with {:ok, chunks} <- physical(q, ns, eligible) do
+            {:ok, finish(report, %{stats | chunks: chunks}, scope)}
+          end
+      end
+    end
+  end
+
+  defp finish(report, stats, scope) do
+    {chunks, summary} = Map.pop!(stats, :chunks)
+
+    result =
+      Map.merge(report, summary)
+      |> Map.put(:quota_bytes_after_grace, stats.quota_bytes + stats.grace_bytes)
+
+    if scope == :admin do
+      sizes = for {_, {0, n}} <- chunks, do: n
+      Map.merge(result, %{unique_chunks: length(sizes), unique_chunk_bytes: Enum.sum(sizes)})
+    else
+      result
+    end
+  end
+
+  # Воспроизводим уменьшение chunks.refs для всех вхождений, включая
+  # повтор одного чанка в файле. Дерево пропадает с последним объектом.
+  defp physical(q, ns, hashes) do
+    hashes
+    |> Enum.chunk_every(256)
+    |> Enum.reduce_while({:ok, %{}}, fn group, {:ok, acc} ->
+      values = Enum.map_join(group, ",", fn _ -> "(?)" end)
+
+      rows =
+        q.(
+          """
+          WITH wanted(hash) AS (VALUES #{values}), removed(chunk) AS (
+            SELECT m.chunk FROM wanted w CROSS JOIN object_chunks m WHERE m.ns=? AND m.object=w.hash
+            UNION ALL
+            SELECT t.chunk FROM wanted w CROSS JOIN outboard_chunks t WHERE t.hash=w.hash
+            AND NOT EXISTS(SELECT 1 FROM objects o WHERE o.hash=w.hash AND o.ns<>?)
+          )
+          SELECT r.chunk,c.size,c.refs,count(*) FROM removed r LEFT JOIN chunks c ON c.hash=r.chunk
+          GROUP BY r.chunk LIMIT #{@max_chunks + 1}
+          """,
+          Enum.map(group, &{:blob, &1}) ++ [ns, ns]
+        )
+
+      chunks =
+        Enum.reduce(rows, acc, fn [h, n, refs, count], map ->
+          {left, ^n} = Map.get(map, h, {refs, n})
+          if left < count, do: raise("invalid chunk refs")
+          Map.put(map, h, {left - count, n})
+        end)
+
+      if map_size(chunks) > @max_chunks,
+        do: {:halt, {:error, :preview_limit}},
+        else: {:cont, {:ok, chunks}}
+    end)
+  end
+end

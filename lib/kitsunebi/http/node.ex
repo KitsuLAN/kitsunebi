@@ -22,6 +22,16 @@ defmodule Kitsunebi.HTTP.Node do
   plug(:match)
   plug(:dispatch)
 
+  post "/snapshots/:ns/:branch/preview" do
+    with {:ok, _} <- authorize(conn, "node:settings"),
+         [token] <- get_req_header(conn, "kitsunebi-snapshot-passport") do
+      Kitsunebi.HTTP.Snapshots.preview(conn, token, ns, branch, :admin)
+    else
+      {:error, reason} -> deny(conn, reason)
+      _ -> deny(conn, :invalid)
+    end
+  end
+
   get "/stats" do
     with {:ok, _} <- authorize(conn, "node:stats") do
       json(conn, 200, Stats.get())

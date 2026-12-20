@@ -4,6 +4,38 @@ defmodule Kitsunebi.HTTP.Snapshots do
   import Plug.Conn
   alias Kitsunebi.{Quota, Snapshots}
 
+  # В отличие от чтения истории не регистрируем старые пространства
+  # через Quota.bind. Проверка не создаёт строк даже для пустой ветви.
+  def preview(conn, token, ns, branch, scope) do
+    conn = put_resp_header(conn, "cache-control", "private, no-store")
+
+    with {:ok, claims} <- Kitsunebi.Passport.snapshot(token, "snapshot:preview", ns, branch),
+         true <- Snapshots.valid?(branch) do
+      case read_body(conn, length: 65_536) do
+        {:ok, bytes, conn} ->
+          case Jason.decode(bytes) do
+            {:ok, policy} when is_map(policy) ->
+              key = Kitsunebi.Index.ns_key(claims["iss"], ns)
+              respond(conn, Kitsunebi.SnapshotPreview.run(key, branch, policy, scope))
+
+            _ ->
+              error(conn, 400, :bad_request)
+          end
+
+        {:more, _, conn} ->
+          error(conn, 413, :preview_limit)
+
+        _ ->
+          error(conn, 400, :bad_request)
+      end
+    else
+      false -> error(conn, 400, :bad_request)
+      {:error, :expired} -> error(conn, 401, :passport_expired)
+      {:error, :forbidden} -> error(conn, 403, :passport_forbidden)
+      _ -> error(conn, 401, :passport_invalid)
+    end
+  end
+
   def handle(conn, claims, ns, branch, request) do
     key = Quota.bind(claims["iss"], ns)
 
@@ -75,6 +107,15 @@ defmodule Kitsunebi.HTTP.Snapshots do
 
       {:error, reason} when reason in [:missing_object, :manifest_limit, :bad_manifest] ->
         error(conn, 422, reason)
+
+      {:error, :history_changed} ->
+        error(conn, 409, :history_changed)
+
+      {:error, :preview_limit} ->
+        error(conn, 413, :preview_limit)
+
+      {:error, :busy} ->
+        error(conn, 503, :busy)
 
       {:error, :bad_request} ->
         error(conn, 400, :bad_request)
