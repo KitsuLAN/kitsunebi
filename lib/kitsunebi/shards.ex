@@ -154,8 +154,14 @@ defmodule Kitsunebi.Shards do
   end
 
   @doc "Путь шарда."
-  def path(shard),
-    do: Path.join(dir(), "#{String.pad_leading(Integer.to_string(shard), 8, "0")}.shard")
+  def path(shard), do: path(Application.fetch_env!(:kitsunebi, :data_dir), shard)
+
+  def path(root, shard),
+    do:
+      Path.join(
+        Path.join(root, "shards"),
+        "#{String.pad_leading(Integer.to_string(shard), 8, "0")}.shard"
+      )
 
   defp dir, do: Path.join(Application.fetch_env!(:kitsunebi, :data_dir), "shards")
 
