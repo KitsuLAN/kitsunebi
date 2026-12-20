@@ -87,6 +87,8 @@ cargo run --locked --manifest-path "$core/Cargo.toml" --example check_release --
   пространств. Для совместимости здесь принимается и `node:stats`.
 - GET `/v1/node/stats` требует `node:stats` от наблюдателя или администратора.
 - GET и PUT `/v1/node/settings` требуют `node:settings` от администратора.
+- [Квоты издателей](quotas.md) доступны через GET `/v1/node/quota` для
+  собственного расхода и GET/PUT `/v1/node/quotas` для управления.
 
 ## 2. Закрытое пространство
 

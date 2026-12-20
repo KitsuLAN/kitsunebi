@@ -229,9 +229,8 @@ defmodule Kitsunebi.Images do
   end
 
   defp store_copy(ns, key, copy) do
-    {:ok, up} = Store.feed(Store.upload(ns, byte_size(copy.data)), copy.data)
-
-    with {:ok, stored} <- Store.finish(up) do
+    with {:ok, up} <- Store.feed(Store.upload(ns, byte_size(copy.data)), copy.data),
+         {:ok, stored} <- Store.finish(up) do
       {:ok,
        %{
          key => Base.encode16(stored.hash, case: :lower),

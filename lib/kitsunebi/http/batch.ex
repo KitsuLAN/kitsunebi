@@ -2,7 +2,7 @@
 defmodule Kitsunebi.HTTP.Batch do
   @moduledoc "Пакеты целых объектов. Формат и ограничения описаны в docs/contracts/batch.md."
   import Plug.Conn
-  alias Kitsunebi.{Index, Ingest, Native, Passport, Retention, Store}
+  alias Kitsunebi.{Quota, Ingest, Native, Passport, Retention, Store}
 
   @count 128
   @object 64 * 1024
@@ -38,9 +38,11 @@ defmodule Kitsunebi.HTTP.Batch do
   end
 
   defp process(conn, kind, claims, <<"KNB1", count::16, body::binary>>) when count in 1..@count do
-    ns = Index.ns_key(claims["iss"], claims["namespace"])
+    ns = Quota.bind(claims["iss"], claims["namespace"])
 
-    case execute(kind, claims, ns, count, body) do
+    items = get_req_header(conn, "kitsunebi-batch-quota") == ["items"]
+
+    case execute(kind, claims, ns, count, body, items) do
       {:ok, results} ->
         conn
         |> put_resp_content_type(@type_name, nil)
@@ -52,6 +54,9 @@ defmodule Kitsunebi.HTTP.Batch do
       {:error, :limit} ->
         error(conn, 413, "batch_limit")
 
+      {:error, :quota} ->
+        error(conn, 507, "publisher_quota_exceeded")
+
       {:error, :no_space} ->
         error(conn, 507, "insufficient_storage")
 
@@ -62,7 +67,7 @@ defmodule Kitsunebi.HTTP.Batch do
 
   defp process(conn, _, _, _), do: error(conn, 400, "bad_request")
 
-  defp execute(:upload, claims, ns, count, body) do
+  defp execute(:upload, claims, ns, count, body, items) do
     total = byte_size(body) - count * 36
 
     cond do
@@ -76,14 +81,22 @@ defmodule Kitsunebi.HTTP.Batch do
         with {:ok, entries} <- parse(body, count, []) do
           valid = for {hash, 201, data} <- entries, do: {hash, data}
 
-          with :ok <- store(ns, Enum.uniq_by(valid, &elem(&1, 0))) do
-            {:ok, Enum.map(entries, fn {hash, status, _} -> result(hash, status) end)}
+          {selected, skipped} = Quota.select_batch(ns, Enum.uniq_by(valid, &elem(&1, 0)))
+
+          with :ok <- check_support(items, skipped), :ok <- store(ns, selected) do
+            {:ok,
+             Enum.map(entries, fn {hash, status, _} ->
+               result(
+                 hash,
+                 if(status == 201 and MapSet.member?(skipped, hash), do: 507, else: status)
+               )
+             end)}
           end
         end
     end
   end
 
-  defp execute(:download, claims, ns, count, body) when byte_size(body) == 32 * count do
+  defp execute(:download, claims, ns, count, body, _) when byte_size(body) == 32 * count do
     hashes = for <<hash::binary-size(32) <- body>>, do: hash
 
     {items, _} =
@@ -97,7 +110,12 @@ defmodule Kitsunebi.HTTP.Batch do
     {:ok, items}
   end
 
-  defp execute(_, _, _, _, _), do: {:error, :format}
+  defp execute(_, _, _, _, _, _), do: {:error, :format}
+
+  # Старые декодеры KNB1 считают неизвестный статус нарушением целостности.
+  defp check_support(items, skipped) do
+    if items or MapSet.size(skipped) == 0, do: :ok, else: {:error, :quota}
+  end
 
   defp store(_, []), do: :ok
 

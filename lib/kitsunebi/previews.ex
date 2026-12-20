@@ -285,13 +285,11 @@ defmodule Kitsunebi.Previews do
              height: @image_height,
              size: :VIPS_SIZE_DOWN
            ),
-         {:ok, webp} <- Image.write_to_buffer(small, ".webp[Q=82,strip]") do
-      {:ok, up} = Store.feed(Store.upload(ns, byte_size(webp)), webp)
-
-      with {:ok, info} <- Store.finish(up) do
-        Kitsunebi.Images.process(ns, info.hash, info.mime)
-        {:ok, Base.encode16(info.hash, case: :lower)}
-      end
+         {:ok, webp} <- Image.write_to_buffer(small, ".webp[Q=82,strip]"),
+         {:ok, up} <- Store.feed(Store.upload(ns, byte_size(webp)), webp),
+         {:ok, info} <- Store.finish(up) do
+      Kitsunebi.Images.process(ns, info.hash, info.mime)
+      {:ok, Base.encode16(info.hash, case: :lower)}
     else
       _ -> :none
     end

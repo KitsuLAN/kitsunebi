@@ -2,10 +2,10 @@
 defmodule Kitsunebi.HTTP.Snapshots do
   @moduledoc false
   import Plug.Conn
-  alias Kitsunebi.{Index, Snapshots}
+  alias Kitsunebi.{Quota, Snapshots}
 
   def handle(conn, claims, ns, branch, request) do
-    key = Index.ns_key(claims["iss"], ns)
+    key = Quota.bind(claims["iss"], ns)
 
     cond do
       not is_nil(branch) and not Snapshots.valid?(branch) ->

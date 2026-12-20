@@ -94,4 +94,27 @@ defmodule Kitsunebi.IndexMigrationTest do
     assert [[42]] == query(path, "SELECT DISTINCT custom FROM snapshot_objects")
     assert [[14]] == query(path, "PRAGMA user_version")
   end
+
+  test "public namespaces on schema 15 are counted once on upgrade and restart", %{path: path} do
+    start(path)
+    query(path, "DROP TABLE publisher_namespaces")
+    query(path, "DROP TABLE publisher_quotas")
+    for action <- ~w(insert delete update), do: query(path, "DROP TRIGGER quota_#{action}")
+    query(path, "INSERT INTO public_namespaces VALUES (7,'issuer','a',0),(8,'issuer','b',0)")
+
+    query(path, """
+      INSERT INTO objects(ns,hash,size,mime,created_at,on_node) VALUES
+        (7,x'01',100,'test',0,1),(8,x'01',100,'test',0,1),
+        (8,x'02',300,'test',0,0),(9,x'03',400,'test',0,1)
+    """)
+
+    for _ <- 1..2 do
+      start(path)
+
+      assert [["issuer", 200, 2]] ==
+               query(path, "SELECT issuer,used_bytes,files FROM publisher_quotas")
+
+      assert [[15]] == query(path, "PRAGMA user_version")
+    end
+  end
 end

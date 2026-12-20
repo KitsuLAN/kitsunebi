@@ -281,4 +281,230 @@ defmodule Kitsunebi.NodeTest do
     assert call(:get, "/v1/node/stats?passport=#{node(ctx, "node:stats")}", nil).status == 401
     assert Settings.max_bytes() == nil
   end
+
+  alias Kitsunebi.{Index, Native, Quota, Store}
+
+  defp limit(admin, publisher, max, names \\ []) do
+    call(
+      :put,
+      "/v1/node/quotas",
+      node(admin, "node:settings"),
+      Jason.encode!(%{issuer: publisher.issuer, max_bytes: max, namespaces: names})
+    )
+  end
+
+  defp upload_token(ctx) do
+    ctx.sign.(%{"action" => "cas:upload", "namespace" => ctx.ns, "max_bytes" => 10_000_000}, nil)
+  end
+
+  defp send_file(ctx, data), do: call(:put, "/v1/ns/#{ctx.ns}/blob", upload_token(ctx), data)
+
+  test "publisher quota is private, editable only by admins and can be removed", ctx do
+    pub = another(ctx)
+    Application.put_env(:kitsunebi, :trusted_issuers, [ctx.issuer, pub.issuer])
+    Application.put_env(:kitsunebi, :stats_issuers, [pub.issuer])
+    assert limit(pub, ctx, 1).status == 403
+    assert call(:get, "/v1/node/quotas", node(pub, "node:stats")).status == 403
+    assert limit(ctx, another(ctx), 1).status == 400
+
+    for bad <- [-1, "1", 1.5, 9_223_372_036_854_775_808] do
+      assert limit(ctx, pub, bad).status == 400
+    end
+
+    assert limit(ctx, pub, 3).status == 200
+    upload(pub, "abc")
+    upload(pub, "abc")
+
+    assert %{"used_bytes" => 3, "max_bytes" => 3, "remaining_bytes" => 0, "files" => 1} =
+             body(call(:get, "/v1/node/quota", node(pub, "node:usage")))
+
+    assert limit(ctx, pub, 0).status == 200
+    upload(pub, "abc")
+    denied = send_file(pub, "b")
+    assert denied.status == 507
+    assert get_resp_header(denied, "kitsunebi-error") == ["publisher_quota_exceeded"]
+    upload(ctx, "abc")
+    upload(ctx, "independent")
+    assert Quota.get(ctx.issuer).used_bytes == 14
+    hex = Base.encode16(Native.blake3_hash("abc"), case: :lower)
+    read = pub.sign.(%{"action" => "cas:download", "namespace" => pub.ns, "resource" => "*"}, nil)
+    assert call(:get, "/v1/ns/#{pub.ns}/blob/#{hex}", read).resp_body == "abc"
+    report = body(call(:get, "/v1/node/quotas", node(ctx, "node:settings")))
+
+    assert Enum.any?(
+             report["publishers"],
+             &(&1["issuer"] == pub.issuer and &1["used_bytes"] == 3)
+           )
+
+    assert limit(ctx, pub, nil).status == 200
+    upload(pub, "b")
+    assert %{used_bytes: 4, max_bytes: nil} = Quota.get(pub.issuer)
+  end
+
+  test "legacy binding accounts once and cannot take over another publisher", ctx do
+    other = another(ctx)
+    Application.put_env(:kitsunebi, :trusted_issuers, [ctx.issuer, other.issuer])
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+    hash = Native.blake3_hash("old")
+    {:ok, _} = Store.put_batch(ns, [{hash, "old"}])
+    assert Quota.report().unassigned_bytes >= 3
+    assert body(limit(ctx, other, 1, [ctx.ns]))["used_bytes"] == 0
+    assert body(limit(ctx, ctx, 2, [ctx.ns, ctx.ns]))["used_bytes"] == 3
+    assert send_file(ctx, "x").status == 507
+    assert body(limit(ctx, ctx, 3, [ctx.ns]))["used_bytes"] == 3
+    unbound = %{ctx | ns: ctx.ns <> "old"}
+    {:ok, _} = Store.put_batch(Index.ns_key(ctx.issuer, unbound.ns), [{hash, "old"}])
+    assert send_file(unbound, "x").status == 507
+    assert Quota.get(ctx.issuer).used_bytes == 6
+  end
+
+  test "concurrent uploads across namespaces cannot overspend", ctx do
+    assert limit(ctx, ctx, 8).status == 200
+
+    codes =
+      1..16
+      |> Task.async_stream(
+        fn i ->
+          send_file(%{ctx | ns: ctx.ns <> to_string(i)}, <<i::32>>).status
+        end,
+        max_concurrency: 16
+      )
+      |> Enum.map(fn {:ok, code} -> code end)
+
+    assert Enum.frequencies(codes) == %{201 => 2, 507 => 14}
+    assert %{used_bytes: 8, files: 2} = Quota.get(ctx.issuer)
+  end
+
+  test "batch skips only excess items and counts duplicates once", ctx do
+    limit(ctx, ctx, 3)
+
+    entries =
+      for data <- ["ab", "cd", "ab", "e"] do
+        <<Native.blake3_hash(data)::binary, byte_size(data)::32, data::binary>>
+      end
+
+    request =
+      conn(
+        :post,
+        "/v1/ns/#{ctx.ns}/batch/upload",
+        IO.iodata_to_binary([<<"KNB1", 4::16>> | entries])
+      )
+      |> put_req_header("authorization", "Bearer " <> upload_token(ctx))
+      |> put_req_header("content-type", "application/octet-stream")
+
+    assert Router.call(request, Router.init([])).status == 507
+    assert Quota.get(ctx.issuer).used_bytes == 0
+
+    resp =
+      request |> put_req_header("kitsunebi-batch-quota", "items") |> Router.call(Router.init([]))
+
+    assert resp.status == 200
+    assert <<"KNB1", 4::16, rows::binary>> = resp.resp_body
+    assert for(<<_::256, status::16, 0::32 <- rows>>, do: status) == [201, 507, 201, 201]
+    assert Quota.get(ctx.issuer).used_bytes == 3
+  end
+
+  test "copy to a second namespace consumes quota and rollback leaves no copy", ctx do
+    upload(ctx, "data")
+    limit(ctx, ctx, 7)
+    target = ctx.ns <> "copy"
+    hash = Native.blake3_hash("data")
+    hex = Base.encode16(hash, case: :lower)
+
+    token =
+      ctx.sign.(
+        %{
+          "action" => "cas:copy",
+          "from" => ctx.ns,
+          "namespace" => target,
+          "resource" => "blake3:" <> hex
+        },
+        nil
+      )
+
+    path = "/v1/ns/#{target}/blob/#{hex}/copy"
+    assert call(:post, path, token).status == 507
+    assert Store.stat(Index.ns_key(ctx.issuer, target), hash) == :not_found
+    limit(ctx, ctx, 8)
+    assert call(:post, path, token).status == 200
+    assert call(:post, path, token).status == 200
+    assert Quota.get(ctx.issuer).used_bytes == 8
+  end
+
+  test "resumable upload rechecks a reduced quota and rejects new large data before append",
+       ctx do
+    created =
+      conn(:put, "/v1/ns/#{ctx.ns}/blob", "ab")
+      |> put_req_header("authorization", "Bearer " <> upload_token(ctx))
+      |> put_req_header("upload-complete", "?0")
+      |> Router.call(Router.init([]))
+
+    [location] = get_resp_header(created, "location")
+    limit(ctx, ctx, 2)
+
+    result =
+      conn(:patch, URI.parse(location).path, "c")
+      |> put_req_header("content-type", "application/partial-upload")
+      |> put_req_header("upload-offset", "2")
+      |> put_req_header("upload-complete", "?1")
+      |> Router.call(Router.init([]))
+
+    assert result.status == 507
+    before = Index.query("SELECT sum(length) FROM shards")
+    assert send_file(ctx, :crypto.strong_rand_bytes(700_000)).status == 507
+    assert Index.query("SELECT sum(length) FROM shards") == before
+    assert Quota.get(ctx.issuer).used_bytes == 0
+  end
+
+  @tag :tmp_dir
+  test "shared release, selective recall and garbage collection update usage", ctx do
+    other = another(ctx)
+    Application.put_env(:kitsunebi, :trusted_issuers, [ctx.issuer, other.issuer])
+    data = :crypto.strong_rand_bytes(128)
+    hash = Native.blake3_hash(data)
+    upload(ctx, data)
+    upload(other, data)
+    assert :ok = Store.release_copy(hash)
+    assert Quota.get(ctx.issuer).used_bytes == 0
+    assert Quota.get(other.issuer).used_bytes == 0
+    limit(ctx, ctx, 0)
+    path = Path.join(ctx.tmp_dir, "copy")
+    File.write!(path, data)
+    assert :ok = Store.restore(hash, path)
+    assert Quota.get(ctx.issuer).used_bytes == 0
+    assert Quota.get(other.issuer).used_bytes == 128
+    Store.collect(0)
+    assert Quota.get(other.issuer).used_bytes == 0
+    assert Quota.get(ctx.issuer).used_bytes == 0
+  end
+
+  test "a rejected transaction rolls back every byte and manifest in the batch", ctx do
+    limit(ctx, ctx, 3, [ctx.ns])
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+    items = for n <- [1, 2], do: {Native.blake3_hash(<<n::16>>), <<n::16>>}
+    assert {:error, :quota} = Store.put_batch(ns, items)
+    assert %{used_bytes: 0, files: 0} = Quota.get(ctx.issuer)
+    for {hash, _} <- items, do: assert(Store.stat(ns, hash) == :not_found)
+  end
+
+  test "publisher usage synchronises already populated private namespaces without names in SQLite",
+       ctx do
+    names = [ctx.ns, ctx.ns <> "other"]
+
+    for name <- names do
+      ns = Index.ns_key(ctx.issuer, name)
+      {:ok, _} = Store.put_batch(ns, [{Native.blake3_hash("old"), "old"}])
+    end
+
+    for _ <- 1..2 do
+      assert call(
+               :post,
+               "/v1/node/usage",
+               node(ctx, "node:usage"),
+               Jason.encode!(%{namespaces: names})
+             ).status == 200
+
+      assert %{used_bytes: 6, files: 2} = Quota.get(ctx.issuer)
+    end
+  end
 end
