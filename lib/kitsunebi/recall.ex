@@ -16,7 +16,7 @@ defmodule Kitsunebi.Recall do
 
   use GenServer
 
-  alias Kitsunebi.{Peer, Store, Torrent, Tracker}
+  alias Kitsunebi.{Peer, Replication, Replenish, Store, Torrent, Tracker}
 
   require Logger
 
@@ -111,6 +111,23 @@ defmodule Kitsunebi.Recall do
     end
   end
 
+  def replenishing?, do: :ets.member(@table, :background)
+
+  @impl true
+  def handle_cast({:replenish, hash}, state) do
+    with false <- replenishing?() or :ets.member(@table, {:job, hash}),
+         true <- Peer.configured?() and Replenish.ready?(hash, :start),
+         {:ok, _} <- start(hash) do
+      :ets.insert(@table, {:background, hash})
+      if state.ticks == 0, do: Process.send_after(self(), :tick, @tick_ms)
+      {:noreply, %{state | ticks: 1}}
+    else
+      _ -> {:noreply, state}
+    end
+  end
+
+  defp background?(hash), do: :ets.lookup(@table, :background) == [{:background, hash}]
+
   @impl true
   def handle_info(:tick, state) do
     jobs = for {{:job, _}, job} <- :ets.tab2list(@table), do: job
@@ -190,8 +207,9 @@ defmodule Kitsunebi.Recall do
         }
 
         cond do
-          now() - job.moved > @give_up ->
-            Logger.info("сбор из роя: #{hex(job.hash)} — раздающих нет сутки, оставлен")
+          now() - job.moved >
+              if(background?(job.hash) and streams(job.hash) == 0, do: 300, else: @give_up) ->
+            Logger.info("сбор из роя: #{hex(job.hash)} — истёк срок ожидания раздающих")
             drop(job)
 
           push_peers? ->
@@ -215,7 +233,22 @@ defmodule Kitsunebi.Recall do
   defp finish(job) do
     path = Path.join([recall_dir(), hex(job.hash), job.name])
 
-    case Store.restore(job.hash, path) do
+    result =
+      if background?(job.hash) do
+        with {ns, size, _} <- Replication.target(job.hash),
+             true <- Replenish.space?(size, :finish) do
+          Store.restore(job.hash, path, ns)
+        else
+          _ -> :deferred
+        end
+      else
+        Store.restore(job.hash, path)
+      end
+
+    case result do
+      :deferred ->
+        drop(job)
+
       :ok ->
         Store.hold_all(job.hash, now() + @hold)
         Logger.info("сбор из роя: копия #{hex(job.hash)} вернулась")
@@ -236,6 +269,11 @@ defmodule Kitsunebi.Recall do
   end
 
   defp forget(job) do
+    if background?(job.hash) do
+      :ets.delete(@table, :background)
+      GenServer.cast(Replenish, :next)
+    end
+
     :ets.delete(@table, {:job, job.hash})
     :ets.delete(@table, {:swarm, job.swarm})
   end

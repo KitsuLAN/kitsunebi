@@ -67,7 +67,7 @@ defmodule Kitsunebi.Retention do
   end
 
   @doc "От скольких людей рой здоров, если правило ядра порога не дало (файлы до Ш6е)."
-  def healthy_seeders, do: 2
+  defdelegate healthy_seeders(), to: Kitsunebi.Replication, as: :default_seeders
 
   @doc """
   Проход удержания (раз в час, со сборщиком): копии после срока со здоровым роем — прочь; узел выше
@@ -126,9 +126,10 @@ defmodule Kitsunebi.Retention do
   # Отпускаемые копии с отметкой о здоровье роя; сроки — по возрастанию.
   defp candidates(now) do
     for candidate <- Store.releasable(now) do
-      needed = candidate.healthy_people || healthy_seeders()
-      Map.put(candidate, :healthy, Probe.healthy_people(candidate.hash, now) >= needed)
+      healthy = Probe.healthy_people(candidate.hash, now) >= candidate.healthy_people
+      Map.merge(candidate, %{healthy: healthy, now: now})
     end
+    |> Enum.reject(&(&1.verified and not &1.healthy))
   end
 
   # Отпускать по очереди, пока не освободится `over` байтов.
@@ -147,7 +148,9 @@ defmodule Kitsunebi.Retention do
   end
 
   defp release(candidate) do
-    case Store.release_copy(candidate.hash) do
+    reason = if candidate.healthy, do: :healthy, else: :pressure
+
+    case Store.release_copy(candidate.hash, {reason, candidate.now}) do
       :protected ->
         false
 

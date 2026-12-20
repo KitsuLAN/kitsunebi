@@ -197,9 +197,12 @@ defmodule Kitsunebi.Index do
         Migration.upgrade!(conn, path, fn ->
           :ok = upgrade(conn)
 
-          Enum.each(@schema ++ Kitsunebi.Quota.schema(), fn sql ->
-            :ok = Sqlite3.execute(conn, sql)
-          end)
+          Enum.each(
+            @schema ++ Kitsunebi.Quota.schema() ++ Kitsunebi.Replication.schema(),
+            fn sql ->
+              :ok = Sqlite3.execute(conn, sql)
+            end
+          )
         end)
 
       {:ok, conn}

@@ -360,4 +360,79 @@ defmodule Kitsunebi.RecallTest do
     assert {:error, :mismatch} = Store.restore(hash, path)
     refute on_node?(ctx, ctx.ns, hash)
   end
+
+  test "stricter policy restores from a peer without a download, respecting space, probes and quota",
+       ctx do
+    alias Kitsunebi.{Replication, Replenish, Quota, Settings}
+    bytes = :crypto.strong_rand_bytes(300_000)
+    {hex, hash, swarm} = released(ctx, ctx.ns, bytes)
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+    seed(ns, swarm, 1)
+    path = Path.join([ctx.recall_dir, hex, "file.bin"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, bytes)
+
+    on_exit(fn ->
+      Settings.put_max_bytes(nil)
+      Replication.configure(ctx.issuer, "standard", nil)
+    end)
+
+    Probe.record(hash, "one", true)
+    Probe.record(hash, "two", true)
+    :ok = Replication.configure(ctx.issuer, "verified", 2)
+    assert Replication.target(hash) == nil
+    Quota.configure(ctx.issuer, 100, [])
+    :ok = Replication.configure(ctx.issuer, "keep", nil)
+    assert Replication.target(hash) == nil
+    Settings.put_max_bytes(1)
+    Quota.configure(ctx.issuer, byte_size(bytes), [])
+    assert Replication.target(hash) == {ns, byte_size(bytes), :keep}
+    refute Replenish.ready?(hash, :start)
+    :sys.get_state(Replenish)
+    refute Enum.any?(Agent.get(:fake_peer, & &1.calls), &match?({:recall, ^hex, _}, &1))
+    Settings.put_max_bytes(nil)
+    :ok = Replication.configure(ctx.issuer, "verified", 3)
+    assert eventually(fn -> Recall.progress(hash) != nil end)
+    assert Recall.replenishing?()
+    Replenish.wake()
+    :sys.get_state(Replenish)
+    assert Enum.count(Agent.get(:fake_peer, & &1.calls), &match?({:recall, ^hex, _}, &1)) == 1
+    Agent.update(:fake_peer, &%{&1 | done: MapSet.put(&1.done, hex)})
+    assert eventually(fn -> on_node?(ctx, ctx.ns, hash) end)
+    assert Replication.report(ctx.issuer).missing_files == 0
+    assert Quota.get(ctx.issuer).used_bytes == byte_size(bytes)
+    assert eventually(fn -> not Recall.replenishing?() end)
+  end
+
+  test "keep rechecks quota after the peer has started and retries when capacity returns", ctx do
+    alias Kitsunebi.{Replication, Replenish, Quota}
+    bytes = :crypto.strong_rand_bytes(300_000)
+    {hex, hash, swarm} = released(ctx, ctx.ns, bytes)
+    seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 1)
+    path = Path.join([ctx.recall_dir, hex, "file.bin"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, bytes)
+    :ok = Replication.configure(ctx.issuer, "keep", nil)
+    assert eventually(fn -> Recall.progress(hash) != nil end)
+    Quota.configure(ctx.issuer, 0, [])
+    Agent.update(:fake_peer, &%{&1 | done: MapSet.put(&1.done, hex)})
+    assert eventually(fn -> Recall.progress(hash) == nil end)
+    refute on_node?(ctx, ctx.ns, hash)
+    Quota.configure(ctx.issuer, nil, [])
+    Replenish.wake()
+    assert eventually(fn -> on_node?(ctx, ctx.ns, hash) end)
+  end
+
+  test "a successful renewed probe avoids a full background transfer", ctx do
+    {hex, hash, swarm} = released(ctx, ctx.ns, :crypto.strong_rand_bytes(300_000))
+    seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 1)
+    Probe.record(hash, "person-1", true, ctx.now - 86401)
+    Agent.update(:fake_peer, &%{&1 | reachable: ["127.0.0.1"]})
+    :ok = Kitsunebi.Replication.configure(ctx.issuer, "verified", 1)
+    assert eventually(fn -> Probe.healthy_people(hash) == 1 end)
+    :sys.get_state(Kitsunebi.Replenish)
+    :sys.get_state(Recall)
+    refute Enum.any?(Agent.get(:fake_peer, & &1.calls), &match?({:recall, ^hex, _}, &1))
+    refute on_node?(ctx, ctx.ns, hash)
+  end
 end

@@ -21,9 +21,9 @@ defmodule Kitsunebi.Probe do
   @valid 86_400
 
   @doc "Сколько разных людей прошли пробу файла за последние сутки."
-  def healthy_people(hash, now \\ System.system_time(:second)) do
+  def healthy_people(hash, now \\ System.system_time(:second), q \\ &Index.query/2) do
     [[count]] =
-      Index.query(
+      q.(
         "SELECT COUNT(*) FROM probes WHERE hash = ?1 AND ok = 1 AND at > ?2",
         [{:blob, hash}, now - @valid]
       )

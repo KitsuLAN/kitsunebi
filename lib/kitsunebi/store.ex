@@ -25,7 +25,7 @@ defmodule Kitsunebi.Store do
   по нему же проверяются куски из роя.
   """
 
-  alias Kitsunebi.{Index, Mime, Native, Quota, Shards}
+  alias Kitsunebi.{Index, Mime, Native, Quota, Replication, Shards}
 
   require Logger
 
@@ -694,10 +694,9 @@ defmodule Kitsunebi.Store do
   снимаются, объекты остаются без копии (`on_node` 0) — со ссылками ядра, сроком и торрентом. Байты
   кусков, на которые больше никто не ссылается, — мусор для компакции.
   """
-  def release_copy(hash, reason \\ :retention) when reason in [:retention, :repair] do
+  def release_copy(hash, reason \\ :retention) do
     Index.transaction(fn q ->
-      if reason != :repair and
-           q.("SELECT 1 FROM snapshot_objects WHERE hash = ?1 LIMIT 1", [{:blob, hash}]) != [] do
+      unless Replication.allowed?(q, hash, reason) do
         :protected
       else
         for [ns] <- q.("SELECT ns FROM objects WHERE hash = ?1 AND on_node = 1", [{:blob, hash}]) do
@@ -717,17 +716,18 @@ defmodule Kitsunebi.Store do
   Содержимое сверяется по BLAKE3: не то — `{:error, :mismatch}`, в индекс ничего не попадает.
   `:ok` — манифесты вернулись в пространства, где позволяет квота; копия и так есть — тоже `:ok`.
   """
-  def restore(hash, path) do
+  def restore(hash, path, target \\ nil) do
     case Index.query(
            """
            SELECT o.ns,o.size,(p.max_bytes IS NULL OR o.size<=p.max_bytes-p.used_bytes) AS fits FROM objects o
            LEFT JOIN publisher_namespaces n ON o.ns=n.ns
            LEFT JOIN publisher_quotas p ON n.issuer=p.issuer
-           WHERE o.hash=?1 AND o.on_node=0
+           WHERE o.hash=?1 AND o.on_node=0 AND (?2 IS NULL OR o.ns=?2)
            ORDER BY fits DESC LIMIT 1
            """,
            [
-             {:blob, hash}
+             {:blob, hash},
+             target
            ]
          ) do
       [] ->
@@ -761,48 +761,8 @@ defmodule Kitsunebi.Store do
     bytes
   end
 
-  @doc """
-  Содержимое, копию которого узел может отпустить (Ш6г): во всех неймспейсах срок вышел, закрепов
-  нет, копия есть и торрент посчитан. `[%{hash, size, until, healthy_people}]`, самые старые сроки
-  первыми; `healthy_people` — самый строгий порог здоровья роя из неймспейсов или `nil`.
-  """
-  def releasable(now) do
-    Index.query(
-      """
-      SELECT o.hash, MAX(o.size), MAX(o.hold_until), MAX(o.healthy_people) FROM objects o
-      WHERE o.hash IN (SELECT hash FROM torrents)
-      AND NOT EXISTS (SELECT 1 FROM snapshot_objects s WHERE s.hash = o.hash)
-      GROUP BY o.hash
-      HAVING MIN(o.on_node) = 1 AND SUM(o.pins) = 0 AND SUM(o.hold_until IS NULL) = 0
-        AND MAX(o.hold_until) <= ?1
-      ORDER BY MAX(o.hold_until), MIN(o.created_at)
-      """,
-      [now]
-    )
-    |> Enum.map(fn [hash, size, until, healthy] ->
-      %{hash: hash, size: size, until: until, healthy_people: healthy}
-    end)
-  end
-
-  @doc """
-  Содержимое со сроком, вышедшим к `now`, у которого ещё нет торрента: его хеши надо посчитать до
-  того, как узел отпустит копию. `[{ns, hash}]` — неймспейс, где копия есть.
-  """
-  def without_torrent(now) do
-    for [ns, hash] <-
-          Index.query(
-            """
-            SELECT MIN(o.ns), o.hash FROM objects o
-            WHERE o.hash NOT IN (SELECT hash FROM torrents)
-            AND NOT EXISTS (SELECT 1 FROM snapshot_objects s WHERE s.hash = o.hash)
-            GROUP BY o.hash
-            HAVING MIN(o.on_node) = 1 AND SUM(o.pins) = 0 AND SUM(o.hold_until IS NULL) = 0
-              AND MAX(o.hold_until) <= ?1
-            """,
-            [now]
-          ),
-        do: {ns, hash}
-  end
+  defdelegate releasable(now), to: Replication
+  defdelegate without_torrent(now), to: Replication
 
   # Манифест объекта — прочь, ссылки на куски — вниз.
   defp drop_manifest(q, ns, hash) do

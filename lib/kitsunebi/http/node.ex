@@ -17,7 +17,7 @@ defmodule Kitsunebi.HTTP.Node do
 
   use Plug.Router
 
-  alias Kitsunebi.{Bandwidth, Follow, Passport, Quota, Settings, Stats}
+  alias Kitsunebi.{Bandwidth, Follow, Passport, Quota, Replication, Settings, Stats}
 
   plug(:match)
   plug(:dispatch)
@@ -125,6 +125,47 @@ defmodule Kitsunebi.HTTP.Node do
   end
 
   defp bandwidth_target(_), do: nil
+
+  get "/replication" do
+    with {:ok, claims} <- authorize(conn, "node:usage") do
+      replication(conn, claims["iss"])
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  get "/replication/all" do
+    with {:ok, _} <- authorize(conn, "node:settings") do
+      replication(conn, :all)
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  put "/replication/all" do
+    with {:ok, _} <- authorize(conn, "node:settings"),
+         {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 2048),
+         {:ok, %{"issuer" => issuer, "mode" => mode, "min_seeders" => minimum} = params}
+         when map_size(params) == 3 <- Jason.decode(body),
+         true <- is_binary(issuer) and issuer in (Passport.trusted_issuers() ++ Follow.issuers()),
+         true <- mode in ["standard", "verified", "keep"],
+         true <- is_nil(minimum) or (is_integer(minimum) and minimum in 1..10) do
+      case Replication.configure(issuer, mode, minimum) do
+        :ok -> replication(conn, issuer)
+        _ -> error(conn, 503, "storage_unavailable")
+      end
+    else
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  defp replication(conn, who) do
+    case Replication.report(who) do
+      :reader_unavailable -> error(conn, 503, "storage_unavailable")
+      report -> json(conn, 200, report)
+    end
+  end
 
   get "/quota" do
     with {:ok, claims} <- authorize(conn, "node:usage") do
