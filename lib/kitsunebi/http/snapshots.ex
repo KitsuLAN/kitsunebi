@@ -124,6 +124,9 @@ defmodule Kitsunebi.HTTP.Snapshots do
       {:error, reason} when reason in [:missing_object, :manifest_limit, :bad_manifest] ->
         error(conn, 422, reason)
 
+      {:error, :storage_full} ->
+        error(conn, 507, :storage_full)
+
       {:error, :operation_removed} ->
         error(conn, 410, :operation_removed)
 
