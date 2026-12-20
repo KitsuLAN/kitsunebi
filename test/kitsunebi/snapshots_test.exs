@@ -1008,6 +1008,196 @@ defmodule Kitsunebi.SnapshotsTest do
       }
     end
 
+    alias Kitsunebi.{SnapshotRules, SnapshotRuns, SnapshotScheduler}
+
+    defp scheduled(c) do
+      ns = Index.ns_key(c.issuer, c.ns)
+
+      rule =
+        Map.put(c.report, "schedule", %{period: "daily", at_utc: "00:00", window_minutes: 60})
+
+      assert configure(c, "/default", rule, :create).status == 200
+      now = (div(System.system_time(:second), 86400) + 1) * 86400
+      on_exit(fn -> Index.query("DELETE FROM snapshot_policies WHERE ns=?1", [ns]) end)
+      {ns, now}
+    end
+
+    test "UTC daily and weekly windows cross midnight but never catch up" do
+      schedule = %{
+        "period" => "weekly",
+        "weekday" => 7,
+        "at_utc" => "23:55",
+        "window_minutes" => 10
+      }
+
+      monday = DateTime.to_unix(~U[2026-12-21 00:00:00Z])
+      assert SnapshotScheduler.window(schedule, monday) == {monday - 300, monday + 300}
+      assert SnapshotScheduler.window(schedule, monday + 300) == nil
+      assert SnapshotScheduler.window(schedule, monday + 86400) == nil
+      daily = Map.put(schedule, "period", "daily")
+      assert SnapshotScheduler.window(daily, monday + 86400) == {monday + 86100, monday + 86700}
+    end
+
+    test "scheduled summary survives restart, scopes history and expires without replay", c do
+      {ns, now} = scheduled(c)
+      {root, _, _} = package(c, "scheduled")
+      assert post(c, "main", root, 0, "old").status == 201
+      assert post(c, "main", manifest(c), 1, "new").status == 201
+      assert post(c, "other", root, 0, "dev").status == 201
+      assert configure(c, "/branches/other", %{mode: "off"}, :create).status == 200
+      before = Index.query("SELECT * FROM snapshot_revisions WHERE ns=?1", [ns])
+
+      for time <- [now, now + 30, now - 30, now] do
+        assert Task.await(Task.async(fn -> SnapshotScheduler.tick(fn -> time end) end)) == :ok
+      end
+
+      token = sign(c, "retention:read", %{"branch" => "main"})
+      path = "/retention/branches/main/runs"
+      assert %{"runs" => [run], "next" => nil} = json(call(c, path, token))
+      assert run["status"] == "reported"
+      assert run["attempts"] == 1
+      assert run["summary"]["candidates"] == 1
+      refute Map.has_key?(run["summary"], "plan")
+      assert json(call(c.node, "/default/runs", c.admin))["runs"] == [run]
+      assert call(c, "/retention/default/runs", token).status == 403
+      assert call(c, "/retention/branches/other/runs", token).status == 403
+      assert call(c, path <> "?after=bad", token).status == 400
+      assert json(call(c, path <> "?after=" <> run["id"], token))["runs"] == []
+      assert Enum.any?(SnapshotRuns.metrics(now), &(&1.status == "reported"))
+      assert before == Index.query("SELECT * FROM snapshot_revisions WHERE ns=?1", [ns])
+      SnapshotRuns.cleanup(now + 91 * 86400)
+      SnapshotScheduler.tick(fn -> now end)
+      assert json(call(c, path, token))["runs"] == []
+    end
+
+    test "a lost worker cannot overwrite the next attempt and pauses stop queued work", c do
+      {ns, now} = scheduled(c)
+      root = manifest(c)
+
+      for name <- ["a", "b"] do
+        assert post(c, name, root, 0, name).status == 201
+        :ok = SnapshotRuns.enqueue(ns, SnapshotRules.get(ns, name), now, now + 3600)
+      end
+
+      [job, paused] = Enum.filter(SnapshotRuns.pending(now), &(&1.ns == ns))
+      assert SnapshotRuns.claim(job, now)
+      refute SnapshotRuns.claim(job, now)
+      assert configure(c, "/branches/" <> paused.branch <> "/pause", nil, :create).status == 200
+      SnapshotScheduler.tick(fn -> now + 1 end)
+      assert {:ok, %{runs: [%{status: "running"}]}} = SnapshotRuns.list(ns, job.branch, "")
+
+      assert {:ok, %{runs: [%{status: "skipped", reason: "rule_changed"}]}} =
+               SnapshotRuns.list(ns, paused.branch, "")
+
+      SnapshotScheduler.tick(fn -> now + 300 end)
+      SnapshotRuns.finish(job, now + 301, 0, {"failed", "late", nil})
+
+      assert {:ok, %{runs: [%{status: "no_changes", attempts: 2}]}} =
+               SnapshotRuns.list(ns, job.branch, "")
+    end
+
+    test "busy preview backs off, concurrent ticks do not double count", c do
+      {ns, now} = scheduled(c)
+      assert post(c, "main", manifest(c), 0, "x").status == 201
+      lock = {Kitsunebi.SnapshotPreview, self()}
+      assert :global.set_lock(lock, [node()], 0)
+
+      try do
+        tasks = for _ <- 1..4, do: Task.async(fn -> SnapshotScheduler.tick(fn -> now end) end)
+        assert :ok in Task.await_many(tasks)
+        SnapshotScheduler.tick(fn -> now + 14 end)
+
+        assert {:ok, %{runs: [%{status: "retry", reason: "busy", attempts: 1}]}} =
+                 SnapshotRuns.list(ns, "", "")
+      after
+        :global.del_lock(lock, [node()])
+      end
+
+      SnapshotScheduler.tick(fn -> now + 15 end)
+
+      assert {:ok, %{runs: [%{status: "no_changes", attempts: 2}]}} =
+               SnapshotRuns.list(ns, "", "")
+    end
+
+    test "supervised scheduler starts immediately and restart keeps one journal entry", c do
+      ns = Index.ns_key(c.issuer, c.ns)
+      on_exit(fn -> Index.query("DELETE FROM snapshot_policies WHERE ns=?1", [ns]) end)
+      assert post(c, "main", manifest(c), 0, "x").status == 201
+      time = DateTime.utc_now() |> DateTime.add(-60, :second) |> Calendar.strftime("%H:%M")
+
+      scheduled =
+        Map.put(c.report, "schedule", %{period: "daily", at_utc: time, window_minutes: 60})
+
+      assert configure(c, "/default", scheduled, :create).status == 200
+      assert is_integer(json(call(c.node, "/default", c.admin))["next_window"])
+      Index.query("UPDATE snapshot_policies SET updated_at=0 WHERE ns=?1", [ns])
+
+      for pass <- 1..2 do
+        pid = start_supervised!(SnapshotScheduler)
+        :sys.get_state(pid)
+
+        assert {:ok, %{runs: [%{status: "no_changes", attempts: 1}]}} =
+                 SnapshotRuns.list(ns, "", "")
+
+        if pass == 1 do
+          assert %{transactions: count, busy_us: busy} = SnapshotRuns.writer_metrics()
+          assert count >= 3 and busy > 0
+        end
+
+        stop_supervised!(SnapshotScheduler)
+      end
+    end
+
+    test "two publishers share the queue in rounds and see only their own pages", c do
+      {pub, key} = :crypto.generate_key(:eddsa, :ed25519)
+      other = %{c | issuer: Passport.issuer(pub), key: key}
+      Application.put_env(:kitsunebi, :trusted_issuers, [c.issuer, other.issuer])
+      now = (div(System.system_time(:second), 86400) + 1) * 86400
+
+      keys =
+        for owner <- [c, other] do
+          ns = Index.ns_key(owner.issuer, owner.ns)
+          on_exit(fn -> Index.query("DELETE FROM snapshot_policies WHERE ns=?1", [ns]) end)
+          root = manifest(owner)
+
+          rule =
+            Map.put(c.report, "schedule", %{
+              "period" => "daily",
+              "at_utc" => "00:00",
+              "window_minutes" => 60
+            })
+
+          assert {:ok, _} = SnapshotRules.change(ns, "", "admin", :create, rule)
+
+          for i <- 1..51 do
+            name = "branch#{i}"
+            assert post(owner, name, root, 0, "publish#{i}").status == 201
+            assert :ok = SnapshotRuns.enqueue(ns, SnapshotRules.get(ns, name), now, now + 3600)
+          end
+
+          ns
+        end
+
+      jobs = SnapshotRuns.pending(now) |> Enum.filter(&(&1.ns in keys))
+      assert length(jobs) == 102
+      assert Enum.all?(Enum.chunk_every(jobs, 2), fn [a, b] -> a.issuer != b.issuer end)
+      {elapsed, :ok} = :timer.tc(fn -> SnapshotScheduler.tick(fn -> now end) end)
+
+      if System.get_env("KITSUNEBI_REPORT_BENCH") == "1",
+        do: IO.puts("102 reports in #{elapsed} us")
+
+      [one, two] = keys
+      assert {:ok, %{runs: page, next: cursor}} = SnapshotRuns.list(one, "", "")
+      assert length(page) == 50
+      assert Enum.all?(page, &(&1.status == "no_changes"))
+      assert {:ok, %{runs: [last], next: nil}} = SnapshotRuns.list(one, "", cursor)
+      refute Enum.any?(page, &(&1.id == last.id))
+      assert {:error, :bad_request} = SnapshotRuns.list(two, "", cursor)
+      metrics = Kitsunebi.Stats.get().snapshot_reports
+      refute Jason.encode!(metrics) =~ c.issuer
+      refute Jason.encode!(metrics) =~ "branch1"
+    end
+
     test "default, explicit exception, resume and return to inheritance", c do
       assert json(call(c.node, "/default", c.admin))["rule"] == %{"mode" => "off"}
       path = "/branches/main"

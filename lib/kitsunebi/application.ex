@@ -35,9 +35,15 @@ defmodule Kitsunebi.Application do
         {Kitsunebi.Traffic, Application.get_env(:kitsunebi, :traffic_dir, data_dir)},
         {Kitsunebi.Bandwidth, Application.get_env(:kitsunebi, :traffic_dir, data_dir)},
         {Registry, keys: :duplicate, name: Kitsunebi.SnapshotEvents}
-      ] ++ Kitsunebi.Resumable.child_specs() ++ http()
+      ] ++ reports() ++ Kitsunebi.Resumable.child_specs() ++ http()
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: Kitsunebi.Supervisor)
+  end
+
+  defp reports do
+    if Application.get_env(:kitsunebi, :snapshot_scheduler, true),
+      do: [Kitsunebi.SnapshotScheduler],
+      else: []
   end
 
   # Сервер HTTP; в тестах его нет — роутер зовут напрямую.

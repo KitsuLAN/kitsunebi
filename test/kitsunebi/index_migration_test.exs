@@ -74,7 +74,8 @@ defmodule Kitsunebi.IndexMigrationTest do
              ["snapshot_pins"],
              ["snapshot_policies"],
              ["snapshot_prunes"],
-             ["snapshot_removed"]
+             ["snapshot_removed"],
+             ["snapshot_windows"]
            ] ==
              query(path, "SELECT name FROM pragma_table_list WHERE wr=1 ORDER BY name")
 

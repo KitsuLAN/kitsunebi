@@ -117,6 +117,8 @@ defmodule Kitsunebi.Stats do
         Collector.info()
         |> Map.put(:backup_hold, Store.backup_hold?(now))
         |> Map.put(:backup_keep_since, Store.backup_keep_since()),
+      snapshot_report_writer: Kitsunebi.SnapshotRuns.writer_metrics(),
+      snapshot_reports: Kitsunebi.SnapshotRuns.metrics(now),
       integrity: Scrub.info(),
       config: config(),
       uploads: Session.count(),

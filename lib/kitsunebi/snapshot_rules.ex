@@ -13,7 +13,8 @@ defmodule Kitsunebi.SnapshotRules do
 
   def get(ns, branch), do: Index.readonly_snapshot(&read(&1, ns, branch))
 
-  defp read(q, ns, branch) do
+  @doc false
+  def read(q, ns, branch) do
     rows =
       q.(
         "SELECT branch,version,config,paused FROM snapshot_policies WHERE ns=?1 AND branch IN ('',?2)",
@@ -81,6 +82,17 @@ defmodule Kitsunebi.SnapshotRules do
               actor,
               System.system_time(:second)
             ]
+          )
+
+          # Смена шаблона отменяет только наследуемые задания.
+          # Пауза пространства останавливает и самостоятельные ветви.
+          q.(
+            """
+            UPDATE snapshot_runs SET status='skipped',reason='rule_changed',finished=?3
+            WHERE ns=?1 AND finished IS NULL AND
+              (branch=?2 OR (?2='' AND (default_version IS NOT NULL OR ?4=1)))
+            """,
+            [ns, branch, System.system_time(:second), if(paused, do: 1, else: 0)]
           )
 
           {:ok, read(q, ns, branch)}
@@ -174,7 +186,8 @@ defmodule Kitsunebi.SnapshotRules do
 
   defp page(_, _, branch, _), do: {[branch], nil}
 
-  defp summary(ns, name, rule, template, now) do
+  @doc false
+  def summary(ns, name, rule, template, now) do
     row = %{branch: name, etag: rule.etag}
 
     cond do

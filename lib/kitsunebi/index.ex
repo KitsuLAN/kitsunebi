@@ -245,7 +245,9 @@ defmodule Kitsunebi.Index do
           :ok = upgrade(conn)
 
           Enum.each(
-            @schema ++ Kitsunebi.Quota.schema() ++ Kitsunebi.Replication.schema(),
+            @schema ++
+              Kitsunebi.SnapshotRuns.schema() ++
+              Kitsunebi.Quota.schema() ++ Kitsunebi.Replication.schema(),
             fn sql ->
               :ok = Sqlite3.execute(conn, sql)
             end
@@ -376,6 +378,13 @@ defmodule Kitsunebi.Index do
         :ok = Sqlite3.execute(conn, "ROLLBACK")
         {:reply, :reader_unavailable, conn}
     end
+  end
+
+  # Замер внутри единственного писателя, от BEGIN до COMMIT или отката,
+  # без ожидания в очереди и чтения графов.
+  def handle_call({:report_transaction, fun}, _from, conn) do
+    {us, {:reply, result, state}} = :timer.tc(fn -> transaction_reply(conn, fun, []) end)
+    {:reply, {us, result}, state}
   end
 
   def handle_call({:transaction, fun, prepared}, _from, conn) do

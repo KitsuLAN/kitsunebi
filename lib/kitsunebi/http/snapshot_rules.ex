@@ -36,8 +36,19 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
     end
   end
 
+  defp dispatch(%{method: "GET"} = conn, key, branch, ["runs"], _) do
+    conn = fetch_query_params(conn)
+
+    respond(
+      conn,
+      Kitsunebi.SnapshotRuns.list(key, branch, Map.get(conn.query_params, "after", ""))
+    )
+  end
+
   defp dispatch(%{method: "GET"} = conn, key, branch, [], _) do
-    respond(conn, {:ok, SnapshotRules.get(key, branch)})
+    rule = SnapshotRules.get(key, branch)
+    next = Kitsunebi.SnapshotScheduler.next_window(rule, System.system_time(:second))
+    respond(conn, {:ok, Map.put(rule, :next_window, next)})
   end
 
   defp dispatch(%{method: "POST"} = conn, key, branch, ["preview"], _) do
@@ -81,7 +92,7 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
 
   defp respond(conn, {:ok, result}) do
     conn =
-      if conn.method == "GET" or not Map.has_key?(result, :branches),
+      if Map.has_key?(result, :etag) and not Map.has_key?(result, :branches),
         do: put_resp_header(conn, "etag", result.etag),
         else: conn
 
