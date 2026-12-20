@@ -82,6 +82,7 @@ defmodule Kitsunebi.HTTP.Router do
   # Собранную из роя или скачиваемую после срока копию держать сутки с последнего скачивания (Р243).
   @keep_after_download 86_400
 
+  alias Kitsunebi.Quota
   alias Kitsunebi.HTTP.Address
   alias Kitsunebi.Resumable.HTTP, as: Resumable
 
@@ -114,9 +115,8 @@ defmodule Kitsunebi.HTTP.Router do
   put "/v1/ns/:ns/blob" do
     with {:ok, claims} <- authorize(conn, "cas:upload", ns, nil),
          max when is_integer(max) and max > 0 <- claims["max_bytes"] || :no_limit,
-         :ok <- Retention.make_room(max) do
-      ns_key = Index.ns_key(claims["iss"], ns)
-
+         ns_key = Quota.bind(claims["iss"], ns),
+         :ok <- Retention.make_room(min(max, Quota.remaining(ns_key))) do
       case Resumable.create(conn, ns_key, max) do
         :plain -> upload(conn, ns_key, max)
         conn -> conn
@@ -136,7 +136,7 @@ defmodule Kitsunebi.HTTP.Router do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorize(conn, "cas:upload", ns, nil) do
       # Без копии на узле (Ш6г) — «нет»: файл загрузят заново, копия вернётся.
-      case ReadPool.read(fn q -> Store.stat(Index.ns_key(claims["iss"], ns), hash, q) end) do
+      case ReadPool.read(fn q -> Store.stat(Quota.observe(claims["iss"], ns, q), hash, q) end) do
         {:ok, %{on_node: true}} -> send_resp(conn, 204, "")
         :reader_unavailable -> send_resp(conn, 503, "")
         _ -> send_resp(conn, 404, "")
@@ -198,7 +198,7 @@ defmodule Kitsunebi.HTTP.Router do
       {:ok, claims} ->
         with {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 1024),
              {:ok, %{"public" => public?}} when is_boolean(public?) <- Jason.decode(body) do
-          case Store.set_public(Index.ns_key(claims["iss"], ns), claims["iss"], ns, public?) do
+          case Store.set_public(Quota.bind(claims["iss"], ns), claims["iss"], ns, public?) do
             :ok -> json(conn, 200, %{public: public?})
             {:error, :private_snapshots} -> error(conn, 409, "private_snapshots")
           end
@@ -299,7 +299,7 @@ defmodule Kitsunebi.HTTP.Router do
   get "/v1/ns/:ns/blob/:hex/swarm" do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorize(conn, "cas:swarm", ns, hash),
-         {:ok, info} <- Store.stat(Index.ns_key(claims["iss"], ns), hash) do
+         {:ok, info} <- Store.stat(Quota.bind(claims["iss"], ns), hash) do
       json(conn, 200, Retention.swarm_status(hash, info))
     else
       :bad_hash -> send_resp(conn, 404, "")
@@ -339,7 +339,7 @@ defmodule Kitsunebi.HTTP.Router do
     with {:ok, claims} <- authorize(conn, "cas:preview", ns, nil),
          {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 16_384),
          {:ok, %{"url" => url}} when is_binary(url) <- Jason.decode(body) do
-      case Previews.preview(Index.ns_key(claims["iss"], ns), url) do
+      case Previews.preview(Quota.bind(claims["iss"], ns), url) do
         {:ok, card} -> json(conn, 200, card)
         :none -> send_resp(conn, 204, "")
       end
@@ -366,8 +366,9 @@ defmodule Kitsunebi.HTTP.Router do
          {:ok, from} <- copy_source(claims) do
       iss = claims["iss"]
 
-      case Store.copy_ref(Index.ns_key(iss, from), Index.ns_key(iss, ns), hash) do
+      case Store.copy_ref(Quota.bind(iss, from), Quota.bind(iss, ns), hash) do
         {:ok, info} -> reference_json(conn, info)
+        {:error, :quota} -> error(conn, 507, "publisher_quota_exceeded")
         :swarm_only -> error(conn, 410, "swarm_only")
         :not_found -> error(conn, 404, "not_found")
       end
@@ -410,10 +411,14 @@ defmodule Kitsunebi.HTTP.Router do
       {:ok, conn, up} ->
         case Ingest.finish(ns, up) do
           {:ok, result} -> json(conn, 201, Ingest.reply(result))
+          {:error, :quota} -> error(conn, 507, "publisher_quota_exceeded")
           # S3 недоступен (Р345): загрузку можно повторить.
           {:error, :storage} -> error(conn, 503, "storage_unavailable")
           {:error, _} -> error(conn, 500, "store_failed")
         end
+
+      {:error, conn, :quota} ->
+        conn |> put_resp_header("connection", "close") |> error(507, "publisher_quota_exceeded")
 
       {:error, conn, :too_large} ->
         conn |> put_resp_header("connection", "close") |> error(413, "too_large")
@@ -459,7 +464,7 @@ defmodule Kitsunebi.HTTP.Router do
                 else: authorized
 
             with {:ok, claims} <- grant do
-              plan_object(conn, Index.ns_key(claims["iss"], ns), hash, hex, claims, q)
+              plan_object(conn, Quota.observe(claims["iss"], ns, q), hash, hex, claims, q)
             end
           end)
 
@@ -764,7 +769,7 @@ defmodule Kitsunebi.HTTP.Router do
   defp reference(conn, ns, hex, action, fun) do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorize(conn, action, ns, hash) do
-      case fun.(Index.ns_key(claims["iss"], ns), hash) do
+      case fun.(Quota.bind(claims["iss"], ns), hash) do
         {:ok, info} -> reference_json(conn, info)
         :not_found -> error(conn, 404, "not_found")
       end
@@ -879,7 +884,7 @@ defmodule Kitsunebi.HTTP.Router do
   defp tree(conn, ns, hex, kind) do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorize(conn, "cas:download", ns, hash) do
-      tree_object(private_cache(conn, claims), Index.ns_key(claims["iss"], ns), hash, kind)
+      tree_object(private_cache(conn, claims), Quota.bind(claims["iss"], ns), hash, kind)
     else
       :bad_hash -> send_resp(conn, 404, "")
       {:error, reason} -> deny(conn, reason)
@@ -1012,7 +1017,7 @@ defmodule Kitsunebi.HTTP.Router do
 
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorize(conn, "cas:swarm", ns, hash),
-         ns_key = Index.ns_key(claims["iss"], ns),
+         ns_key = Quota.bind(claims["iss"], ns),
          {:ok, info} <- Store.stat(ns_key, hash),
          name = Torrent.clean_name(conn.query_params["name"] || hex),
          {:ok, torrent} <-
@@ -1046,7 +1051,7 @@ defmodule Kitsunebi.HTTP.Router do
 
     with {:ok, hash} <- parse_hash(hex),
          {:ok, claims} <- authorize(conn, "cas:swarm", ns, hash),
-         ns_key = Index.ns_key(claims["iss"], ns),
+         ns_key = Quota.bind(claims["iss"], ns),
          {:ok, info} <- Store.stat(ns_key, hash),
          {:ok, meta} <- foreign_torrent(info),
          :ok <- tracked?(ns_key, meta),
@@ -1109,7 +1114,7 @@ defmodule Kitsunebi.HTTP.Router do
          {:ok, claims} <- authorize(conn, "cas:track", ns, info_hash),
          {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 1024),
          {:ok, swarm} <- tracked_swarm(body, info_hash) do
-      ns_key = Index.ns_key(claims["iss"], ns)
+      ns_key = Quota.bind(claims["iss"], ns)
 
       {:ok, refs} =
         case action do
@@ -1152,7 +1157,7 @@ defmodule Kitsunebi.HTTP.Router do
     query = raw_query(conn.query_string)
 
     with {:ok, claims} <- check(token, "cas:swarm", ns, nil),
-         ns_key = Index.ns_key(claims["iss"], ns),
+         ns_key = Quota.bind(claims["iss"], ns),
          {:ok, peer} <- announced_peer(conn, query),
          {:ok, hash, swarm} <- swarm_of(ns_key, query["info_hash"]) do
       # Чей пропуск — тот человек; без `sub` — каждый клиент сам по себе. Рой — по ключу неймспейса:
@@ -1332,7 +1337,7 @@ defmodule Kitsunebi.HTTP.Router do
       )
       |> put_resp_header(
         "access-control-allow-headers",
-        "authorization, content-type, kitsunebi-passport, last-event-id, range, upload-complete, upload-offset, upload-length, upload-draft-interop-version"
+        "authorization, content-type, kitsunebi-batch-quota, kitsunebi-passport, last-event-id, range, upload-complete, upload-offset, upload-length, upload-draft-interop-version"
       )
       |> put_resp_header("access-control-expose-headers", @exposed_headers)
       |> put_resp_header("access-control-max-age", "600")

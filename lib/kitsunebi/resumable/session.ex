@@ -144,7 +144,7 @@ defmodule Kitsunebi.Resumable.Session do
       true ->
         case Store.feed(state.upload, data) do
           {:ok, upload} -> {:reply, :ok, %{state | upload: upload, offset: offset}}
-          {:error, :too_large} -> {:stop, :normal, {:error, :too_large}, state}
+          {:error, reason} -> {:stop, :normal, {:error, reason}, state}
         end
     end
   end

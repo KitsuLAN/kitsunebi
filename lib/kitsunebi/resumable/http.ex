@@ -150,6 +150,9 @@ defmodule Kitsunebi.Resumable.HTTP do
             |> problem(400, "inconsistent-upload-length", "размер загрузки не сходится")
 
           # S3 недоступен (Р345): байты приняты, загрузку можно завершить позже.
+          {:error, :quota} ->
+            quota_error(conn)
+
           {:error, :storage} ->
             conn
             |> put_resp_header("upload-complete", "?0")
@@ -171,6 +174,9 @@ defmodule Kitsunebi.Resumable.HTTP do
         |> limits(info.max, info.max_age)
         |> send_resp(if(location, do: 201, else: 204), "")
 
+      {:error, conn, :quota} ->
+        quota_error(conn)
+
       {:error, conn, :too_large} ->
         conn
         |> put_resp_header("connection", "close")
@@ -188,6 +194,14 @@ defmodule Kitsunebi.Resumable.HTTP do
       {:error, conn, _} ->
         conn
     end
+  end
+
+  defp quota_error(conn) do
+    conn
+    |> put_resp_header("connection", "close")
+    |> put_resp_header("upload-complete", "?0")
+    |> put_resp_header("kitsunebi-error", "publisher_quota_exceeded")
+    |> json(507, %{error: "publisher_quota_exceeded"})
   end
 
   defp pump(conn, id) do

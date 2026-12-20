@@ -25,7 +25,7 @@ defmodule Kitsunebi.Store do
   по нему же проверяются куски из роя.
   """
 
-  alias Kitsunebi.{Index, Mime, Native, Shards}
+  alias Kitsunebi.{Index, Mime, Native, Quota, Shards}
 
   require Logger
 
@@ -40,6 +40,7 @@ defmodule Kitsunebi.Store do
       :max,
       :tree,
       :outboard,
+      allow_append: true,
       buffer: <<>>,
       total: 0,
       head: <<>>,
@@ -60,6 +61,9 @@ defmodule Kitsunebi.Store do
     if total > up.max do
       {:error, :too_large}
     else
+      # Если поток уже больше остатка, разрешены только известные чанки.
+      # BLAKE3 всего объекта и наличие локальной копии проверяются в finish.
+      up = if total >= @buffer, do: guard_append(up, total), else: up
       up = add_outboard(up, Native.tree_update(up.tree, data))
 
       head =
@@ -70,6 +74,14 @@ defmodule Kitsunebi.Store do
       up = %{up | total: total, head: head, buffer: up.buffer <> data}
       {:ok, if(byte_size(up.buffer) >= @buffer, do: cut(up, false), else: up)}
     end
+  rescue
+    Quota.Exceeded -> {:error, :quota}
+  end
+
+  defp guard_append(up, total) do
+    allowed = total <= Quota.remaining(up.ns)
+    if not allowed and up.fresh != [], do: raise(Quota.Exceeded)
+    %{up | allow_append: allowed, outboard: %{up.outboard | allow_append: allowed}}
   end
 
   @doc """
@@ -77,7 +89,7 @@ defmodule Kitsunebi.Store do
   свежие куски этой загрузки остаются мусором для компакции.
   """
   def finish(%Upload{} = up, opts \\ []) do
-    {up, hash} = prepare(up)
+    {up, hash} = prepare(guard_append(up, up.total))
 
     # S3 (Р345): не отдались байты — загрузка не подтверждается.
     with :ok <- storage_sync() do
@@ -86,13 +98,16 @@ defmodule Kitsunebi.Store do
         _ -> commit(up, hash)
       end
     end
+  rescue
+    Quota.Exceeded -> {:error, :quota}
   end
 
   # Complete every tree before syncing the shared shards. Only then may the
   # transaction expose references to these bytes.
   defp prepare(up) do
-    up = cut(up, true)
     {hash, pairs} = Native.tree_finish(up.tree)
+    if not up.allow_append and not Quota.local?(up.ns, hash), do: raise(Quota.Exceeded)
+    up = cut(up, true)
     up = add_outboard(up, pairs)
     {%{up | outboard: cut(up.outboard, true)}, hash}
   end
@@ -103,7 +118,12 @@ defmodule Kitsunebi.Store do
   def put_batch(ns, entries) do
     prepared =
       Enum.map(entries, fn {hash, data} ->
-        {:ok, up} = feed(upload(ns, byte_size(data)), data)
+        up =
+          case feed(upload(ns, byte_size(data)), data) do
+            {:ok, up} -> up
+            {:error, :quota} -> raise Quota.Exceeded
+          end
+
         {up, ^hash} = prepare(up)
         {up, hash}
       end)
@@ -111,6 +131,8 @@ defmodule Kitsunebi.Store do
     with :ok <- storage_sync() do
       transaction(prepared)
     end
+  rescue
+    Quota.Exceeded -> {:error, :quota}
   end
 
   # Пары дерева — своей нарезкой на куски, как байты файла.
@@ -168,7 +190,7 @@ defmodule Kitsunebi.Store do
     # те запросы, которые требуются для конкретного состояния объекта.
     statements =
       case prepared do
-        [_, _ | _] -> @batch_sql
+        [_, _ | _] -> [Quota.remaining_sql() | @batch_sql]
         _ -> []
       end
 
@@ -195,11 +217,16 @@ defmodule Kitsunebi.Store do
         %{hash: hash, size: size, mime: existing}
 
       [[size, existing, 0]] ->
-        # Копию узел отпускал (Ш6г): байты вернулись — манифест каждому отпущенному объекту.
+        # В первую очередь возвращаем копию запросившему пространству.
+        Quota.check!(q, up.ns, size)
         insert_chunks(q, up.fresh)
 
         for [ns] <-
-              q.("SELECT ns FROM objects WHERE hash = ?1 AND on_node = 0", [{:blob, hash}]) do
+              q.(
+                "SELECT ns FROM objects WHERE hash = ?1 AND on_node = 0 ORDER BY ns=?2 DESC, ns",
+                [{:blob, hash}, up.ns]
+              ),
+            ns == up.ns or size <= Quota.remaining(ns, q) do
           insert_manifest(q, ns, hash, manifest)
 
           q.("UPDATE objects SET on_node = 1 WHERE ns = ?1 AND hash = ?2", [ns, {:blob, hash}])
@@ -208,6 +235,7 @@ defmodule Kitsunebi.Store do
         %{hash: hash, size: size, mime: existing}
 
       [] ->
+        Quota.check!(q, up.ns, up.total)
         insert_chunks(q, up.fresh)
 
         q.(
@@ -687,16 +715,28 @@ defmodule Kitsunebi.Store do
   @doc """
   Вернуть отпущенную копию содержимого `hash` из файла `path` (Ш6д: пир узла собрал его из роя).
   Содержимое сверяется по BLAKE3: не то — `{:error, :mismatch}`, в индекс ничего не попадает.
-  `:ok` — манифесты вернулись во все неймспейсы, где этот файл есть; копия и так есть — тоже `:ok`.
+  `:ok` — манифесты вернулись в пространства, где позволяет квота; копия и так есть — тоже `:ok`.
   """
   def restore(hash, path) do
-    case Index.query("SELECT ns, size FROM objects WHERE hash = ?1 AND on_node = 0 LIMIT 1", [
-           {:blob, hash}
-         ]) do
+    case Index.query(
+           """
+           SELECT o.ns,o.size,(p.max_bytes IS NULL OR o.size<=p.max_bytes-p.used_bytes) AS fits FROM objects o
+           LEFT JOIN publisher_namespaces n ON o.ns=n.ns
+           LEFT JOIN publisher_quotas p ON n.issuer=p.issuer
+           WHERE o.hash=?1 AND o.on_node=0
+           ORDER BY fits DESC LIMIT 1
+           """,
+           [
+             {:blob, hash}
+           ]
+         ) do
       [] ->
         :ok
 
-      [[ns, size]] ->
+      [[_, _, 0]] ->
+        {:error, :quota}
+
+      [[ns, size, 1]] ->
         path
         |> File.stream!(1024 * 1024)
         |> Enum.reduce_while({:ok, upload(ns, size)}, fn data, {:ok, up} ->
@@ -785,19 +825,12 @@ defmodule Kitsunebi.Store do
   `:ok`; в `from` нет — `:not_found`.
   """
   def copy(from, to, hash) do
-    result =
-      Index.transaction(fn q ->
-        copy_object(q, from, to, hash)
-      end)
-
-    with :ok <- result,
-         {:ok, %{meta: meta}} <- stat(to, hash) do
-      for copy <- derived(meta), do: Index.transaction(fn q -> copy_object(q, from, to, copy) end)
-      :ok
-    else
-      :not_found -> :not_found
-      _ -> result
-    end
+    Index.transaction(fn q ->
+      with :ok <- copy_object(q, from, to, hash) do
+        for copy <- derived(q, to, hash), do: copy_object(q, from, to, copy)
+        :ok
+      end
+    end)
   end
 
   @doc """
@@ -839,6 +872,8 @@ defmodule Kitsunebi.Store do
                ]
              ) do
           [[size, mime, meta]] ->
+            Quota.check!(q, to, size)
+
             q.(
               "INSERT INTO objects (ns, hash, size, mime, meta, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
               [to, {:blob, hash}, size, mime, meta, System.system_time(:second)]
@@ -1154,6 +1189,7 @@ defmodule Kitsunebi.Store do
     up = %{up | manifest: [{hash, byte_size(data)} | up.manifest]}
 
     if fresh? do
+      unless up.allow_append, do: raise(Quota.Exceeded)
       {shard, offset} = Shards.append(data)
 
       %{

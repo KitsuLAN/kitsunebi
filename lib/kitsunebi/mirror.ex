@@ -84,7 +84,7 @@ defmodule Kitsunebi.Mirror do
   end
 
   defp sync_namespace(issuer, name, sources) do
-    ns = Index.ns_key(issuer, name)
+    ns = Kitsunebi.Quota.bind(issuer, name)
 
     with :ok <- Store.set_public(ns, issuer, name, true) do
       sync_public(ns, issuer, name, sources)

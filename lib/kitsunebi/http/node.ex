@@ -17,7 +17,7 @@ defmodule Kitsunebi.HTTP.Node do
 
   use Plug.Router
 
-  alias Kitsunebi.{Passport, Settings, Stats}
+  alias Kitsunebi.{Follow, Passport, Quota, Settings, Stats}
 
   plug(:match)
   plug(:dispatch)
@@ -37,6 +37,42 @@ defmodule Kitsunebi.HTTP.Node do
          true <- length(names) <= Stats.max_namespaces(),
          true <- Enum.all?(names, &(is_binary(&1) and &1 != "" and byte_size(&1) <= 256)) do
       json(conn, 200, Stats.usage(claims["iss"], Enum.uniq(names)))
+    else
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  get "/quota" do
+    with {:ok, claims} <- authorize(conn, "node:usage") do
+      json(conn, 200, Quota.get(claims["iss"]))
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  get "/quotas" do
+    with {:ok, _} <- authorize(conn, "node:settings") do
+      case Quota.report() do
+        :reader_unavailable -> error(conn, 503, "storage_unavailable")
+        result -> json(conn, 200, result)
+      end
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  put "/quotas" do
+    with {:ok, _} <- authorize(conn, "node:settings"),
+         {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 300_000),
+         {:ok, %{"issuer" => issuer, "max_bytes" => limit} = params} <- Jason.decode(body),
+         true <- is_binary(issuer) and issuer in (Passport.trusted_issuers() ++ Follow.issuers()),
+         true <- is_nil(limit) or (is_integer(limit) and limit in 0..9_223_372_036_854_775_807),
+         names = Map.get(params, "namespaces", []),
+         true <- is_list(names) and length(names) <= Stats.max_namespaces(),
+         true <- Enum.all?(names, &(is_binary(&1) and byte_size(&1) in 1..256)),
+         %{issuer: ^issuer} = result <- Quota.configure(issuer, limit, Enum.uniq(names)) do
+      json(conn, 200, result)
     else
       {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
       _ -> error(conn, 400, "bad_request")

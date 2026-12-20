@@ -75,6 +75,7 @@ defmodule Kitsunebi.Stats do
           into: %{},
           do: {keys[ns], %{files: files, bytes: bytes, node_bytes: node_bytes}}
 
+    :ok = Kitsunebi.Quota.bind_existing(issuer, Map.keys(found))
     Map.new(names, &{&1, Map.get(found, &1, %{files: 0, bytes: 0, node_bytes: 0})})
   end
 

@@ -196,7 +196,10 @@ defmodule Kitsunebi.Index do
       :ok =
         Migration.upgrade!(conn, path, fn ->
           :ok = upgrade(conn)
-          Enum.each(@schema, fn sql -> :ok = Sqlite3.execute(conn, sql) end)
+
+          Enum.each(@schema ++ Kitsunebi.Quota.schema(), fn sql ->
+            :ok = Sqlite3.execute(conn, sql)
+          end)
         end)
 
       {:ok, conn}
@@ -333,10 +336,25 @@ defmodule Kitsunebi.Index do
       :ok = timed(:commit, fn -> Sqlite3.execute(conn, "COMMIT") end)
       {:reply, result, conn}
     rescue
+      Kitsunebi.Quota.Exceeded ->
+        :ok = Sqlite3.execute(conn, "ROLLBACK")
+        {:reply, {:error, :quota}, conn}
+
       error ->
         Sqlite3.execute(conn, "ROLLBACK")
         {:reply, {:error, error}, conn}
     end
+  end
+
+  @impl true
+  def handle_cast({:observe_namespace, ns, issuer}, conn) do
+    run(
+      conn,
+      "INSERT INTO publisher_namespaces(ns,issuer) VALUES (?1,?2) ON CONFLICT(ns) DO NOTHING",
+      [ns, issuer]
+    )
+
+    {:noreply, conn}
   end
 
   @impl true
