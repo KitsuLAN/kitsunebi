@@ -8,6 +8,8 @@ unless Mix.env() == :test and
 dir = System.fetch_env!("READER_FIXTURE")
 false = File.exists?(Path.join(dir, "index.sqlite3"))
 Application.put_env(:kitsunebi, :data_dir, dir)
+packed = System.get_env("READER_PACKED") == "1"
+if packed, do: Application.put_env(:kitsunebi, :shard_layout, :packed)
 s3 = System.get_env("READER_TEST_S3")
 
 if s3 do
@@ -66,7 +68,17 @@ end
 data = :crypto.strong_rand_bytes(3_000_000)
 {hash, hex} = put.(a.id, data)
 {_, empty} = put.(a.id, "")
-{_, small} = put.(a.id, "small")
+
+small =
+  if packed do
+    entries = for bytes <- ["prefix", "small"], do: {Kitsunebi.Native.blake3_hash(bytes), bytes}
+    {:ok, [_, %{hash: tiny}]} = Store.put_batch(a.id, entries)
+    [[6]] = Index.query("SELECT offset % 4096 FROM chunks WHERE hash=?1", [{:blob, tiny}])
+    Base.encode16(tiny, case: :lower)
+  else
+    elem(put.(a.id, "small"), 1)
+  end
+
 {_, other} = put.(b.id, binary_part(data, 0, 2_000_000) <> "different")
 
 {_, manifest} =

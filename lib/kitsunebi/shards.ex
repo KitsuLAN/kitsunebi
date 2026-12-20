@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 defmodule Kitsunebi.Shards do
   @moduledoc """
-  Шарды — файлы, куда куски дописываются подряд (Р208): до 128 МБ, начало каждого куска выровнено по
-  4 КиБ (размер кластера), так что чтение куска не задевает чужие кластеры.
+  Шарды — файлы, куда куски дописываются подряд (Р208): до 128 МБ, по умолчанию начало каждого
+  куска выровнено по 4 КиБ. В режиме packed мелкие куски до синхронизации могут
+  делить блок 4 КиБ. Границы и BLAKE3 каждого куска остаются в индексе.
 
   Запись идёт в один активный шард; длина, подтверждённая `fsync`, записывается в индекс. При
   запуске хвост активного шарда за этой длиной отрезается: после сбоя там мусор. Читают шарды все
@@ -227,6 +228,8 @@ defmodule Kitsunebi.Shards do
        length: length,
        synced: length,
        max: max,
+       packed: not s3 and Application.get_env(:kitsunebi, :shard_layout, :aligned) == :packed,
+       room: 0,
        s3: s3,
        pending: %{},
        waiters: []
@@ -260,14 +263,27 @@ defmodule Kitsunebi.Shards do
 
   @impl true
   def handle_call({:append, data}, _from, state) do
-    state =
-      if state.length + byte_size(data) > state.max and state.length > 0,
-        do: seal(state),
-        else: state
+    size = byte_size(data)
 
-    offset = align(state.length, state.s3)
+    offset =
+      cond do
+        state.s3 -> state.length
+        size <= state.room -> state.length
+        true -> align(state.length)
+      end
+
+    {state, offset} =
+      if state.length > 0 and offset + size > state.max,
+        do: {seal(state), 0},
+        else: {state, offset}
+
     :ok = :file.pwrite(state.io, offset, data)
-    {:reply, {state.id, offset}, %{state | length: offset + byte_size(data)}}
+    stop = offset + size
+
+    # В блок с крупным куском ничего не дописываем. Мелкий блок закрывается
+    # навсегда при sync, даже когда в нём остались свободные байты.
+    room = if state.packed and size < @align, do: align(stop) - stop, else: 0
+    {:reply, {state.id, offset}, %{state | length: stop, room: room}}
   end
 
   def handle_call(:sync, _from, %{s3: false} = state), do: {:reply, :ok, sync(state)}
@@ -306,7 +322,7 @@ defmodule Kitsunebi.Shards do
   defp sync(state) do
     :ok = :file.sync(state.io)
     Index.query("UPDATE shards SET length = ?1 WHERE id = ?2", [state.length, state.id])
-    %{state | synced: state.length}
+    %{state | synced: state.length, room: 0}
   end
 
   # Диск: шард закрывается на месте. S3: файл закрывается и уходит в S3 фоном; закрытым он станет,
@@ -328,7 +344,7 @@ defmodule Kitsunebi.Shards do
   defp next(state) do
     {id, 0} = new_shard()
     {:ok, io} = :file.open(path(id), [:read, :write, :raw, :binary])
-    %{state | id: id, io: io, length: 0, synced: 0}
+    %{state | id: id, io: io, length: 0, synced: 0, room: 0}
   end
 
   defp start_upload(id) do
@@ -435,6 +451,5 @@ defmodule Kitsunebi.Shards do
     end
   end
 
-  defp align(offset, true = _s3), do: offset
-  defp align(offset, false), do: div(offset + @align - 1, @align) * @align
+  defp align(offset), do: div(offset + @align - 1, @align) * @align
 end

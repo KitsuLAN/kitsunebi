@@ -7,6 +7,18 @@ if List.last(System.argv()) in ["readers", "compare", "pool"] and
      String.to_integer(hd(System.argv())) < 1000,
    do: raise("readers, compare and pool require at least 1000 files")
 
+case System.argv() do
+  [_, "packed"] -> Application.put_env(:kitsunebi, :shard_layout, :packed)
+  [_, "aligned"] -> Application.put_env(:kitsunebi, :shard_layout, :aligned)
+  _ -> :ok
+end
+
+if List.last(System.argv()) in ["aligned", "packed"] do
+  mib = System.get_env("PACKING_SHARD_MIB", "1") |> String.to_integer()
+  true = mib in [1, 128]
+  Application.put_env(:kitsunebi, :shard_max_bytes, mib * 1024 * 1024)
+end
+
 Mix.Task.run("app.start")
 
 defmodule SnapshotBench do
@@ -23,10 +35,17 @@ defmodule SnapshotBench do
 
     batch =
       case System.argv() do
-        [_, mode] when mode in ["batch", "readers", "compare", "pool"] -> true
-        [] -> false
-        [_] -> false
-        _ -> raise "usage: snapshot_bench.exs [count [batch|readers|compare|pool]]"
+        [_, mode] when mode in ["batch", "readers", "compare", "pool", "aligned", "packed"] ->
+          true
+
+        [] ->
+          false
+
+        [_] ->
+          false
+
+        _ ->
+          raise "usage: snapshot_bench.exs [count [batch|readers|compare|pool|aligned|packed]]"
       end
 
     c = %{batch: batch, issuer: issuer, key: key, url: "http://127.0.0.1:#{port}/v1/ns/#{@ns}"}
@@ -43,6 +62,7 @@ defmodule SnapshotBench do
         files: count,
         bytes_per_file: @size,
         workers: @workers,
+        shard_max_bytes: Application.fetch_env!(:kitsunebi, :shard_max_bytes),
         otp: System.otp_release(),
         elixir: System.version(),
         arch: to_string(:erlang.system_info(:system_architecture)),
@@ -55,45 +75,98 @@ defmodule SnapshotBench do
     [[^count, payload]] = Kitsunebi.Index.query("SELECT COUNT(*), SUM(size) FROM objects")
     [[span]] = Kitsunebi.Index.query("SELECT SUM(length) FROM shards")
     IO.puts(Jason.encode!(%{objects: count, payload: payload, shard_lengths: span}))
+    layout = List.last(System.argv())
+    if layout in ["packed", "aligned"], do: footprint(layout, "objects")
     root = publish(c, files, 1)
 
-    if List.last(System.argv()) in ["readers", "compare", "pool"] do
-      changed = Enum.map(1..div(count, 100), &file(&1, 2))
-      upload(c, "delta", changed)
-      updated = changed ++ Enum.drop(files, length(changed))
-      data = manifest(updated, 2, [])
-      next = hash(data)
-      upload(c, "manifest_2", [{%{blake3: next}, data}])
+    cond do
+      layout in ["packed", "aligned"] ->
+        footprint(layout, "snapshot")
+        entries = checkout(c, root, 1)
+        ^count = length(entries)
+        true = Enum.map(entries, & &1["blake3"]) == Enum.map(files, fn {f, _} -> f.blake3 end)
+        fetch(c, "download", entries)
+        [["ok"]] = Kitsunebi.Index.query("PRAGMA integrity_check")
+        IO.puts(Jason.encode!(%{layout: layout, checked: count, root: root}))
 
-      publish = fn hex, v ->
-        ticket =
-          token(c, "snapshot:write", %{
-            "branch" => "main",
-            "resource" => "blake3:" <> hex,
-            "sub" => "editor"
-          })
+      layout in ["readers", "compare", "pool"] ->
+        changed = Enum.map(1..div(count, 100), &file(&1, 2))
+        upload(c, "delta", changed)
+        updated = changed ++ Enum.drop(files, length(changed))
+        data = manifest(updated, 2, [])
+        next = hash(data)
+        upload(c, "manifest_2", [{%{blake3: next}, data}])
 
-        body = Jason.encode!(%{expected: v - 1, operation: "op-#{v}", manifest: hex})
+        publish = fn hex, v ->
+          ticket =
+            token(c, "snapshot:write", %{
+              "branch" => "main",
+              "resource" => "blake3:" <> hex,
+              "sub" => "editor"
+            })
 
-        %{"revision" => ^v, "manifest" => ^hex} =
-          request(c, :post, "/snapshots/main", ticket, 201, body) |> Jason.decode!()
-      end
+          body = Jason.encode!(%{expected: v - 1, operation: "op-#{v}", manifest: hex})
 
-      if List.last(System.argv()) in ["compare", "pool"] do
-        Kitsunebi.ReaderBench.compare(
-          c,
-          root,
-          manifest(files, 1, []),
-          next,
-          publish,
-          List.last(System.argv())
-        )
-      else
-        Kitsunebi.ReaderBench.run(c, root, manifest(files, 1, []), next, publish)
-      end
-    else
-      checkout_bench(c, root, files, count)
+          %{"revision" => ^v, "manifest" => ^hex} =
+            request(c, :post, "/snapshots/main", ticket, 201, body) |> Jason.decode!()
+        end
+
+        if List.last(System.argv()) in ["compare", "pool"] do
+          Kitsunebi.ReaderBench.compare(
+            c,
+            root,
+            manifest(files, 1, []),
+            next,
+            publish,
+            List.last(System.argv())
+          )
+        else
+          Kitsunebi.ReaderBench.run(c, root, manifest(files, 1, []), next, publish)
+        end
+
+      true ->
+        checkout_bench(c, root, files, count)
     end
+  end
+
+  # Compare allocated blocks and apparent length on the same filesystem.
+  defp footprint(layout, phase) do
+    alias Kitsunebi.Index
+    [[0, 0, 0]] = Index.query("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    [[unique, blocks]] =
+      Index.query("SELECT sum(size),sum((offset%4096+size+4095)/4096) FROM chunks")
+
+    [[span]] = Index.query("SELECT sum(length) FROM shards")
+    dir = Application.fetch_env!(:kitsunebi, :data_dir)
+
+    {json, 0} =
+      System.cmd("python3", [
+        "-c",
+        """
+        import json, pathlib, sys
+        root = pathlib.Path(sys.argv[1])
+        shards = list((root / "shards").glob("*.shard"))
+        def allocated(paths):
+            return sum(f.stat().st_blocks * 512 for f in paths)
+        print(json.dumps(dict(shards=len(shards), allocated=allocated(shards),
+            index=allocated([root / "index.sqlite3"]), length=sum(f.stat().st_size for f in shards))))
+        """,
+        dir
+      ])
+
+    %{"length" => ^span} = usage = Jason.decode!(json)
+
+    IO.puts(
+      Jason.encode!(
+        Map.merge(usage, %{
+          layout: layout,
+          phase: phase,
+          unique_bytes: unique,
+          block_touches: blocks
+        })
+      )
+    )
   end
 
   defp checkout_bench(c, root, files, count) do
