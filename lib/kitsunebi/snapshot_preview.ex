@@ -147,41 +147,11 @@ defmodule Kitsunebi.SnapshotPreview do
   defp limit(_, _), do: {:error, :preview_limit}
 
   defp resolve(ns, roots) do
-    # Даже у разных корней может многократно повторяться одна цепочка.
-    budget = :counters.new(2, [:atomics])
-
-    loader = fn hash, limit ->
-      :counters.add(budget, 1, 1)
-
-      if :counters.get(budget, 1) > 100_000 do
-        {:error, :preview_limit}
-      else
-        with {:ok, body} <- load(ns, hash, limit) do
-          :counters.add(budget, 2, byte_size(body))
-
-          if :counters.get(budget, 2) > @max_manifest_bytes,
-            do: {:error, :preview_limit},
-            else: {:ok, body}
-        end
-      end
-    end
-
-    Enum.reduce_while(roots, {:ok, %{}}, fn root, {:ok, acc} ->
-      case ManifestGraph.resolve_with(root, loader) do
-        {:ok, objects} ->
-          merged =
-            Map.merge(acc, objects, fn _, a, b ->
-              if a == b, do: a, else: raise("size mismatch")
-            end)
-
-          if map_size(merged) > @max_objects,
-            do: {:halt, {:error, :preview_limit}},
-            else: {:cont, {:ok, merged}}
-
-        error ->
-          {:halt, error}
-      end
-    end)
+    ManifestGraph.resolve_roots(roots, &load(ns, &1, &2), %{
+      visits: 100_000,
+      bytes: @max_manifest_bytes,
+      objects: @max_objects
+    })
   end
 
   # Обычный Store.stream помечает повреждения в БД. Здесь даже при ошибке

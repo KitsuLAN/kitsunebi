@@ -60,15 +60,7 @@ defmodule Kitsunebi.Recovery do
 
       roots = for [_, _, root | _] <- history, uniq: true, do: root
 
-      objects =
-        Enum.reduce(roots, %{}, fn root, acc ->
-          {:ok, graph} = Kitsunebi.ManifestGraph.resolve_with(root, loader)
-
-          Map.merge(acc, graph, fn _, a, b ->
-            check(a == b, :size)
-            a
-          end)
-        end)
+      {:ok, objects} = Kitsunebi.ManifestGraph.resolve_roots(roots, loader)
 
       count =
         fold(
