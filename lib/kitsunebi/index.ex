@@ -317,7 +317,8 @@ defmodule Kitsunebi.Index do
   end
 
   @impl true
-  def handle_call({:query, sql, params}, _from, conn), do: {:reply, run(conn, sql, params), conn}
+  def handle_call({:query, sql, params}, _from, conn),
+    do: {:reply, timed(:query, fn -> run(conn, sql, params) end), conn}
 
   def handle_call({:snapshot, fun}, _from, conn) do
     :ok = Sqlite3.execute(conn, "BEGIN")
@@ -337,8 +338,8 @@ defmodule Kitsunebi.Index do
     :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE")
 
     try do
-      result = with_prepared(conn, prepared, %{}, fun)
-      :ok = Sqlite3.execute(conn, "COMMIT")
+      result = timed(:sql, fn -> with_prepared(conn, prepared, %{}, fun) end)
+      :ok = timed(:commit, fn -> Sqlite3.execute(conn, "COMMIT") end)
       {:reply, result, conn}
     rescue
       error ->
@@ -390,5 +391,11 @@ defmodule Kitsunebi.Index do
       {:row, row} -> collect(conn, statement, [row | rows])
       :done -> Enum.reverse(rows)
     end
+  end
+
+  if Mix.env() == :test do
+    defp timed(label, fun), do: Kitsunebi.WriteProbe.time(label, fun)
+  else
+    defp timed(_label, fun), do: fun.()
   end
 end

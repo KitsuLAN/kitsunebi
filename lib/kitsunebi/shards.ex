@@ -277,7 +277,7 @@ defmodule Kitsunebi.Shards do
         do: {seal(state), 0},
         else: {state, offset}
 
-    :ok = :file.pwrite(state.io, offset, data)
+    :ok = timed(:pwrite, fn -> :file.pwrite(state.io, offset, data) end)
     stop = offset + size
 
     # В блок с крупным куском ничего не дописываем. Мелкий блок закрывается
@@ -320,8 +320,12 @@ defmodule Kitsunebi.Shards do
   defp sync(%{length: length, synced: length} = state), do: state
 
   defp sync(state) do
-    :ok = :file.sync(state.io)
-    Index.query("UPDATE shards SET length = ?1 WHERE id = ?2", [state.length, state.id])
+    :ok = timed(:sync, fn -> :file.sync(state.io) end)
+
+    timed(:length, fn ->
+      Index.query("UPDATE shards SET length = ?1 WHERE id = ?2", [state.length, state.id])
+    end)
+
     %{state | synced: state.length, room: 0}
   end
 
@@ -452,4 +456,10 @@ defmodule Kitsunebi.Shards do
   end
 
   defp align(offset), do: div(offset + @align - 1, @align) * @align
+
+  if Mix.env() == :test do
+    defp timed(label, fun), do: Kitsunebi.WriteProbe.time(label, fun)
+  else
+    defp timed(_label, fun), do: fun.()
+  end
 end

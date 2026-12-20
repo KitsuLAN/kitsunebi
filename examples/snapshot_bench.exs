@@ -71,7 +71,24 @@ defmodule SnapshotBench do
     )
 
     files = Enum.map(1..count, &file(&1, 1))
+
+    profile =
+      System.get_env("PACKING_PROFILE") == "1" and
+        List.last(System.argv()) in ["aligned", "packed"]
+
+    if profile, do: Kitsunebi.WriteProbe.start()
     upload(c, "files", files)
+
+    if profile do
+      times = Kitsunebi.WriteProbe.finish()
+      [[^count]] = Kitsunebi.Index.query("SELECT COUNT(*) FROM objects")
+      IO.puts(Jason.encode!(%{profile: times, layout: List.last(System.argv())}))
+    else
+      after_upload(c, files, count)
+    end
+  end
+
+  defp after_upload(c, files, count) do
     [[^count, payload]] = Kitsunebi.Index.query("SELECT COUNT(*), SUM(size) FROM objects")
     [[span]] = Kitsunebi.Index.query("SELECT SUM(length) FROM shards")
     IO.puts(Jason.encode!(%{objects: count, payload: payload, shard_lengths: span}))
