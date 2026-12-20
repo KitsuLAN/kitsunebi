@@ -1133,14 +1133,16 @@ defmodule Kitsunebi.Store do
     end
   end
 
-  @doc "Идёт ли бэкап: метка `.backup-hold` свежее суток (и для статистики узла, Р299)."
+  @doc "Идёт ли бэкап: метка `.backup-hold` или `.archive-hold` свежее суток (и для статистики узла, Р299)."
   def backup_hold?(now \\ System.system_time(:second)) do
-    path = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), ".backup-hold")
+    Enum.any?([".backup-hold", ".archive-hold"], fn marker ->
+      path = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), marker)
 
-    case File.stat(path, time: :posix) do
-      {:ok, %{mtime: mtime}} -> now - mtime < @backup_hold_ttl
-      {:error, _} -> false
-    end
+      case File.stat(path, time: :posix) do
+        {:ok, %{mtime: mtime}} -> now - mtime < @backup_hold_ttl
+        {:error, _} -> false
+      end
+    end)
   end
 
   defp cut(up, last) do
