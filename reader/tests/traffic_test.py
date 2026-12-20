@@ -2,6 +2,7 @@
 """Cross-process byte accounting with BEAM running, stopped and a cold Reader."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import http.client
 import json
 from pathlib import Path
 import sqlite3
@@ -16,6 +17,78 @@ def totals(directory):
     path = (directory / "traffic.sqlite3").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(path, uri=True)) as db:
         return dict(db.execute("SELECT issuer,outgoing FROM traffic WHERE day=-1"))
+
+
+def bandwidth(f, port, issuer):
+    def configure(scope, rate, **extra):
+        conn = http.client.HTTPConnection("127.0.0.1", f["port"], timeout=5)
+        body = dict(scope=scope, incoming_bytes_per_second=None,
+                    outgoing_bytes_per_second=rate, **extra)
+        try:
+            conn.request("PUT", "/v1/node/bandwidth/all", json.dumps(body),
+                         {"Authorization": "Bearer " + f["settings"]})
+            response = conn.getresponse()
+            assert response.status == 200, (response.status, response.read())
+            response.read()
+        finally:
+            conn.close()
+
+    configure("node", 600000, policy="weighted")
+    configure("publisher", None, issuer=issuer, weight=2)
+    private = f"/v1/ns/{f['ns']}/blob/{f['hex']}"
+    public = "/v1/public/" + f["other"]
+
+    def fetch(server, path, token):
+        status, _, data = request(server, path, token, Range="bytes=0-599999")
+        assert status == 206 and len(data) == 600000
+        return time.monotonic() - start, data
+
+    with ThreadPoolExecutor(2) as pool:
+        start = time.monotonic()
+        a = pool.submit(fetch, f["port"], private, f["read"])
+        b = pool.submit(fetch, port, public, None)
+        first, data = a.result()
+        last, other = b.result()
+        assert data == other
+        assert 1.25 < first < last - 0.15 and 1.88 < last < 3.5, (first, last)
+        print(f"2:1 weighted, 600000 B/s combined: {first:.3f}s, {last:.3f}s")
+        for mode in ("equal", "strict"):
+            configure("node", 600000, policy=mode)
+            time.sleep(0.12)
+            start = time.monotonic()
+            a = pool.submit(fetch, f["port"], private, f["read"])
+            b = pool.submit(fetch, port, public, None)
+            first, last = a.result()[0], b.result()[0]
+            print(f"{mode}: {first:.3f}s, {last:.3f}s")
+            assert 1.85 < max(first, last) < 3.5
+            if mode == "strict":
+                assert 0.88 < first < 1.4
+            else:
+                assert abs(first-last) < 0.35
+        configure("node", None, policy="weighted")
+        configure("publisher", 1200000, issuer=issuer, weight=1)
+        time.sleep(0.12)
+        start = time.monotonic()
+        a = pool.submit(fetch, f["port"], private, f["read"])
+        b = pool.submit(fetch, port, private, f["read"])
+        elapsed = max(a.result()[0], b.result()[0])
+        assert 0.9 < elapsed < 2.5, elapsed
+        print(f"Same publisher via both servers, 1200000 B/s: {elapsed:.3f}s")
+
+        # Wait for the first bytes, then remove a limit that would take 10 seconds.
+        configure("publisher", 60000, issuer=issuer, weight=1)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        try:
+            conn.request("GET", private, headers={"Range": "bytes=0-599999",
+                                                  "Authorization": "Bearer " + f["read"]})
+            response = conn.getresponse()
+            assert response.status == 206 and response.read(100) == data[:100]
+            configure("publisher", None, issuer=issuer, weight=1)
+            assert response.read() == data[100:]
+        finally:
+            conn.close()
+
+    configure("publisher", 1500000, issuer=issuer, weight=1)
 
 
 def check(directory):
@@ -54,9 +127,16 @@ def check(directory):
                 time.sleep(0.05)
             else:
                 raise AssertionError("traffic did not converge")
+            bandwidth(f, port, a)
+            expected[a] += 3600000
+            expected[b] += 1800000
             beam.communicate("stop\n", timeout=10)
             assert beam.returncode == 0
+            start = time.monotonic()
             assert len(request(port, private, f["read"])[2]) == 3000000
+            elapsed = time.monotonic() - start
+            assert 1.88 < elapsed < 3.5, elapsed
+            print(f"Reader alone, 1500000 B/s: {elapsed:.3f}s")
         expected[a] += 3000000
         assert totals(directory) == expected
         with reader(directory) as port:

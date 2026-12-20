@@ -17,7 +17,7 @@ defmodule Kitsunebi.HTTP.Node do
 
   use Plug.Router
 
-  alias Kitsunebi.{Follow, Passport, Quota, Settings, Stats}
+  alias Kitsunebi.{Bandwidth, Follow, Passport, Quota, Settings, Stats}
 
   plug(:match)
   plug(:dispatch)
@@ -65,6 +65,66 @@ defmodule Kitsunebi.HTTP.Node do
       result -> json(conn, 200, result)
     end
   end
+
+  get "/bandwidth" do
+    with {:ok, claims} <- authorize(conn, "node:usage") do
+      json(conn, 200, Bandwidth.report(claims["iss"]))
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  get "/bandwidth/all" do
+    with {:ok, _} <- authorize(conn, "node:settings") do
+      json(conn, 200, Bandwidth.report(:all))
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  put "/bandwidth/all" do
+    with {:ok, _} <- authorize(conn, "node:settings"),
+         {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 2048),
+         {:ok, %{"incoming_bytes_per_second" => i, "outgoing_bytes_per_second" => o} = params} <-
+           Jason.decode(body),
+         true <- valid_rate?(i) and valid_rate?(o),
+         {key, weight} <-
+           bandwidth_target(
+             Map.drop(params, ["incoming_bytes_per_second", "outgoing_bytes_per_second"])
+           ),
+         true <- is_integer(weight) and weight in 1..100 do
+      rule = %{
+        incoming_bytes_per_second: i,
+        outgoing_bytes_per_second: o,
+        weight: weight
+      }
+
+      rule = if key == "*", do: Map.put(rule, :policy, params["policy"]), else: rule
+
+      case Bandwidth.set(key, rule) do
+        :unavailable -> error(conn, 503, "bandwidth_unavailable")
+        result -> json(conn, 200, result)
+      end
+    else
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  defp valid_rate?(n), do: is_nil(n) or (is_integer(n) and n in 1024..1_000_000_000_000)
+
+  defp bandwidth_target(%{"scope" => "node", "policy" => mode} = p)
+       when map_size(p) == 2 and mode in ["weighted", "equal", "strict"], do: {"*", 1}
+
+  defp bandwidth_target(%{"scope" => "shared", "weight" => w} = p) when map_size(p) == 2,
+    do: {"", w}
+
+  defp bandwidth_target(%{"scope" => "publisher", "issuer" => key, "weight" => w} = p)
+       when map_size(p) == 3 and is_binary(key) do
+    if key in (Passport.trusted_issuers() ++ Follow.issuers()), do: {key, w}
+  end
+
+  defp bandwidth_target(_), do: nil
 
   get "/quota" do
     with {:ok, claims} <- authorize(conn, "node:usage") do

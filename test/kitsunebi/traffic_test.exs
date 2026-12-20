@@ -68,6 +68,158 @@ defmodule Kitsunebi.TrafficTest do
 
   @blob "/v1/ns/demo/blob"
 
+  test "bandwidth scope, validation and live KNB1 pacing", %{
+    a: a,
+    b: b,
+    admin: admin,
+    observer: observer
+  } do
+    url = "/v1/node/bandwidth"
+    all = url <> "/all"
+
+    config = %{
+      scope: "publisher",
+      issuer: a.issuer,
+      weight: 3,
+      incoming_bytes_per_second: 100_000,
+      outgoing_bytes_per_second: 100_000
+    }
+
+    set = fn who, p -> req(:put, all, token(who, "node:settings"), Jason.encode!(p)) end
+
+    for who <- [observer, a] do
+      assert set.(who, config).status == 403
+      assert req(:get, all, token(who, "node:settings")).status == 403
+    end
+
+    for bad <- [
+          %{config | weight: 0},
+          %{config | issuer: "*"},
+          %{config | incoming_bytes_per_second: -1},
+          Map.put(config, :extra, true)
+        ] do
+      assert set.(admin, bad).status == 400
+    end
+
+    on_exit(fn ->
+      Kitsunebi.Bandwidth.set(a.issuer, %{
+        incoming_bytes_per_second: nil,
+        outgoing_bytes_per_second: nil,
+        weight: 1
+      })
+    end)
+
+    assert set.(admin, config).status == 200
+    assert Jason.decode!(req(:get, url, token(a, "node:usage")).resp_body)["weight"] == 3
+    assert Jason.decode!(req(:get, url, token(b, "node:usage")).resp_body)["weight"] == 1
+    data = :crypto.strong_rand_bytes(30_000)
+    hash = Native.blake3_hash(data)
+    headers = [{"content-type", "application/octet-stream"}]
+    up = <<"KNB1", 1::16, hash::binary, 30_000::32, data::binary>>
+    down = <<"KNB1", 1::16, hash::binary>>
+    t = System.monotonic_time(:millisecond)
+
+    assert req(:post, "/v1/ns/demo/batch/upload", token(a, "cas:upload"), up, headers).status ==
+             200
+
+    t2 = System.monotonic_time(:millisecond)
+    assert t2 - t >= 220
+    resp = req(:post, "/v1/ns/demo/batch/download", token(a, "cas:download"), down, headers)
+    assert resp.status == 200
+    assert System.monotonic_time(:millisecond) - t2 >= 220
+    assert :binary.match(resp.resp_body, data) != :nomatch
+  end
+
+  test "configured limits survive reload and locked grants fail closed", %{a: a, admin: admin} do
+    alias Kitsunebi.Bandwidth
+    alias Exqlite.Sqlite3
+    clear = %{incoming_bytes_per_second: nil, outgoing_bytes_per_second: nil, weight: 1}
+    on_exit(fn -> Bandwidth.set(a.issuer, clear) end)
+    Bandwidth.set(a.issuer, %{clear | incoming_bytes_per_second: 20000})
+
+    dir =
+      Application.get_env(:kitsunebi, :traffic_dir, Application.fetch_env!(:kitsunebi, :data_dir))
+
+    {:ok, pid} = GenServer.start_link(Bandwidth, dir)
+    assert %{incoming_bytes_per_second: 20000} = GenServer.call(pid, {:report, a.issuer})
+    GenServer.stop(pid)
+    {:ok, db} = Sqlite3.open(Path.join(dir, "traffic.sqlite3"))
+    :ok = Sqlite3.execute(db, "BEGIN IMMEDIATE")
+
+    try do
+      assert req(:put, @blob, token(a, "cas:upload"), "locked").status == 503
+    after
+      Sqlite3.execute(db, "ROLLBACK")
+      Sqlite3.close(db)
+    end
+
+    assert req(:put, @blob, token(a, "cas:upload"), "unlocked").status == 201
+    url = "/v1/node/bandwidth/all"
+
+    shared = %{
+      scope: "shared",
+      incoming_bytes_per_second: nil,
+      outgoing_bytes_per_second: 1024,
+      weight: 5
+    }
+
+    on_exit(fn -> Bandwidth.set("", clear) end)
+    resp = req(:put, url, token(admin, "node:settings"), Jason.encode!(shared))
+    assert Jason.decode!(resp.resp_body)["shared"]["weight"] == 5
+    assert Bandwidth.take("", "out", 100) == 51
+  end
+
+  test "weighted allocation, redistribution, inactive peers and independent directions" do
+    alias Exqlite.Sqlite3
+    {:ok, db} = Sqlite3.open(":memory:")
+    :ok = Sqlite3.execute(db, File.read!("lib/kitsunebi/traffic/schema.sql"))
+
+    :ok =
+      Sqlite3.execute(
+        db,
+        "INSERT INTO bandwidth(issuer,incoming,outgoing,weight) VALUES ('*',NULL,20000,1),('a',NULL,NULL,3),('b',NULL,NULL,1)"
+      )
+
+    {:ok, q} = Sqlite3.prepare(db, File.read!("lib/kitsunebi/traffic/grant.sql"))
+
+    take = fn key, dir, slot ->
+      :ok = Sqlite3.bind(q, [key, dir, slot, 3000])
+      {:ok, [[n]]} = Sqlite3.fetch_all(db, q)
+      :ok = Sqlite3.reset(q)
+      n
+    end
+
+    assert take.("a", "out", 1) == 1000
+    assert take.("b", "out", 1) == 0
+    assert take.("a", "out", 2) == 750
+    assert take.("a", "out", 2) == 0
+    assert take.("b", "out", 2) == 250
+    assert take.("b", "in", 2) == 3000
+    :ok = Sqlite3.execute(db, "UPDATE bandwidth SET outgoing=2000 WHERE issuer='b'")
+    assert take.("a", "out", 3) == 900
+    assert take.("b", "out", 3) == 100
+    assert take.("a", "out", 5) == 1000
+
+    :ok =
+      Sqlite3.execute(
+        db,
+        "UPDATE bandwidth SET outgoing=NULL WHERE issuer='b'; UPDATE bandwidth SET policy='equal' WHERE issuer='*'"
+      )
+
+    assert take.("b", "out", 5) == 0
+    assert take.("a", "out", 6) == 500
+    assert take.("b", "out", 6) == 500
+    :ok = Sqlite3.execute(db, "UPDATE bandwidth SET policy='strict' WHERE issuer='*'")
+    assert take.("b", "out", 7) == 0
+    assert take.("a", "out", 7) == 1000
+    :ok = Sqlite3.execute(db, "UPDATE bandwidth SET outgoing=6000 WHERE issuer='a'")
+    assert take.("b", "out", 8) == 700
+    assert take.("a", "out", 8) == 300
+    assert take.("b", "out", 10) == 1000
+    Sqlite3.release(db, q)
+    Sqlite3.close(db)
+  end
+
   test "retries, rejected bytes, partial files and read scope", %{
     a: a,
     b: b,

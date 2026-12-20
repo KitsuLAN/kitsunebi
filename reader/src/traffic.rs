@@ -38,6 +38,7 @@ pub fn public(db: &Connection, hash: [u8; 32]) -> rusqlite::Result<String> {
 
 #[derive(Clone)]
 pub struct Traffic {
+    pub bandwidth: crate::bandwidth::Bandwidth,
     pending: Arc<Mutex<Totals>>,
     wake: mpsc::SyncSender<()>,
 }
@@ -82,7 +83,15 @@ impl Traffic {
                 }
                 let _ = stopped.send(());
             })?;
-        Ok((Self { pending, wake }, finished))
+        let bandwidth = crate::bandwidth::Bandwidth::open(&path.join("traffic.sqlite3"))?;
+        Ok((
+            Self {
+                pending,
+                wake,
+                bandwidth,
+            },
+            finished,
+        ))
     }
 
     pub fn sent(&self, issuer: &str, bytes: usize) {

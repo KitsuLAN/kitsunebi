@@ -126,6 +126,8 @@ Kitsunebi (狐火, «лисьи огни») хранит и раздаёт фа�
   доступен издателю через `GET /v1/node/traffic`, администратору и наблюдателю
   через `GET /v1/node/traffic/all`. Для общей базы сервера и Reader можно
   задать `KITSUNEBI_TRAFFIC_DIR`.
+  [Скорость файловых передач и приоритеты](docs/contracts/bandwidth.md)
+  настраиваются через `PUT /v1/node/bandwidth/all` без перезапуска.
   `GET|PUT /v1/node/settings` (`node:settings`) — бюджет `{max_bytes}` (`null` — 90 % диска), он
   хранится в индексе. Паспорт — только в заголовке; край KitsuLAN эти адреса наружу не пускает.
 

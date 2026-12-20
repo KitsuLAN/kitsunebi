@@ -92,6 +92,8 @@ cargo run --locked --manifest-path "$core/Cargo.toml" --example check_release --
 
 - [Трафик файлов](traffic.md) доступен через GET `/v1/node/traffic` для издателя
   и GET `/v1/node/traffic/all` для администратора и наблюдателя.
+- [Лимиты скорости и приоритеты](bandwidth.md) доступны через GET
+  `/v1/node/bandwidth` для издателя и GET/PUT `/v1/node/bandwidth/all` для администратора.
 
 ## 2. Закрытое пространство
 

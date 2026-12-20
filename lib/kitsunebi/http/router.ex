@@ -425,6 +425,9 @@ defmodule Kitsunebi.HTTP.Router do
       {:error, conn, :quota} ->
         conn |> put_resp_header("connection", "close") |> error(507, "publisher_quota_exceeded")
 
+      {:error, conn, :bandwidth_unavailable} ->
+        Traffic.unavailable(conn)
+
       {:error, conn, :too_large} ->
         conn |> put_resp_header("connection", "close") |> error(413, "too_large")
 

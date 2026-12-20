@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 mod auth;
+mod bandwidth;
 #[cfg(feature = "s3")]
 mod s3;
 mod storage;
@@ -184,12 +185,25 @@ async fn stream(
 ) -> Result<Body> {
     let data = window(&app, &obj, pos, end, Some(first)).await?;
     let meter = app.traffic.clone();
-    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(1);
+    let (tx, rx) = mpsc::channel(1);
+    let key: Arc<str> = Arc::from(issuer.as_str());
     tokio::spawn(async move {
         let mut bytes = data;
         loop {
             pos += bytes.len() as u64;
-            if tx.send(Ok(bytes)).await.is_err() || pos == end {
+            if app
+                .traffic
+                .bandwidth
+                .send(&tx, &key, bytes.into())
+                .await
+                .is_err()
+            {
+                let _ = tx
+                    .send(Err(std::io::Error::other("bandwidth unavailable")))
+                    .await;
+                return;
+            }
+            if tx.is_closed() || pos == end {
                 return;
             }
             let next = window(&app, &obj, pos, end, None).await;

@@ -22,7 +22,7 @@ defmodule Kitsunebi.HTTP.Batch do
         error(conn, 415, "unsupported_media_type")
 
       true ->
-        case Traffic.read_body(conn, length: limit + 1, read_length: limit + 1) do
+        case read_batch(conn, limit + 1, []) do
           {:ok, data, conn} when byte_size(data) <= limit ->
             process(conn, kind, claims, data)
 
@@ -32,9 +32,25 @@ defmodule Kitsunebi.HTTP.Batch do
           {:ok, _, conn} ->
             error(conn, 413, "batch_limit")
 
+          {:error, :bandwidth_unavailable} ->
+            Traffic.unavailable(conn)
+
           {:error, _} ->
             error(conn, 400, "bad_request")
         end
+    end
+  end
+
+  defp read_batch(conn, left, acc) do
+    case Traffic.read_body(conn, length: left, read_length: left) do
+      {:more, part, next} when byte_size(part) < left and byte_size(part) > 0 ->
+        read_batch(next, left - byte_size(part), [part | acc])
+
+      {:ok, part, next} ->
+        {:ok, IO.iodata_to_binary(Enum.reverse([part | acc])), next}
+
+      result ->
+        result
     end
   end
 
