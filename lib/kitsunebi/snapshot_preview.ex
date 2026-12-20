@@ -10,6 +10,7 @@ defmodule Kitsunebi.SnapshotPreview do
     Native,
     ReadPool,
     Shards,
+    SnapshotObjects,
     SnapshotPolicy,
     SnapshotRetention
   }
@@ -28,6 +29,11 @@ defmodule Kitsunebi.SnapshotPreview do
   defp state(q, ns, branch) do
     rows = q.(@history, [ns, branch])
 
+    {pins, generation} = pin_state(q, ns, branch)
+    {rows, pins, generation}
+  end
+
+  defp pin_state(q, ns, branch) do
     pins =
       q.("SELECT revision FROM snapshot_pins WHERE ns=?1 AND branch=?2 ORDER BY revision", [
         ns,
@@ -38,7 +44,7 @@ defmodule Kitsunebi.SnapshotPreview do
     generation =
       q.("SELECT version FROM snapshot_pin_versions WHERE ns=?1 AND branch=?2", [ns, branch])
 
-    {rows, pins, generation}
+    {pins, generation}
   end
 
   def run(ns, branch, policy, scope, now \\ System.system_time(:second))
@@ -110,20 +116,26 @@ defmodule Kitsunebi.SnapshotPreview do
 
         # Чтение S3 и разбор графов проходят вне транзакции подсчёта.
         with :ok <- limit(held, @max_objects),
-             {:ok, objects} <- resolve(ns, roots) do
+             {:ok, objects} <- resolve(ns, roots),
+             {:ok, detached} <- difference(ns, branch, objects) do
+          held_plan = SnapshotObjects.plan(objects)
+          retained = map_size(objects)
+          checks = SnapshotObjects.checks(held_plan)
+
           prepare = fn q ->
-            with true <- state(q, ns, branch) == initial || {:error, :history_changed},
-                 {:ok, result} <- count(q, ns, branch, objects, now, scope, report) do
+            with true <- unchanged?(q, ns, branch, initial) || {:error, :history_changed},
+                 true <- SnapshotObjects.present?(q, ns, held_plan) || {:error, :missing_object},
+                 {:ok, result} <- count(q, ns, branch, retained, detached, now, scope, report) do
               logical = Map.drop(result, [:unique_chunks, :unique_chunk_bytes])
               plan = SnapshotRetention.plan_id(ns, initial, policy, logical)
-              {:ok, Map.put(result, :plan, plan)}
+              {:ok, Map.put(result, :plan, plan), detached}
             end
           end
 
           if approval do
-            SnapshotRetention.commit(ns, branch, history, objects, approval, prepare)
+            SnapshotRetention.commit(ns, branch, history, approval, prepare, checks)
           else
-            Index.readonly_snapshot(prepare)
+            with {:ok, result, _} <- Index.readonly_snapshot(prepare, checks), do: {:ok, result}
           end
         end
       end
@@ -221,70 +233,85 @@ defmodule Kitsunebi.SnapshotPreview do
       chunks: %{}
     }
 
-  defp count(q, ns, branch, keep, now, scope, report) do
-    rows =
-      q.(
-        """
-        SELECT s.hash,o.size,o.on_node,o.refs,o.pins,o.hold_until,coalesce(o.released_at,o.created_at),
-               EXISTS(SELECT 1 FROM snapshot_objects b WHERE b.hash=s.hash AND b.ns=s.ns AND b.branch<>s.branch)
-        FROM snapshot_objects s LEFT JOIN objects o ON o.ns=s.ns AND o.hash=s.hash
-        WHERE s.ns=?1 AND s.branch=?2 LIMIT #{@max_objects + 1}
-        """,
-        [ns, branch]
-      )
+  # Ревизии в ветви неизменяемы. Публикация всегда увеличивает вершину,
+  # очистка сохраняет вершину и уменьшает число строк. Закрепления имеют
+  # собственное поколение, включая снятие и повторную установку.
+  defp unchanged?(q, ns, branch, {rows, pins, version}) do
+    [[head, count]] =
+      q.("SELECT max(revision),count(*) FROM snapshot_revisions WHERE ns=?1 AND branch=?2", [
+        ns,
+        branch
+      ])
 
-    grace = Application.get_env(:kitsunebi, :collect_grace, 86400)
+    head == hd(hd(rows)) and count == length(rows) and pin_state(q, ns, branch) == {pins, version}
+  end
+
+  # Подготовка списка без блокировки писателя. snapshot_objects меняется
+  # только вместе с ревизиями. В транзакции сверяем оба множества повторно.
+  defp difference(ns, branch, keep) do
+    rows =
+      Index.readonly_snapshot(fn q ->
+        q.(
+          "SELECT hash FROM snapshot_objects WHERE ns=?1 AND branch=?2 LIMIT #{@max_objects + 1}",
+          [ns, branch]
+        )
+      end)
 
     with :ok <- limit(rows, @max_objects) do
-      {stats, eligible} =
-        Enum.reduce(rows, {empty(), []}, fn
-          [hash, size, 1, refs, pins, until, at, other], {acc, eligible} ->
-            case Map.fetch(keep, hash) do
-              {:ok, ^size} ->
-                {%{acc | retained_objects: acc.retained_objects + 1}, eligible}
+      removed = for [hash] <- rows, not Map.has_key?(keep, hash), do: hash
 
-              {:ok, _} ->
-                raise "invalid object size"
+      if length(rows) == map_size(keep) + length(removed),
+        do: {:ok, removed},
+        else: {:error, :missing_object}
+    end
+  end
 
-              :error ->
-                acc = %{acc | detached_objects: acc.detached_objects + 1}
+  defp count(q, ns, branch, retained, removed, now, scope, report) do
+    grace = Application.get_env(:kitsunebi, :collect_grace, 86400)
+    stats = %{empty() | retained_objects: retained, detached_objects: length(removed)}
 
-                cond do
-                  other == 1 or refs > 0 or pins > 0 or (is_integer(until) and until > now) ->
-                    {%{acc | blocked_objects: acc.blocked_objects + 1}, eligible}
+    # В том числе для общих объектов удаляем адрес только из этой ветви.
+    {stats, eligible} =
+      removed
+      |> Enum.chunk_every(256)
+      |> Enum.reduce({stats, []}, fn group, acc ->
+        params = Enum.map_join(group, ",", fn _ -> "?" end)
 
-                  at > now - grace ->
-                    {%{
-                       acc
-                       | grace_objects: acc.grace_objects + 1,
-                         grace_bytes: acc.grace_bytes + size
-                     }, [hash | eligible]}
+        rows =
+          q.(
+            """
+            SELECT s.hash,o.size,o.refs,o.pins,o.hold_until,coalesce(o.released_at,o.created_at),
+                   EXISTS(SELECT 1 FROM snapshot_objects b WHERE b.hash=s.hash AND b.ns=s.ns AND b.branch<>s.branch)
+            FROM snapshot_objects s CROSS JOIN objects o
+            WHERE s.ns=?1 AND s.branch=?2 AND s.hash IN (#{params})
+            AND o.ns=s.ns AND o.hash=s.hash AND o.on_node=1
+            """,
+            [ns, branch | Enum.map(group, &{:blob, &1})]
+          )
 
-                  true ->
-                    {%{
-                       acc
-                       | quota_objects: acc.quota_objects + 1,
-                         quota_bytes: acc.quota_bytes + size
-                     }, [hash | eligible]}
-                end
-            end
+        if length(rows) != length(group), do: raise("missing snapshot object")
 
-          _, _ ->
-            raise "missing snapshot object"
-        end)
+        Enum.reduce(rows, acc, fn [hash, size, refs, pins, until, at, other], {acc, eligible} ->
+          if other == 1 or refs > 0 or pins > 0 or (is_integer(until) and until > now) do
+            {%{acc | blocked_objects: acc.blocked_objects + 1}, eligible}
+          else
+            acc =
+              if at > now - grace do
+                %{acc | grace_objects: acc.grace_objects + 1, grace_bytes: acc.grace_bytes + size}
+              else
+                %{acc | quota_objects: acc.quota_objects + 1, quota_bytes: acc.quota_bytes + size}
+              end
 
-      cond do
-        stats.retained_objects != map_size(keep) ->
-          {:error, :missing_object}
-
-        scope == :publisher ->
-          {:ok, finish(report, stats, scope)}
-
-        true ->
-          with {:ok, chunks} <- physical(q, ns, eligible) do
-            {:ok, finish(report, %{stats | chunks: chunks}, scope)}
+            {acc, if(scope == :admin, do: [hash | eligible], else: eligible)}
           end
-      end
+        end)
+      end)
+
+    if scope == :publisher do
+      {:ok, finish(report, stats, scope)}
+    else
+      with {:ok, chunks} <- physical(q, ns, eligible),
+           do: {:ok, finish(report, %{stats | chunks: chunks}, scope)}
     end
   end
 

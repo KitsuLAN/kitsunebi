@@ -202,13 +202,13 @@ defmodule Kitsunebi.Index do
 
   # Долгий аналитический запрос выполняется в процессе вызывающего,
   # не занимая соединения коротких чтений HTTP.
-  def readonly_snapshot(fun) do
+  def readonly_snapshot(fun, prepared \\ []) do
     path = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), "index.sqlite3")
     {:ok, db} = reader(path)
 
     try do
       :ok = Sqlite3.execute(db, "BEGIN")
-      fun.(fn sql, args -> run(db, sql, args) end)
+      with_prepared(db, prepared, %{}, fun)
     after
       Sqlite3.close(db)
     end
