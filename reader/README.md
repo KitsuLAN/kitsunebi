@@ -28,7 +28,7 @@ export KITSUNEBI_READER_LISTEN=127.0.0.1:4201
 
 | Параметр | Поведение |
 |---|---|
-| KITSUNEBI_TRAFFIC_DIR | Общий с BEAM локальный каталог для [счётчиков трафика](../docs/contracts/traffic.md). Требуется запись даже при доступе к индексу только на чтение. По умолчанию KITSUNEBI_DATA_DIR. |
+| KITSUNEBI_TRAFFIC_DIR | Общий с BEAM локальный каталог для [счётчиков трафика](../docs/contracts/traffic.md) и [общих лимитов скорости](../docs/contracts/bandwidth.md). Требуется запись даже при доступе к индексу только на чтение. По умолчанию KITSUNEBI_DATA_DIR. |
 | KITSUNEBI_DATA_DIR | По умолчанию data относительно каталога запуска. Требуется схема 14 или 15 и WAL. |
 | KITSUNEBI_READER_LISTEN | IP и порт. По умолчанию 127.0.0.1:4201. Порт 0 выбирает ОС. |
 | KITSUNEBI_TRUSTED_ISSUERS | Доверенные издатели через запятую, как на узле. |

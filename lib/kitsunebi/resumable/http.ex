@@ -180,6 +180,9 @@ defmodule Kitsunebi.Resumable.HTTP do
       {:error, conn, :quota} ->
         quota_error(conn)
 
+      {:error, conn, :bandwidth_unavailable} ->
+        Traffic.unavailable(conn)
+
       {:error, conn, :too_large} ->
         conn
         |> put_resp_header("connection", "close")

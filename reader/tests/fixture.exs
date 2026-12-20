@@ -39,6 +39,7 @@ ns = "fixture:project"
   end
 
 Application.put_env(:kitsunebi, :trusted_issuers, [a.issuer, b.issuer])
+Application.put_env(:kitsunebi, :admin_issuers, [a.issuer])
 File.write!(Path.join(dir, "issuers"), "#{a.issuer}\n#{b.issuer}\n")
 now = System.system_time(:second)
 
@@ -124,6 +125,7 @@ File.write!(
     boundary: boundary,
     read: sign.(a, %{}),
     foreign: sign.(b, %{}),
+    settings: sign.(a, %{"namespace" => nil, "resource" => nil, "action" => "node:settings"}),
     usage: sign.(a, %{"namespace" => nil, "resource" => nil, "action" => "node:usage"}),
     upload: sign.(a, %{"action" => "cas:upload", "resource" => nil}),
     scoped: sign.(a, %{"resource" => "blake3:" <> hex}),

@@ -30,28 +30,89 @@ defmodule Kitsunebi.Traffic do
   def attach(conn, issuer) when is_binary(issuer),
     do: Plug.Conn.assign(conn, :traffic_issuer, issuer)
 
-  def read_body(conn, opts) do
-    result = Plug.Conn.read_body(conn, opts)
+  alias Kitsunebi.Bandwidth
 
-    case result do
-      {status, data, _} when status in [:ok, :more] -> record(conn, byte_size(data), 0)
-      _ -> :ok
+  def read_body(%{assigns: %{traffic_issuer: key}} = conn, opts) do
+    opts =
+      if Bandwidth.limited?(key, "in") do
+        size = min(16_384, Keyword.get(opts, :length, 16_384))
+        Keyword.merge(opts, length: size, read_length: size)
+      else
+        opts
+      end
+
+    case Plug.Conn.read_body(conn, opts) do
+      {status, data, _} = result when status in [:ok, :more] ->
+        record(conn, byte_size(data), 0)
+
+        case pace(key, byte_size(data)) do
+          :ok -> result
+          :unavailable -> {:error, :bandwidth_unavailable}
+        end
+
+      other ->
+        other
     end
-
-    result
   end
 
-  def chunk(conn, data) do
+  # The limiter itself cannot reserve a response while its database is locked.
+  def unavailable(conn) do
+    conn
+    |> Plug.Conn.put_resp_header("connection", "close")
+    |> Plug.Conn.put_resp_header("kitsunebi-error", "bandwidth_unavailable")
+    |> Plug.Conn.send_resp(503, "")
+  end
+
+  defp pace(_, 0), do: :ok
+
+  defp pace(key, size) do
+    case Bandwidth.take(key, "in", size) do
+      :unavailable -> :unavailable
+      n -> pace(key, size - n)
+    end
+  end
+
+  def chunk(%{assigns: %{traffic_issuer: key}} = conn, data) do
+    size = IO.iodata_length(data)
+
+    case Bandwidth.take(key, "out", size) do
+      :unavailable ->
+        {:error, :bandwidth_unavailable}
+
+      ^size ->
+        send_piece(conn, data, size)
+
+      n ->
+        <<piece::binary-size(^n), rest::binary>> = IO.iodata_to_binary(data)
+        with {:ok, conn} <- send_piece(conn, piece, n), do: chunk(conn, rest)
+    end
+  end
+
+  defp send_piece(conn, data, size) do
     with {:ok, conn} <- Plug.Conn.chunk(conn, data) do
-      record(conn, 0, IO.iodata_length(data))
+      record(conn, 0, size)
       {:ok, conn}
     end
   end
 
-  def respond(%{assigns: %{traffic_issuer: _}} = conn, status, data) do
-    sent = Plug.Conn.send_resp(conn, status, data)
-    if conn.method != "HEAD", do: record(conn, 0, IO.iodata_length(data))
-    sent
+  def respond(%{assigns: %{traffic_issuer: key}} = conn, status, data) do
+    size = IO.iodata_length(data)
+
+    if size > 0 and conn.method != "HEAD" and Bandwidth.limited?(key, "out") do
+      conn =
+        conn
+        |> Plug.Conn.put_resp_header("content-length", Integer.to_string(size))
+        |> Plug.Conn.send_chunked(status)
+
+      case chunk(conn, data) do
+        {:ok, sent} -> sent
+        {:error, _} -> conn
+      end
+    else
+      sent = Plug.Conn.send_resp(conn, status, data)
+      if conn.method != "HEAD", do: record(conn, 0, size)
+      sent
+    end
   end
 
   def respond(conn, status, data), do: Plug.Conn.send_resp(conn, status, data)
