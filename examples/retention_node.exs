@@ -201,31 +201,56 @@ defmodule RetentionTrial do
     1 = report.blocked_objects
     before = measure(a, b, f, false)
 
-    if is_map(receipt) do
-      run =
-        ScheduledPrune.request(
-          String.replace_suffix(a.base, "/v1/ns/demo", ""),
-          a.issuer,
-          a.secret,
-          "demo",
-          receipt
+    if receipt == :archive_service do
+      [[id, tag]] = Index.query("SELECT id,etag FROM snapshot_runs WHERE ns=?1", [ns(a)])
+      now = System.system_time(:second)
+
+      token =
+        Passport.sign(
+          %{
+            "iss" => a.issuer,
+            "action" => "node:retention",
+            "publisher" => a.issuer,
+            "namespace" => "demo",
+            "branch" => "main",
+            "etag" => tag,
+            "iat" => now,
+            "exp" => now + 600
+          },
+          a.secret
         )
 
-      %{status: 200, body: %{"removed" => 1, "replay" => false}} = run.()
-      %{status: 200, body: %{"removed" => 1, "replay" => true}} = run.()
+      origin = String.replace_suffix(a.base, "/v1/ns/demo", "")
+      IO.puts("READY " <> Jason.encode!(%{origin: origin, passports: %{test: token}}))
+      "done" = IO.read(:stdio, :line) |> String.trim()
+      [[1]] = Index.query("SELECT removed FROM snapshot_run_receipts WHERE id=?1", [id])
     else
-      result =
-        request(
-          a,
-          "main",
-          "snapshot:prune",
-          "/snapshots/main/prune",
-          %{as_of: report.as_of, plan: report.plan, policy: policy, backup: receipt},
-          200,
-          %{"resource" => "prune:" <> report.plan}
-        )
+      if is_map(receipt) do
+        run =
+          ScheduledPrune.request(
+            String.replace_suffix(a.base, "/v1/ns/demo", ""),
+            a.issuer,
+            a.secret,
+            "demo",
+            receipt
+          )
 
-      %{"removed" => 1} = Jason.decode!(result)
+        %{status: 200, body: %{"removed" => 1, "replay" => false}} = run.()
+        %{status: 200, body: %{"removed" => 1, "replay" => true}} = run.()
+      else
+        result =
+          request(
+            a,
+            "main",
+            "snapshot:prune",
+            "/snapshots/main/prune",
+            %{as_of: report.as_of, plan: report.plan, policy: policy, backup: receipt},
+            200,
+            %{"resource" => "prune:" <> report.plan}
+          )
+
+        %{"removed" => 1} = Jason.decode!(result)
+      end
     end
 
     verify(a, b, f, true)
@@ -260,7 +285,7 @@ defmodule RetentionTrial do
       # Only the disposable Garage test can start with remote shards.
       # Offline restore always verifies all files before starting the server.
       if s3 = state["garage"] do
-        true = phase in ["seed", "clean", "live"]
+        true = phase in ["seed", "clean", "live", "serve"]
         port = s3["port"]
         true = is_integer(port) and port in 1024..65535
 
@@ -301,6 +326,9 @@ defmodule RetentionTrial do
 
           fault when fault in ["plan", "before_commit", "after_commit", "replay", "wal_full"] ->
             ScheduledPrune.fault(fault, a.issuer, ns(a), dir, state["receipt"], state["approved"])
+
+          "serve" ->
+            clean(a, b, f, :archive_service)
 
           "clean" ->
             clean(a, b, f, state["receipt"])
