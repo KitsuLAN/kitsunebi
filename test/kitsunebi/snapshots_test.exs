@@ -848,4 +848,45 @@ defmodule Kitsunebi.SnapshotsTest do
     Store.collect(-1)
     assert :not_found = Store.stat(ns, hash)
   end
+
+  @tag :tmp_dir
+  test "SQLite full at receipt insertion rolls back the entire prune and allows retry", c do
+    {old, _, data} = package(c, "retained on failure")
+    assert post(c, "main", old, 0, "old").status == 201
+    assert post(c, "main", manifest(c), 1, "new").status == 201
+    policy = %{"keep_last" => 1}
+    receipt = backup(c, c.tmp_dir)
+    report = preview(c, policy)
+    pid = Process.whereis(Index)
+    # Force the final write past SQLite's page limit, even with free pages.
+    Index.query("CREATE TABLE prune_fill(bytes BLOB)")
+    [[max_pages]] = Index.query("PRAGMA max_page_count")
+    [[pages]] = Index.query("PRAGMA page_count")
+    [[free]] = Index.query("PRAGMA freelist_count")
+    [[size]] = Index.query("PRAGMA page_size")
+
+    try do
+      limit = pages + 128
+      [[^limit]] = Index.query("PRAGMA max_page_count=#{limit}")
+
+      Index.query(
+        "CREATE TEMP TRIGGER fill_disk BEFORE INSERT ON snapshot_prunes BEGIN INSERT INTO prune_fill VALUES(zeroblob(#{(free + 512) * size})); END"
+      )
+
+      response = prune(c, report, receipt, policy)
+      assert response.status == 507
+      assert json(response)["error"] == "storage_full"
+      assert Process.whereis(Index) == pid
+      assert call(c, "/snapshots/main/1", read(c)).status == 200
+      assert call(c, "/blob/" <> data, read(c)).body == "retained on failure"
+      assert post(c, "main", old, 0, "old").status == 200
+    after
+      Index.query("PRAGMA max_page_count=#{max_pages}")
+      Index.query("DROP TRIGGER IF EXISTS fill_disk")
+      Index.query("DROP TABLE prune_fill")
+    end
+
+    assert %{"removed" => 1, "replay" => false} = json(prune(c, report, receipt, policy))
+    assert call(c, "/snapshots/main/1", read(c)).status == 404
+  end
 end

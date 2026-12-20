@@ -372,9 +372,12 @@ defmodule Kitsunebi.Index do
   end
 
   def handle_call({:transaction, fun, prepared}, _from, conn) do
-    :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE")
+    timed(:writer, fn -> transaction_reply(conn, fun, prepared) end)
+  end
 
+  defp transaction_reply(conn, fun, prepared) do
     try do
+      :ok = Sqlite3.execute(conn, "BEGIN IMMEDIATE")
       result = timed(:sql, fn -> with_prepared(conn, prepared, %{}, fun) end)
       :ok = timed(:commit, fn -> Sqlite3.execute(conn, "COMMIT") end)
       {:reply, result, conn}
@@ -385,9 +388,16 @@ defmodule Kitsunebi.Index do
 
       error ->
         Sqlite3.execute(conn, "ROLLBACK")
-        {:reply, {:error, error}, conn}
+        {:reply, {:error, transaction_error(error)}, conn}
     end
   end
+
+  # Exqlite возвращает текст SQLite. Ошибка возможна и в step,
+  # и при фиксации. SQLITE_FULL иногда сам откатывает транзакцию.
+  defp transaction_error(%{__struct__: type, term: {:error, "database or disk is full"}})
+       when type in [CaseClauseError, MatchError], do: :storage_full
+
+  defp transaction_error(error), do: error
 
   @impl true
   def handle_cast({:observe_namespace, ns, issuer}, conn) do
