@@ -983,4 +983,191 @@ defmodule Kitsunebi.SnapshotsTest do
       queued?(pid, attempts - 1)
     end
   end
+
+  describe "retention settings" do
+    setup c do
+      {pub, key} = :crypto.generate_key(:eddsa, :ed25519)
+      admin = Passport.issuer(pub)
+      old = Application.get_env(:kitsunebi, :admin_issuers, [])
+      Application.put_env(:kitsunebi, :admin_issuers, [admin])
+      on_exit(fn -> Application.put_env(:kitsunebi, :admin_issuers, old) end)
+      now = System.system_time(:second)
+
+      token =
+        Passport.sign(
+          %{"iss" => admin, "action" => "node:settings", "iat" => now, "exp" => now + 60},
+          key
+        )
+
+      base = String.replace(c.base, "/v1/ns/", "/v1/node/retention/#{c.issuer}/")
+
+      %{
+        node: %{c | base: base},
+        admin: token,
+        report: %{"mode" => "report", "policy" => %{"keep_last" => 1}}
+      }
+    end
+
+    test "default, explicit exception, resume and return to inheritance", c do
+      assert json(call(c.node, "/default", c.admin))["rule"] == %{"mode" => "off"}
+      path = "/branches/main"
+      initial = json(call(c.node, path, c.admin))
+      assert initial["effective"] == %{"mode" => "off"}
+      assert initial["rule"] == %{"mode" => "inherit"}
+      assert call(c.node, path, c.admin, :put, Jason.encode!(c.report)).status == 428
+      template = configure(c, "/default", c.report, :create)
+      assert template.status == 200
+      assert configure(c, "/default", c.report, :create).status == 412
+      assert configure(c, path, %{mode: "off"}, initial["etag"]).status == 412
+      assert json(call(c.node, path, c.admin))["effective"] == c.report
+      exception = configure(c, path, %{mode: "off"}, :create)
+      assert exception.status == 200
+      paused = configure(c, "/default/pause", nil, json(template)["etag"])
+      assert json(call(c.node, path, c.admin))["paused"]
+      local = configure(c, path <> "/pause", nil, json(call(c.node, path, c.admin))["etag"])
+      assert json(local)["local_paused"]
+      assert configure(c, "/default/resume", nil, json(paused)["etag"]).status == 200
+      current = json(call(c.node, path, c.admin))
+      assert current["paused"]
+      assert current["effective"] == %{"mode" => "off"}
+      resumed = configure(c, path <> "/resume", nil, current["etag"])
+      restored = configure(c, path, %{mode: "inherit"}, json(resumed)["etag"])
+      refute json(restored)["paused"]
+      assert json(restored)["effective"] == c.report
+      assert json(restored)["version"] == 4
+    end
+
+    test "only one concurrent write wins and invalid settings never replace it", c do
+      schedule = %{
+        "period" => "weekly",
+        "weekday" => 7,
+        "at_utc" => "03:00",
+        "window_minutes" => 60
+      }
+
+      rule = Map.put(c.report, "schedule", schedule)
+      first = configure(c, "/default", rule, :create)
+      assert json(first)["effective"] == rule
+      [tag] = Req.Response.get_header(first, "etag")
+
+      for bad <- [
+            %{mode: "auto"},
+            %{mode: "inherit"},
+            %{mode: "off", extra: true},
+            %{mode: "report", policy: %{protected: []}},
+            %{mode: "report", policy: %{keep_last: -1}},
+            Map.put(rule, "guard", %{max_remove: 1, max_percent: 101}),
+            Map.put(rule, "schedule", %{schedule | "weekday" => 8}),
+            Map.put(rule, "schedule", %{schedule | "at_utc" => "24:00"})
+          ] do
+        assert configure(c, "/default", bad, tag).status == 400
+      end
+
+      assert call(c.node, "/default/enable", c.admin, :post, "").status == 404
+
+      tasks =
+        for n <- [2, 3],
+            do:
+              Task.async(fn ->
+                configure(c, "/default", %{mode: "report", policy: %{keep_last: n}}, tag).status
+              end)
+
+      assert Enum.sort(Task.await_many(tasks)) == [200, 412]
+      assert json(call(c.node, "/default", c.admin))["version"] == 2
+    end
+
+    test "two publishers with the same namespace and scoped read grants", c do
+      {pub, key} = :crypto.generate_key(:eddsa, :ed25519)
+      other = %{c | issuer: Passport.issuer(pub), key: key}
+      Application.put_env(:kitsunebi, :trusted_issuers, [c.issuer, other.issuer])
+      assert configure(c, "/default", c.report, :create).status == 200
+      path = "/retention/branches/main"
+      token = sign(c, "retention:read", %{"branch" => "main"})
+      assert json(call(c, path, token))["effective"] == c.report
+
+      assert json(call(c, path, sign(other, "retention:read", %{"branch" => "main"})))[
+               "effective"
+             ] == %{"mode" => "off"}
+
+      assert call(c, "/retention/default", token).status == 403
+      assert call(c, "/retention/branches/dev", token).status == 403
+      assert call(c, path, read(c)).status == 403
+      assert call(c, path, token, :put, "{}").status == 403
+      assert call(c.node, "/default", token).status == 403
+
+      assert call(c, "/retention/default", sign(c, "retention:read", %{"branch" => "*"})).status ==
+               200
+    end
+
+    test "template pages use a stable branch cursor and skip paused branches", c do
+      root = manifest(c)
+
+      names =
+        for i <- 101..121 do
+          name = "branch#{i}"
+          assert post(c, name, root, 0, "publish#{i}").status == 201
+          name
+        end
+
+      assert configure(c, "/default", c.report, :create).status == 200
+      assert configure(c, "/branches/branch101/pause", nil, :create).status == 200
+      first = json(call(c.node, "/default/preview", c.admin, :post, ""))
+      assert first["next"] == "branch120"
+      assert hd(first["branches"])["status"] == "paused"
+      last = json(call(c.node, "/default/preview?after=branch120", c.admin, :post, ""))
+      assert last["next"] == nil
+      assert Enum.map(first["branches"] ++ last["branches"], & &1["branch"]) == names
+    end
+
+    test "new branches inherit, preview only reports logical savings and does not mutate history",
+         c do
+      rule = Map.put(c.report, "guard", %{max_remove: 1, max_percent: 10})
+      assert configure(c, "/default", rule, :create).status == 200
+      assert json(call(c.node, "/default/preview", c.admin, :post, ""))["branches"] == []
+      {root, _, _} = package(c, "retention")
+      assert post(c, "main", root, 0, "old").status == 201
+      assert post(c, "main", manifest(c), 1, "new").status == 201
+      assert post(c, "dev", root, 0, "dev").status == 201
+      assert configure(c, "/branches/dev", %{mode: "off"}, :create).status == 200
+      ns = Index.ns_key(c.issuer, c.ns)
+
+      snapshot = fn ->
+        for table <-
+              ~w(snapshot_revisions snapshot_objects snapshot_pins snapshot_prunes snapshot_removed objects snapshot_policies),
+            do: Index.query("SELECT * FROM #{table} WHERE ns=?1", [ns])
+      end
+
+      before = snapshot.()
+      summary = json(call(c.node, "/default/preview", c.admin, :post, ""))
+
+      assert [
+               %{"branch" => "dev", "status" => "excluded"},
+               %{"branch" => "main", "candidates" => 1, "status" => "review_required"} = row
+             ] = summary["branches"]
+
+      refute Map.has_key?(row, "plan")
+      refute Map.has_key?(row, "unique_chunk_bytes")
+      assert row["quota_bytes"] == preview(c, %{keep_last: 1})["quota_bytes"]
+      token = sign(c, "retention:read", %{"branch" => "main"})
+
+      assert json(call(c, "/retention/branches/main/preview", token, :post, ""))["branches"] == [
+               row
+             ]
+
+      assert snapshot.() == before
+    end
+  end
+
+  defp configure(c, path, rule, condition) do
+    header = if condition == :create, do: {"if-none-match", "*"}, else: {"if-match", condition}
+
+    Req.request!(
+      url: c.node.base <> path,
+      method: if(rule, do: :put, else: :post),
+      headers: [{"authorization", "Bearer " <> c.admin}, header],
+      body: Jason.encode!(rule),
+      retry: false,
+      decode_body: false
+    )
+  end
 end

@@ -173,6 +173,10 @@ defmodule Kitsunebi.HTTP.Router do
     tree(conn, ns, hex, :size_proof)
   end
 
+  match "/v1/ns/:ns/retention/*path" do
+    Kitsunebi.HTTP.SnapshotRules.publisher(conn, header_passport(conn), ns, path)
+  end
+
   get "/v1/ns/:ns/snapshots" do
     snapshot(conn, ns, nil, :branches)
   end

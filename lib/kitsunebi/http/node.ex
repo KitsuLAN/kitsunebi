@@ -22,6 +22,16 @@ defmodule Kitsunebi.HTTP.Node do
   plug(:match)
   plug(:dispatch)
 
+  match "/retention/:issuer/:ns/*path" do
+    with {:ok, claims} <- authorize(conn, "node:settings"),
+         true <- issuer in Passport.trusted_issuers() do
+      Kitsunebi.HTTP.SnapshotRules.handle(conn, issuer, ns, path, claims["iss"])
+    else
+      false -> deny(conn, :forbidden)
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
   post "/snapshots/:ns/:branch/preview" do
     with {:ok, _} <- authorize(conn, "node:settings"),
          [token] <- get_req_header(conn, "kitsunebi-snapshot-passport") do
