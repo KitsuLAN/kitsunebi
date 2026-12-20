@@ -364,11 +364,11 @@ defmodule Kitsunebi.Store do
     end)
   end
 
-  # Компакция могла перенести куски после COMMIT и до открытия файла.
+  # Компакция могла перенести куски после COMMIT и до открытия файла или GET в S3.
   # Повторно ищем только уже разрешённые хеши. Проверка BLAKE3 остаётся общей.
   defp read_span(shard, parts, run) do
     case Shards.read_run(shard, parts) do
-      {:error, :enoent} = missing ->
+      {:error, reason} = missing when reason in [:enoent, :not_found] ->
         locations =
           Kitsunebi.ReadPool.read(fn q ->
             for [hash, _, _, size, _] <- run do
