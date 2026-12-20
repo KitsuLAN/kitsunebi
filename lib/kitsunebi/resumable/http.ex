@@ -17,7 +17,7 @@ defmodule Kitsunebi.Resumable.HTTP do
 
   use Plug.Router
 
-  alias Kitsunebi.{Ingest, Torrent}
+  alias Kitsunebi.{Ingest, Torrent, Traffic}
   alias Kitsunebi.HTTP.Address
   alias Kitsunebi.Resumable.Session, as: Uploads
 
@@ -55,7 +55,7 @@ defmodule Kitsunebi.Resumable.HTTP do
         |> put_resp_header("kitsunebi-error", "too_large")
         |> json(413, %{error: "too_large"})
       else
-        id = Uploads.create(ns_key, max, length)
+        id = Uploads.create(ns_key, max, length, conn.assigns.traffic_issuer)
         location = "#{Address.base_url(conn)}/v1/uploads/#{id}"
         conn = inform_created(conn, location, max)
         :ok = Uploads.begin(id, 0, self())
@@ -91,10 +91,12 @@ defmodule Kitsunebi.Resumable.HTTP do
   defp append(conn, id) do
     with :ok <- partial_upload?(conn),
          {:ok, offset} <- required(conn, "upload-offset", &integer/1),
-         {:ok, complete} <- required(conn, "upload-complete", &boolean/1) do
+         {:ok, complete} <- required(conn, "upload-complete", &boolean/1),
+         {:ok, %{ns_key: ns_key, issuer: issuer}} <- Uploads.info(id) do
+      conn = Traffic.attach(conn, issuer)
+
       case Uploads.begin(id, offset, self()) do
         :ok ->
-          {:ok, %{ns_key: ns_key}} = Uploads.info(id)
           receive_part(conn, id, ns_key, complete, nil)
 
         {:conflict, expected} ->
@@ -123,6 +125,7 @@ defmodule Kitsunebi.Resumable.HTTP do
           send_resp(conn, 404, "")
       end
     else
+      :not_found -> send_resp(conn, 404, "")
       :unsupported -> incomplete(conn, 415)
       _ -> incomplete(conn, 400)
     end
@@ -205,7 +208,11 @@ defmodule Kitsunebi.Resumable.HTTP do
   end
 
   defp pump(conn, id) do
-    case read_body(conn, length: @read_length, read_length: @read_length, read_timeout: 60_000) do
+    case Traffic.read_body(conn,
+           length: @read_length,
+           read_length: @read_length,
+           read_timeout: 60_000
+         ) do
       {:more, data, conn} ->
         case Uploads.feed(id, self(), data) do
           :ok -> pump(conn, id)
@@ -298,10 +305,12 @@ defmodule Kitsunebi.Resumable.HTTP do
 
     conn
     |> put_resp_content_type("application/problem+json", nil)
-    |> send_resp(status, Jason.encode!(body))
+    |> Traffic.respond(status, Jason.encode!(body))
   end
 
   defp json(conn, status, body) do
-    conn |> put_resp_content_type("application/json") |> send_resp(status, Jason.encode!(body))
+    conn
+    |> put_resp_content_type("application/json")
+    |> Traffic.respond(status, Jason.encode!(body))
   end
 end

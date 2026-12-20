@@ -72,6 +72,7 @@ defmodule Kitsunebi.HTTP.Router do
     Torrent,
     TorrentFile,
     Tracker,
+    Traffic,
     Verified
   }
 
@@ -115,15 +116,19 @@ defmodule Kitsunebi.HTTP.Router do
   put "/v1/ns/:ns/blob" do
     with {:ok, claims} <- authorize(conn, "cas:upload", ns, nil),
          max when is_integer(max) and max > 0 <- claims["max_bytes"] || :no_limit,
-         ns_key = Quota.bind(claims["iss"], ns),
-         :ok <- Retention.make_room(min(max, Quota.remaining(ns_key))) do
-      case Resumable.create(conn, ns_key, max) do
-        :plain -> upload(conn, ns_key, max)
-        conn -> conn
+         ns_key = Quota.bind(claims["iss"], ns) do
+      conn = Traffic.attach(conn, claims["iss"])
+
+      with :ok <- Retention.make_room(min(max, Quota.remaining(ns_key))) do
+        case Resumable.create(conn, ns_key, max) do
+          :plain -> upload(conn, ns_key, max)
+          conn -> conn
+        end
+      else
+        {:error, :no_space} -> error(conn, 507, "insufficient_storage")
       end
     else
       :no_limit -> error(conn, 403, "passport_forbidden")
-      {:error, :no_space} -> error(conn, 507, "insufficient_storage")
       {:error, reason} -> deny(conn, reason)
     end
   end
@@ -429,7 +434,7 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   defp read_into(conn, up) do
-    case Plug.Conn.read_body(conn,
+    case Traffic.read_body(conn,
            length: @read_length,
            read_length: @read_length,
            read_timeout: 60_000
@@ -483,7 +488,7 @@ defmodule Kitsunebi.HTTP.Router do
         plan =
           ReadPool.read(fn q ->
             with {:ok, ns} <- Store.public_ns(hash, q) do
-              plan_object(conn, ns, hash, hex, %{}, q)
+              plan_object(conn, ns, hash, hex, %{"iss" => Traffic.public(hash, q)}, q)
             end
           end)
 
@@ -664,7 +669,7 @@ defmodule Kitsunebi.HTTP.Router do
         {conn, left} = Process.get(:kitsunebi_swarm)
         piece = binary_part(data, 0, min(left, byte_size(data)))
 
-        case chunk(conn, piece) do
+        case Traffic.chunk(conn, piece) do
           {:ok, conn} ->
             Process.put(:kitsunebi_swarm, {conn, left - byte_size(piece)})
             if left - byte_size(piece) > 0, do: :cont, else: :halt
@@ -730,9 +735,10 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   if Mix.env() == :test do
-    defp send_part(conn, data), do: Kitsunebi.ReaderProbe.time(:send, fn -> chunk(conn, data) end)
+    defp send_part(conn, data),
+      do: Kitsunebi.ReaderProbe.time(:send, fn -> Traffic.chunk(conn, data) end)
   else
-    defp send_part(conn, data), do: chunk(conn, data)
+    defp send_part(conn, data), do: Traffic.chunk(conn, data)
   end
 
   # Один диапазон: `bytes=a-b`, `bytes=a-`, `bytes=-n`.
@@ -894,7 +900,10 @@ defmodule Kitsunebi.HTTP.Router do
   defp tree_public(conn, hex, kind) do
     with {:ok, hash} <- parse_hash(hex),
          {:ok, ns_key} <- Store.public_ns(hash) do
-      conn |> assign(:public, true) |> tree_object(ns_key, hash, kind)
+      conn
+      |> Traffic.attach(Traffic.public(hash))
+      |> assign(:public, true)
+      |> tree_object(ns_key, hash, kind)
     else
       _ -> conn |> secure_headers() |> send_resp(404, "")
     end
@@ -925,8 +934,11 @@ defmodule Kitsunebi.HTTP.Router do
 
   # Файл по адресу не меняется: кешировать на год. Публичный (Р307) — всем кешам по пути, остальное —
   # только браузеру того, кто скачал.
-  defp private_cache(conn, %{"action" => "snapshot:read"}), do: assign(conn, :snapshot, true)
-  defp private_cache(conn, _), do: conn
+  defp private_cache(conn, claims) do
+    conn = Traffic.attach(conn, claims["iss"])
+    if claims["action"] == "snapshot:read", do: assign(conn, :snapshot, true), else: conn
+  end
+
   defp cache_control(%{assigns: %{snapshot: true}}), do: "private, no-store"
   defp cache_control(%{assigns: %{public: true}}), do: "public, max-age=31536000, immutable"
   defp cache_control(_conn), do: "private, max-age=31536000, immutable"
@@ -959,14 +971,14 @@ defmodule Kitsunebi.HTTP.Router do
 
   defp tree_reply(conn, :size_proof, ns_key, hash, info) do
     case Verified.size_proof(ns_key, hash, info.size) do
-      {:ok, proof} -> send_resp(conn, 200, proof)
+      {:ok, proof} -> Traffic.respond(conn, 200, proof)
       {:error, :no_tree} -> error(conn, 404, "tree_missing")
       {:error, _reason} -> error(conn, 500, "size_proof_failed")
     end
   end
 
   defp tree_reply(conn, :verified, _ns_key, _hash, %{size: 0}),
-    do: send_resp(conn, 200, <<0::little-64>>)
+    do: Traffic.respond(conn, 200, <<0::little-64>>)
 
   defp tree_reply(conn, :verified, ns_key, hash, info) do
     case range(get_req_header(conn, "range"), info.size) do
@@ -1003,7 +1015,7 @@ defmodule Kitsunebi.HTTP.Router do
       |> send_chunked(status)
 
     Enum.reduce_while(body, conn, fn data, conn ->
-      case chunk(conn, data) do
+      case Traffic.chunk(conn, data) do
         {:ok, conn} -> {:cont, conn}
         {:error, _closed} -> {:halt, conn}
       end
@@ -1036,7 +1048,8 @@ defmodule Kitsunebi.HTTP.Router do
         "content-disposition",
         "attachment; filename*=UTF-8''" <> URI.encode(name <> ".torrent", &URI.char_unreserved?/1)
       )
-      |> send_resp(200, torrent)
+      |> Traffic.attach(claims["iss"])
+      |> Traffic.respond(200, torrent)
     else
       :bad_hash -> send_resp(conn, 404, "")
       :not_found -> error(conn, 404, "not_found")
@@ -1068,7 +1081,8 @@ defmodule Kitsunebi.HTTP.Router do
         "content-disposition",
         "attachment; filename*=UTF-8''" <> URI.encode(name <> ".torrent", &URI.char_unreserved?/1)
       )
-      |> send_resp(200, torrent)
+      |> Traffic.attach(claims["iss"])
+      |> Traffic.respond(200, torrent)
     else
       :bad_hash -> send_resp(conn, 404, "")
       :not_found -> error(conn, 404, "not_found")
@@ -1306,7 +1320,9 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   defp json(conn, status, body) do
-    conn |> put_resp_content_type("application/json") |> send_resp(status, Jason.encode!(body))
+    conn
+    |> put_resp_content_type("application/json")
+    |> Traffic.respond(status, Jason.encode!(body))
   end
 
   @exposed_headers "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit, kitsunebi-blob-size, kitsunebi-verified-range, retry-after"

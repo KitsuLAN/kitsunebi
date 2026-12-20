@@ -28,6 +28,7 @@ if System.get_env("KITSUNEBI_CORS_ORIGINS"),
   do: config(:kitsunebi, cors_origins: list.("KITSUNEBI_CORS_ORIGINS"))
 
 if port = System.get_env("KITSUNEBI_PORT"), do: config(:kitsunebi, port: String.to_integer(port))
+if dir = System.get_env("KITSUNEBI_TRAFFIC_DIR"), do: config(:kitsunebi, :traffic_dir, dir)
 if dir = System.get_env("KITSUNEBI_DATA_DIR"), do: config(:kitsunebi, data_dir: dir)
 
 case System.get_env("KITSUNEBI_SHARD_LAYOUT", "aligned") do

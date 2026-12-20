@@ -112,7 +112,7 @@ pub fn authorize(
     headers: &HeaderMap,
     query: &str,
     trusted: &[String],
-) -> Result<Access> {
+) -> Result<(Access, String)> {
     let mut token = None;
     for (name, value) in form_urlencoded::parse(query.as_bytes()) {
         match name.as_ref() {
@@ -122,7 +122,7 @@ pub fn authorize(
         }
     }
     let Some(ns) = ns else {
-        return Ok(Access::Public);
+        return Ok((Access::Public, String::new()));
     };
     if ns.is_empty() || ns.contains(['/', '\\', '\0']) {
         return Err(Invalid);
@@ -153,7 +153,7 @@ pub fn authorize(
     let digest = blake3::hash(format!("{issuer}\0{ns}").as_bytes());
     let id = i64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap());
     let res = &claims["resource"];
-    match claims["action"].as_str() {
+    let access = match claims["action"].as_str() {
         Some("cas:upload") if head && (res.is_null() || res == "") => Ok(Access::Probe(id)),
         Some("cas:download" | "cas:swarm") if res == "*" || res == &format!("blake3:{hex}") => {
             Ok(Access::Download(id))
@@ -166,7 +166,8 @@ pub fn authorize(
             Ok(Access::Snapshot(id, branch.to_owned()))
         }
         _ => Err(Forbidden),
-    }
+    }?;
+    Ok((access, issuer.to_owned()))
 }
 
 #[cfg(test)]
