@@ -1,0 +1,32 @@
+services:
+  archive:
+    image: kitsunebi-archive:local
+    build:
+      context: ..
+      dockerfile: archive/Dockerfile
+      args:
+        KITSUNEBI_IMAGE: ${KITSUNEBI_IMAGE:-kitsunebi:latest}
+    restart: unless-stopped
+    stop_grace_period: 2m
+    environment:
+      RESTIC_REPOSITORY: /repo
+      RESTIC_PASSWORD_FILE: /run/secrets/restic_password
+      KITSUNEBI_ARCHIVE_TARGETS_FILE: /targets.json
+    secrets:
+      - restic_password
+    volumes:
+      - node:/data
+      - state:/state
+      - ${ARCHIVE_REPO_DIR:?Set ARCHIVE_REPO_DIR}:/repo
+      - ${ARCHIVE_TARGETS_FILE:?Set ARCHIVE_TARGETS_FILE}:/targets.json:ro
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+secrets:
+  restic_password:
+    file: ${ARCHIVE_PASSWORD_FILE:?Set ARCHIVE_PASSWORD_FILE}
+volumes:
+  node:
+    external: true
+    name: ${KITSUNEBI_DATA_VOLUME:?Set KITSUNEBI_DATA_VOLUME}
+  state:
