@@ -402,8 +402,21 @@ defmodule Kitsunebi.S3StoreTest do
           do: refute(File.exists?(Shards.path(String.to_integer(id))))
 
       # Куски, записанные на диск, выровнены по 4 КиБ: промежутки не рвут серию — один запрос.
+      # Начало файла может попасть в хвост шарда предыдущего теста.
+      # Берём несколько последовательных чанков внутри одного шарда.
+      [[first, stop]] =
+        Index.query(
+          """
+          SELECT min(m.start), max(m.start+c.size) FROM object_chunks m
+          JOIN chunks c ON c.hash=m.chunk
+          WHERE m.ns=?1 AND m.object=?2 GROUP BY c.shard
+          HAVING count(*)>=2 ORDER BY sum(c.size) DESC LIMIT 1
+          """,
+          [ns, {:blob, hash}]
+        )
+
       gets = FakeS3.count("GET")
-      assert read(ns, hash, 0, 199_999) == binary_part(data, 0, 200_000)
+      assert read(ns, hash, first, stop - 1) == binary_part(data, first, stop - first)
       assert FakeS3.count("GET") - gets == 1
       assert read(ns, hash, 0, 1_499_999) == data
     end)

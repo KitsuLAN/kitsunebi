@@ -78,6 +78,27 @@ defmodule Kitsunebi.IndexMigrationTest do
     assert [[0]] == query(path, "SELECT wr FROM pragma_table_list WHERE name='objects'")
   end
 
+  test "schema 14 before snapshots preserves existing chunks and trees", %{path: path} do
+    query(path, "DROP TABLE snapshot_objects")
+
+    for _ <- 1..2 do
+      start(path)
+      assert [[15]] == query(path, "PRAGMA user_version")
+      assert [[127]] == query(path, "SELECT start FROM object_chunks")
+      assert [[0]] == query(path, "SELECT size FROM outboards")
+      assert [[0]] == query(path, "SELECT count(*) FROM snapshot_objects")
+      assert [[0]] == query(path, "SELECT count(*) FROM snapshot_revisions")
+    end
+  end
+
+  test "missing snapshot references with a revisions table still fail closed", %{path: path} do
+    query(path, "DROP TABLE snapshot_objects")
+    query(path, "CREATE TABLE snapshot_revisions(ns INTEGER)")
+    assert_raise RuntimeError, ~r/14/, fn -> start(path) end
+    assert [[14]] == query(path, "PRAGMA user_version")
+    assert [] == query(path, "SELECT name FROM sqlite_schema WHERE name='snapshot_objects'")
+  end
+
   test "future schema stays intact", %{path: path} do
     query(path, "PRAGMA user_version=16")
     assert_raise RuntimeError, ~r/16/, fn -> start(path) end
