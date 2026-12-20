@@ -775,7 +775,7 @@ defmodule Kitsunebi.SnapshotsTest do
     report = preview(c, policy)
 
     Index.query(
-      "CREATE TEMP TRIGGER fail_union BEFORE INSERT ON snapshot_objects BEGIN SELECT RAISE(ABORT,'test'); END"
+      "CREATE TEMP TRIGGER fail_union BEFORE DELETE ON snapshot_objects BEGIN SELECT RAISE(ABORT,'test'); END"
     )
 
     try do
@@ -888,5 +888,99 @@ defmodule Kitsunebi.SnapshotsTest do
 
     assert %{"removed" => 1, "replay" => false} = json(prune(c, report, receipt, policy))
     assert call(c, "/snapshots/main/1", read(c)).status == 404
+  end
+
+  @tag :tmp_dir
+  test "sparse pruning leaves retained rows untouched and reserves only removed operations", c do
+    {removed, _, _} = package(c, "removed")
+    {kept, _, _} = package(c, "kept")
+
+    for {h, i} <- Enum.with_index([removed, kept, removed, kept], 1) do
+      assert post(c, "main", h, i - 1, "publish-#{i}").status == 201
+    end
+
+    policy = %{"keep_last" => 1, "protected" => [2]}
+    report = preview(c, policy)
+    assert report["candidates"] == [3, 1]
+    receipt = backup(c, c.tmp_dir)
+
+    Index.query(
+      "CREATE TEMP TRIGGER no_reinsert BEFORE INSERT ON snapshot_objects BEGIN SELECT RAISE(ABORT,'unexpected insert'); END"
+    )
+
+    Index.query(
+      "CREATE TEMP TRIGGER keep_root BEFORE DELETE ON snapshot_objects WHEN OLD.hash=x'#{kept}' BEGIN SELECT RAISE(ABORT,'retained root'); END"
+    )
+
+    try do
+      assert %{"removed" => 2} = json(prune(c, report, receipt, policy))
+      assert post(c, "main", kept, 1, "publish-2").status == 200
+      assert post(c, "main", removed, 2, "publish-3").status == 410
+      assert call(c, "/blob/" <> kept, read(c)).status == 200
+      assert call(c, "/blob/" <> removed, read(c)).status == 403
+      # Gaps from the first prune, and no change at all to the object union.
+      second = %{"keep_last" => 1}
+      plan = preview(c, second)
+      assert plan["detached_objects"] == 0
+      copy = backup(c, Path.join(c.tmp_dir, "second"))
+      assert %{"removed" => 1} = json(prune(c, plan, copy, second))
+    after
+      Index.query("DROP TRIGGER no_reinsert")
+      Index.query("DROP TRIGGER keep_root")
+    end
+  end
+
+  @tag :tmp_dir
+  test "a reference acquired while prune waits for the writer invalidates the plan", c do
+    ns = Index.ns_key(c.issuer, c.ns)
+    {root, _, data} = package(c, "racing file")
+    assert post(c, "main", root, 0, "old").status == 201
+    assert post(c, "main", manifest(c), 1, "new").status == 201
+    policy = %{"keep_last" => 1}
+    plan = preview(c, policy)
+    receipt = backup(c, c.tmp_dir)
+    approval = {plan["plan"], receipt, plan["as_of"], plan["as_of"] + 60}
+
+    task =
+      Task.async(fn ->
+        receive do
+          :start ->
+            Kitsunebi.SnapshotPreview.calculate(
+              ns,
+              "main",
+              policy,
+              :publisher,
+              plan["as_of"],
+              approval
+            )
+        end
+      end)
+
+    # Читатели уже прошли подготовку, когда запрос транзакции попал в очередь Index.
+    assert :ok ==
+             Index.transaction(fn q ->
+               send(task.pid, :start)
+
+               if queued?(task.pid, 400),
+                 do: Store.ref_in(q, ns, Base.decode16!(data, case: :lower)),
+                 else: :timeout
+             end)
+
+    assert Task.await(task) == {:error, :history_changed}
+    assert call(c, "/snapshots/main/1", read(c)).status == 200
+    assert preview(c, policy)["blocked_objects"] == 1
+  end
+
+  defp queued?(_, 0), do: false
+
+  defp queued?(pid, attempts) do
+    {:messages, messages} = Process.info(self(), :messages)
+
+    if Enum.any?(messages, &match?({:"$gen_call", {^pid, _}, {:transaction, _, _}}, &1)) do
+      true
+    else
+      Process.sleep(5)
+      queued?(pid, attempts - 1)
+    end
   end
 end

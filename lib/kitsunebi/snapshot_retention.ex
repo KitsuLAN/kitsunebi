@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 defmodule Kitsunebi.SnapshotRetention do
   @moduledoc "Постоянные закрепления и ручное применение проверенного плана."
-  alias Kitsunebi.{Index, NodeKey, SnapshotObjects, SnapshotPreview}
+  alias Kitsunebi.{Index, NodeKey, SnapshotPreview}
   @ttl 900
 
   def pin(ns, branch, claims, %{"revision" => n, "pinned" => flag} = body)
@@ -91,39 +91,27 @@ defmodule Kitsunebi.SnapshotRetention do
     now < exp and now >= at and now - at <= @ttl
   end
 
-  # Тяжёлый обход манифестов уже завершён. Повторная проверка индекса
-  # и замена объединения ветви выполняются под одной блокировкой записи.
-  def commit(ns, branch, history, objects, {id, backup, at, exp}, prepare) do
-    held = SnapshotObjects.plan(objects)
-
+  # prepare проверяет всю историю и объединение в этой же транзакции.
+  # Для каждого оставленного адреса уже сверены размер и on_node.
+  def commit(ns, branch, history, {id, backup, at, exp}, prepare, checks) do
     verified = NodeKey.snapshot_verified?(ns, branch, history, backup)
 
     Index.transaction(
       fn q ->
-        with {:ok, report} <- prepare.(q),
+        with {:ok, report, detached} <- prepare.(q),
              true <- report.plan == id and fresh?(at, exp),
-             true <- verified || {:error, :backup_required},
-             true <- SnapshotObjects.present?(q, ns, held) do
-          Enum.each(Enum.chunk_every(report.candidates, 256), fn batch ->
-            args = [ns, branch | batch]
+             true <- verified || {:error, :backup_required} do
+          remove_revisions(q, ns, branch, report.candidates)
 
-            where =
-              " WHERE ns=? AND branch=? AND revision IN (" <>
-                Enum.map_join(batch, ",", fn _ -> "?" end) <> ")"
+          for group <- Enum.chunk_every(detached, 256) do
+            sql =
+              "DELETE FROM snapshot_objects WHERE ns=? AND branch=? AND hash IN (" <>
+                params(group) <> ")"
 
-            q.(
-              "INSERT INTO snapshot_removed SELECT ns,branch,operation FROM snapshot_revisions" <>
-                where,
-              args
-            )
+            q.(sql, [ns, branch | Enum.map(group, &{:blob, &1})])
+            check_changes(q, length(group))
+          end
 
-            q.("DELETE FROM snapshot_revisions" <> where, args)
-            [[n]] = q.("SELECT changes()", [])
-            if n != length(batch), do: raise("incomplete snapshot prune")
-          end)
-
-          q.("DELETE FROM snapshot_objects WHERE ns=?1 AND branch=?2", [ns, branch])
-          SnapshotObjects.hold(q, ns, branch, held)
           removed = length(report.candidates)
           q.("INSERT INTO snapshot_prunes VALUES (?1,?2,?3,?4)", [ns, branch, id, removed])
           {:ok, %{plan: id, removed: removed, replay: false}}
@@ -132,7 +120,45 @@ defmodule Kitsunebi.SnapshotRetention do
           error -> error
         end
       end,
-      SnapshotObjects.prepared(held)
+      checks
     )
+  end
+
+  defp remove_revisions(q, ns, branch, revs) do
+    # Для непрерывного диапазона достаточно двух запросов независимо от размера.
+    hi = hd(revs)
+    lo = List.last(revs)
+
+    if hi - lo + 1 == length(revs) do
+      remove_batch(q, "revision BETWEEN ? AND ?", [ns, branch, lo, hi], length(revs))
+    else
+      for group <- Enum.chunk_every(revs, 256) do
+        remove_batch(
+          q,
+          "revision IN (" <> params(group) <> ")",
+          [ns, branch | group],
+          length(group)
+        )
+      end
+    end
+  end
+
+  defp remove_batch(q, condition, args, n) do
+    where = " WHERE ns=? AND branch=? AND " <> condition
+
+    q.(
+      "INSERT INTO snapshot_removed SELECT ns,branch,operation FROM snapshot_revisions" <> where,
+      args
+    )
+
+    check_changes(q, n)
+    q.("DELETE FROM snapshot_revisions" <> where, args)
+    check_changes(q, n)
+  end
+
+  defp params(group), do: Enum.map_join(group, ",", fn _ -> "?" end)
+
+  defp check_changes(q, n) do
+    [[^n]] = q.("SELECT changes()", [])
   end
 end

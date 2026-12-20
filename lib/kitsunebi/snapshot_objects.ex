@@ -36,6 +36,9 @@ defmodule Kitsunebi.SnapshotObjects do
   def prepared(%{full: nil}), do: []
   def prepared(%{full: {check, insert}}), do: [check, insert]
 
+  def checks(%{full: nil}), do: []
+  def checks(%{full: {check, _}}), do: [check]
+
   defp statements(plan, group) when length(group) == @batch, do: plan.full
   defp statements(plan, _), do: plan.last
 
