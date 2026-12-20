@@ -20,6 +20,7 @@ if List.last(System.argv()) in ["aligned", "packed"] do
 end
 
 Mix.Task.run("app.start")
+Kitsunebi.MetadataProbe.install()
 
 defmodule SnapshotBench do
   alias Kitsunebi.{Native, Passport}

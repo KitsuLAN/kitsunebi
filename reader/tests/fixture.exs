@@ -27,6 +27,7 @@ if s3 do
 end
 
 Mix.Task.run("app.start")
+Kitsunebi.MetadataProbe.install()
 
 alias Kitsunebi.{Index, Passport, Store, Snapshots}
 ns = "fixture:project"
