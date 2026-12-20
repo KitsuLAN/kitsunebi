@@ -171,6 +171,28 @@ defmodule Kitsunebi.Passport do
 
   def verify_node(_token, _action, _now), do: {:error, :invalid}
 
+  @doc "Паспорт администратора для plan/apply одной ветви и версии политики."
+  def verify_retention(token, issuer, ns, branch) do
+    admins = role_issuers(:admin_issuers, :admin_issuers_file)
+    now = System.system_time(:second)
+
+    with {:ok, claims} <- signed(token, "JWT", admins),
+         :ok <- check_time(claims, now),
+         true <- claims["exp"] > now,
+         %{
+           "action" => "node:retention",
+           "publisher" => ^issuer,
+           "namespace" => ^ns,
+           "branch" => ^branch,
+           "etag" => tag
+         }
+         when is_binary(tag) and tag != "" <- claims do
+      {:ok, claims}
+    else
+      _ -> {:error, :forbidden}
+    end
+  end
+
   # На редких запросах панели читаем списки заново, чтобы отзыв действовал
   # даже при двух заменах файла в одну секунду.
   def administrator?(issuer), do: issuer in role_issuers(:admin_issuers, :admin_issuers_file)

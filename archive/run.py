@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """One verified online backup. The timer or container supervisor supplies the schedule."""
 import argparse
+import base64
+import http.client
+from urllib.parse import quote, urlsplit
 import contextlib
 import fcntl
 import json
@@ -33,6 +36,11 @@ def save(path, data):
         out.flush()
         os.fsync(out.fileno())
     os.replace(out.name, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 @contextlib.contextmanager
@@ -116,6 +124,93 @@ def stage(work, source, traffic, timeout):
         marker.unlink(missing_ok=True)
 
 
+def post(origin, path, token, body, timeout):
+    # No redirects or environment proxies. Never forward a bearer to another origin.
+    cls = http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
+    with contextlib.closing(cls(origin.hostname, origin.port, timeout=timeout)) as conn:
+        conn.request("POST", path, json.dumps(body).encode(), {
+            "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        data = response.read(16385)
+        require(len(data) <= 16384)
+        return response.status, json.loads(data)
+
+
+def retention_request(origin, target, token, receipt, timeout, record):
+    if not receipt:
+        return {"status": "no_run"}
+    run = receipt["run"]
+    # Reject accidentally supplied broad credentials before sending. The node
+    # verifies the signature, admin role, scope and live policy independently.
+    _, payload, _ = token.split(".")
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=="))
+    require(claims["action"] == "node:retention" and claims["publisher"] == target["issuer"]
+            and claims["namespace"] == target["namespace"] and claims["branch"] == target["branch"]
+            and claims["etag"] == receipt["etag"] and claims["exp"] > now())
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{22}", run) and now() < receipt["expires_at"])
+    parts = [target["issuer"], target["namespace"], "branches", target["branch"], "runs", run]
+    require(all(p not in (".", "..") for p in parts))
+    base = "/v1/node/retention/" + "/".join(quote(p, safe=":") for p in parts)
+    code, plan = post(origin, base + "/plan", token, receipt, timeout)
+    if code == 409 and plan.get("error") in ("no_changes", "review_required"):
+        return {"status": plan["error"], "run": run}
+    require(code == 200 and plan["run"] == run and plan["status"] == "reported"
+            and re.fullmatch("apply-[0-9a-f]{64}", plan["plan"])
+            and plan["expires_at"] == receipt["expires_at"]
+            and receipt["checked_at"] <= plan["as_of"] < plan["expires_at"]
+            and 0 < plan["candidates"] < plan["revisions"])
+    body = {"plan": plan["plan"], "as_of": plan["as_of"], "receipt": receipt}
+    record({"status": "pending", "run": run, "body": body})
+    for attempt in range(2):
+        require(now() < receipt["expires_at"])
+        try:
+            code, result = post(origin, base + "/apply", token, body, timeout)
+            break
+        except (OSError, http.client.HTTPException):
+            # A commit may already have succeeded. Replay only this exact body.
+            if attempt:
+                raise
+    if code in (400, 401, 403, 409, 413, 507) and not attempt:
+        return {"status": "rejected", "run": run, "code": code}
+    require(code == 200 and result["run"] == run and result["removed"] == plan["candidates"]
+            and isinstance(result["replay"], bool))
+    return {"status": "applied", "run": run, "removed": result["removed"], "replay": result["replay"]}
+
+
+def apply_retention(path, state, targets, receipts, archive, timeout):
+    config = json.loads(Path(path).read_text())
+    require(set(config) == {"origin", "passports"})
+    origin = urlsplit(config["origin"])
+    require(origin.hostname and origin.username is None and not origin.query and not origin.fragment
+            and origin.path in ("", "/") and (origin.scheme == "https" or
+            (origin.scheme == "http" and origin.hostname in ("127.0.0.1", "::1"))))
+    tokens = config["passports"]
+    require(isinstance(tokens, dict) and tokens and tokens.keys() <= targets.keys())
+    journal = state / "retention.json"
+    outcomes = {}
+    if journal.exists():
+        previous = json.loads(journal.read_text())
+        # Preserve evidence across restarts if the commit result is unknown.
+        require(all(r["status"] != "pending" for r in previous["targets"].values()))
+
+    def persist():
+        save(journal, {"archive": archive, "targets": outcomes, "updated": now()})
+
+    for name, token in tokens.items():
+        def record(entry):
+            outcomes[name] = entry
+            persist()
+
+        try:
+            record(retention_request(origin, targets[name], token, receipts[name], timeout, record))
+        except Exception:
+            if name not in outcomes:
+                record({"status": "failed"})
+            raise
+        require(outcomes[name]["status"] not in ("review_required", "rejected"))
+    return sum(r.get("removed", 0) for r in outcomes.values())
+
+
 def cycle():
     step = "config"
     started = now()
@@ -176,6 +271,11 @@ def cycle():
                                                        verified_at=now()))
                 status = {"status": "verified", "started": started, "finished": now(),
                           "targets": len(targets), "receipts": sum(bool(r) for r in result["receipts"].values())}
+                settings = os.environ.get("KITSUNEBI_ARCHIVE_APPLY_FILE")
+                if settings:
+                    step = "retention"
+                    status["removed"] = apply_retention(settings, state, targets, result["receipts"],
+                                                       archive, min(timeout, 180))
                 save(state / "status.json", status)
                 print(json.dumps(status), flush=True)
                 return 0

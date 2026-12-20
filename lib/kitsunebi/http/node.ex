@@ -24,10 +24,20 @@ defmodule Kitsunebi.HTTP.Node do
 
   post "/retention/:issuer/:ns/branches/:branch/runs/:id/:action"
        when action in ["trial", "plan", "apply"] do
-    with {:ok, claims} <- authorize(conn, "node:settings"),
+    check = fn ->
+      case authorize(conn, "node:settings") do
+        {:error, :forbidden} when action in ["plan", "apply"] ->
+          Passport.verify_retention(token(conn), issuer, ns, branch)
+
+        result ->
+          result
+      end
+    end
+
+    with {:ok, claims} <- check.(),
          true <- issuer in Passport.trusted_issuers() do
       authorized = fn ->
-        match?({:ok, ^claims}, authorize(conn, "node:settings")) and
+        match?({:ok, ^claims}, check.()) and
           issuer in Passport.trusted_issuers()
       end
 
@@ -39,7 +49,8 @@ defmodule Kitsunebi.HTTP.Node do
         id,
         action,
         {:admin, claims["iss"]},
-        authorized
+        authorized,
+        if(claims["action"] == "node:retention", do: {:policy, claims["etag"]})
       )
     else
       false -> deny(conn, :forbidden)
@@ -282,15 +293,14 @@ defmodule Kitsunebi.HTTP.Node do
     send_resp(conn, 404, "")
   end
 
-  defp authorize(conn, action) do
-    token =
-      List.first(get_req_header(conn, "kitsunebi-passport")) ||
-        case get_req_header(conn, "authorization") do
-          ["Bearer " <> token] -> token
-          _ -> nil
-        end
+  defp authorize(conn, action), do: Passport.verify_node(token(conn), action)
 
-    Passport.verify_node(token, action)
+  defp token(conn) do
+    List.first(get_req_header(conn, "kitsunebi-passport")) ||
+      case get_req_header(conn, "authorization") do
+        ["Bearer " <> token] -> token
+        _ -> nil
+      end
   end
 
   defp deny(conn, :expired), do: error(conn, 401, "passport_expired")

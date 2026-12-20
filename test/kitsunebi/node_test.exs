@@ -544,4 +544,38 @@ defmodule Kitsunebi.NodeTest do
     assert %{"mode" => "standard", "min_seeders" => nil} =
              body(set.(ctx, %{config | mode: "standard", min_seeders: nil}))
   end
+
+  test "archive passport binds the publisher, namespace, branch and policy", ctx do
+    fields = %{
+      "action" => "node:retention",
+      "publisher" => ctx.issuer,
+      "namespace" => ctx.ns,
+      "branch" => "main",
+      "etag" => "version"
+    }
+
+    token = ctx.sign.(fields, nil)
+    path = "/v1/node/retention/#{ctx.issuer}/#{ctx.ns}/branches/main"
+    run = path <> "/runs/" <> String.duplicate("x", 22)
+    assert {:ok, _} = Passport.verify_retention(token, ctx.issuer, ctx.ns, "main")
+
+    for args <- [
+          ["other", ctx.ns, "main"],
+          [ctx.issuer, "other", "main"],
+          [ctx.issuer, ctx.ns, "draft"]
+        ] do
+      assert {:error, :forbidden} = apply(Passport, :verify_retention, [token | args])
+    end
+
+    assert call(:get, "/v1/node/settings", token).status == 403
+    assert call(:get, path, token).status == 403
+    assert call(:post, run <> "/trial", token, "{}").status == 403
+
+    for {op, body} <- [{"plan", %{etag: "other"}}, {"apply", %{receipt: %{etag: "other"}}}] do
+      assert call(:post, run <> "/" <> op, token, Jason.encode!(body)).status == 403
+    end
+
+    Application.put_env(:kitsunebi, :admin_issuers, [])
+    assert {:error, :forbidden} = Passport.verify_retention(token, ctx.issuer, ctx.ns, "main")
+  end
 end

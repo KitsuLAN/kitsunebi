@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -121,28 +122,56 @@ exec docker run --rm --pull=never --network "$TRIAL_NETWORK" -v "$PWD:$PWD" -w "
                        capture_output=True, text=True, timeout=180)
 
     restic("init")
-    # Swapping the two credentials must fail before a receipt is issued.
-    bad = dict(job_env, KITSUNEBI_S3_ACCESS_KEY_ID=archives["id"],
-               KITSUNEBI_S3_SECRET_ACCESS_KEY=archives["secret"])
-    bad_repo = dict(job_env, AWS_ACCESS_KEY_ID=shards["id"],
-                    AWS_SECRET_ACCESS_KEY=shards["secret"])
-    for settings, failure in [(bad, "stage"), (bad_repo, "backup"), (job_env, None)]:
-        result = subprocess.run([sys.executable, "archive/run.py"], env=settings,
-                                capture_output=True, text=True, timeout=240)
-        print(result.stdout or result.stderr, flush=True)
-        assert result.returncode == int(bool(failure))
-        if failure:
-            assert json.loads(result.stderr)["step"] == failure
-            assert not (state/"verified.json").exists()
-            assert not (live/".archive-hold").exists()
-            with contextlib.closing(sqlite3.connect(live / "index.sqlite3")) as db:
-                assert db.execute("SELECT count(*) FROM snapshot_run_receipts").fetchone() == (0,)
-                assert db.execute("SELECT count(*) FROM snapshot_revisions").fetchone() == (4,)
-    report = json.loads((state/"verified.json").read_bytes())
-    proof = report["receipts"]["test"]
-    assert proof["run"] == job and proof["archive"] == report["archive"]
-    trial["receipt"] = proof
-    result = phase("clean")
+    # Keep the HTTP writer open while the external service takes the backup.
+    with subprocess.Popen(["mix", "run", "--no-compile", "--no-start",
+                           "examples/retention_node.exs", "serve", str(live)],
+                          text=True, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as server:
+        watchdog = threading.Timer(360, server.kill)
+        watchdog.start()
+        try:
+            server.stdin.write(json.dumps(trial)+"\n")
+            server.stdin.flush()
+            settings = next(line[6:] for line in server.stdout if line.startswith("READY "))
+            config = root / "apply.json"
+            config.write_text(settings)
+            verify_only = job_env.copy()
+            job_env["KITSUNEBI_ARCHIVE_APPLY_FILE"] = str(config)
+            # Swapping the two credentials must fail before a receipt is issued.
+            bad = dict(job_env, KITSUNEBI_S3_ACCESS_KEY_ID=archives["id"],
+                       KITSUNEBI_S3_SECRET_ACCESS_KEY=archives["secret"])
+            bad_repo = dict(job_env, AWS_ACCESS_KEY_ID=shards["id"],
+                            AWS_SECRET_ACCESS_KEY=shards["secret"])
+            for settings, failure in [(bad, "stage"), (bad_repo, "backup"), (verify_only, None), (job_env, None)]:
+                result = subprocess.run([sys.executable, "archive/run.py"], env=settings,
+                                        capture_output=True, text=True, timeout=240)
+                print(result.stdout or result.stderr, flush=True)
+                assert result.returncode == int(bool(failure))
+                if settings is verify_only:
+                    assert json.loads(result.stdout)["receipts"] == 1
+                    assert not (state/"retention.json").exists()
+                    with contextlib.closing(sqlite3.connect(live / "index.sqlite3")) as db:
+                        assert db.execute("SELECT count(*) FROM snapshot_revisions").fetchone() == (4,)
+                if failure:
+                    assert json.loads(result.stderr)["step"] == failure
+                    assert not (state/"verified.json").exists()
+                    assert not (live/".archive-hold").exists()
+                    with contextlib.closing(sqlite3.connect(live / "index.sqlite3")) as db:
+                        assert db.execute("SELECT count(*) FROM snapshot_run_receipts").fetchone() == (0,)
+                        assert db.execute("SELECT count(*) FROM snapshot_revisions").fetchone() == (4,)
+            report = json.loads((state/"verified.json").read_bytes())
+            proof = report["receipts"]["test"]
+            assert proof["run"] == job and proof["archive"] == report["archive"]
+            journal = json.loads((state/"retention.json").read_bytes())
+            assert journal["archive"] == report["archive"]
+            assert journal["targets"]["test"] == dict(status="applied", run=job, removed=1, replay=False)
+            stdout, _ = server.communicate("done\n", timeout=120)
+            assert server.returncode == 0
+            result = json.loads(next(line[5:] for line in stdout.splitlines() if line.startswith("K633 ")))
+        finally:
+            watchdog.cancel()
+            if server.poll() is None:
+                server.kill()
     assert phase("live") == result["after_gc"]
     restic("check", "--read-data")
     restic("restore", report["archive"], "--verify", "--target", str(cold))

@@ -51,7 +51,7 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
 
       result =
         cond do
-          resource != nil and resource != body["plan"] -> {:error, :passport_forbidden}
+          not allowed_resource?(resource, action, body) -> {:error, :passport_forbidden}
           action == "trial" -> Kitsunebi.SnapshotTrial.run(key, branch, id, body, authorized)
           action == "plan" -> SnapshotApply.plan(key, branch, id, body, authorized)
           action == "apply" -> SnapshotApply.execute(key, branch, id, body, actor, authorized)
@@ -63,6 +63,12 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
       _ -> error(conn, 400, :bad_request)
     end
   end
+
+  defp allowed_resource?(nil, _, _), do: true
+  defp allowed_resource?({:policy, tag}, "plan", body), do: body["etag"] == tag
+  defp allowed_resource?({:policy, tag}, "apply", %{"receipt" => %{"etag" => tag}}), do: true
+  defp allowed_resource?(plan, "apply", body) when is_binary(plan), do: plan == body["plan"]
+  defp allowed_resource?(_, _, _), do: false
 
   def handle(conn, issuer, ns, path, actor) do
     key = Index.ns_key(issuer, ns)
