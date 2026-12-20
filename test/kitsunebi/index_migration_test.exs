@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.IndexMigrationTest do
+  use ExUnit.Case, async: true
+  alias Exqlite.Sqlite3
+  alias Kitsunebi.Index
+  alias Kitsunebi.Index.Migration
+
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: dir} do
+    path = Path.join(dir, "index.sqlite3")
+    {:ok, db} = Sqlite3.open(path)
+
+    :ok =
+      Sqlite3.execute(db, """
+      CREATE TABLE object_chunks(ns INTEGER,object BLOB,idx INTEGER,chunk BLOB,start INTEGER,PRIMARY KEY(ns,object,idx));
+      CREATE INDEX object_chunks_by_start ON object_chunks(ns,object,start);
+      CREATE TABLE outboards(hash BLOB PRIMARY KEY,size INTEGER);
+      CREATE TABLE snapshot_objects(ns INTEGER,branch TEXT,hash BLOB,PRIMARY KEY(ns,branch,hash));
+      CREATE INDEX snapshot_objects_by_hash ON snapshot_objects(hash,ns);
+      INSERT INTO object_chunks VALUES(1,x'01',1,x'02',127);
+      INSERT INTO outboards VALUES(x'01',0);
+      INSERT INTO snapshot_objects VALUES(1,'main',x'01'),(1,'dev',x'01'),(2,'main',x'01');
+      PRAGMA user_version=14;
+      """)
+
+    :ok = Sqlite3.close(db)
+    %{path: path}
+  end
+
+  defp query(path, sql) do
+    {:ok, db} = Sqlite3.open(path)
+
+    try do
+      {:ok, stmt} = Sqlite3.prepare(db, sql)
+
+      try do
+        {:ok, rows} = Sqlite3.fetch_all(db, stmt)
+        rows
+      after
+        Sqlite3.release(db, stmt)
+      end
+    after
+      Sqlite3.close(db)
+    end
+  end
+
+  defp start(path) do
+    {:ok, db} = Index.init(path: path)
+    :ok = Sqlite3.close(db)
+  end
+
+  test "migration is atomic and retryable after each table", %{path: path} do
+    for table <- ~w(object_chunks outboards snapshot_objects) do
+      Process.put({Migration, :rebuilt}, fn name -> if name == table, do: raise("stop") end)
+      assert_raise RuntimeError, "stop", fn -> start(path) end
+      assert [[14]] == query(path, "PRAGMA user_version")
+      assert [[0]] == query(path, "SELECT sum(wr) FROM pragma_table_list")
+      assert [["ok"]] == query(path, "PRAGMA integrity_check")
+    end
+
+    Process.delete({Migration, :rebuilt})
+    start(path)
+    Process.put({Migration, :rebuilt}, fn _ -> flunk("unexpected rebuild") end)
+    start(path)
+    assert [[15]] == query(path, "PRAGMA user_version")
+    assert [[3]] == query(path, "SELECT sum(wr) FROM pragma_table_list")
+    assert [[127]] == query(path, "SELECT start FROM object_chunks")
+    assert [[0]] == query(path, "SELECT size FROM outboards")
+    assert [[3]] == query(path, "SELECT count(*) FROM snapshot_objects")
+
+    assert [] ==
+             query(path, "SELECT name FROM sqlite_schema WHERE name='snapshot_objects_by_hash'")
+
+    assert [[0]] == query(path, "SELECT wr FROM pragma_table_list WHERE name='objects'")
+  end
+
+  test "future schema stays intact", %{path: path} do
+    query(path, "PRAGMA user_version=16")
+    assert_raise RuntimeError, ~r/16/, fn -> start(path) end
+    assert [[16]] == query(path, "PRAGMA user_version")
+    assert [[0]] == query(path, "SELECT sum(wr) FROM pragma_table_list")
+  end
+
+  test "missing table cannot silently erase holds", %{path: path} do
+    query(path, "DROP TABLE outboards")
+    assert_raise RuntimeError, ~r/outboards/, fn -> start(path) end
+    assert [[14]] == query(path, "PRAGMA user_version")
+  end
+
+  test "unknown columns are never silently dropped", %{path: path} do
+    query(path, "ALTER TABLE snapshot_objects ADD COLUMN custom INTEGER DEFAULT 42")
+    assert_raise RuntimeError, ~r/snapshot_objects/, fn -> start(path) end
+    assert [[42]] == query(path, "SELECT DISTINCT custom FROM snapshot_objects")
+    assert [[14]] == query(path, "PRAGMA user_version")
+  end
+end
