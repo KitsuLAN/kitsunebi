@@ -205,10 +205,15 @@ defmodule Kitsunebi.Release do
   # Тот же указатель ещё раз — не ошибка: издатель повторяет отправку после обрыва.
   defp store(ns, pointer, token, on_accept) do
     Index.transaction(fn query ->
-      case query.("SELECT seq, token FROM releases WHERE ns = ?1 AND name = ?2", [
-             ns,
-             pointer.name
-           ]) do
+      case query.(
+             """
+             SELECT seq,token FROM releases WHERE ns=?1 AND name=?2
+             UNION ALL
+             SELECT seq,token FROM replica_floors WHERE ns=?1 AND name=?2 AND token<>?3
+             ORDER BY seq DESC LIMIT 1
+             """,
+             [ns, pointer.name, token]
+           ) do
         [[_seq, ^token]] ->
           :ok = on_accept.(query)
           {:ok, pointer.seq}

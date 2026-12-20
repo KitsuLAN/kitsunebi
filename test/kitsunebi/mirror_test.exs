@@ -12,6 +12,15 @@ defmodule Kitsunebi.FakeOrigin do
   defp json(conn, body),
     do: conn |> put_resp_content_type("application/json") |> send_resp(200, Jason.encode!(body))
 
+  get "/files/v1/public/replicas/:issuer" do
+    json(conn, %{
+      node: "http://127.0.0.1:#{conn.port}/files",
+      group: Kitsunebi.ReleaseGroup.fingerprint(issuer),
+      ready: state().pointers,
+      declined: []
+    })
+  end
+
   get "/files/v1/public/namespaces" do
     s = state()
     json(conn, %{namespaces: [%{issuer: s.issuer, name: s.ns}]})
@@ -319,5 +328,69 @@ defmodule Kitsunebi.MirrorTest do
     Mirror.sync_all()
     assert public(file).status == 404
     assert call(:get, release_path(ctx)).status == 404
+  end
+
+  defp group(ctx) do
+    [{_, base}] = Kitsunebi.Follow.followed()
+    me = "http://127.0.0.1:12345"
+    rule = %{"copies" => 2, "origin" => base, "mirrors" => [me]}
+
+    for {k, v} <- [public_url: me, release_groups: %{ctx.issuer => rule}] do
+      old = Application.fetch_env(:kitsunebi, k)
+      Application.put_env(:kitsunebi, k, v)
+
+      on_exit(fn ->
+        if old == :error,
+          do: Application.delete_env(:kitsunebi, k),
+          else: Application.put_env(:kitsunebi, k, elem(old, 1))
+      end)
+    end
+
+    rule
+  end
+
+  test "release groups require an explicit local URL and distinct configured addresses", ctx do
+    alias Kitsunebi.ReleaseGroup
+    rule = group(ctx)
+    assert :ok = ReleaseGroup.validate!(%{ctx.issuer => rule}, rule["origin"])
+
+    for bad <- [
+          Map.put(rule, "copies", 0),
+          Map.put(rule, "copies", 3),
+          Map.put(rule, "mirrors", [rule["origin"]]),
+          Map.put(rule, "mirrors", ["https://a.example/path?secret=1"]),
+          Map.put(rule, "mirrors", ["https://user:pass@a.example"])
+        ] do
+      assert_raise ArgumentError, fn ->
+        ReleaseGroup.validate!(%{ctx.issuer => bad}, rule["origin"])
+      end
+    end
+  end
+
+  test "partial transfers and invalid signatures never announce a complete release", ctx do
+    group(ctx)
+    bytes = unique("new content")
+    token = publish(ctx, 1, [{"demo", bytes}])
+
+    Agent.update(:fake_origin, fn s ->
+      %{s | pointers: [token <> "invalid"], blobs: Map.delete(s.blobs, hex(bytes))}
+    end)
+
+    Mirror.sync_all()
+    path = "/v1/public/replicas/" <> ctx.issuer
+    assert Jason.decode!(call(:get, path).resp_body)["ready"] == []
+    assert Release.find(ctx.ns, "Сборка") == []
+    Agent.update(:fake_origin, &%{&1 | pointers: [token]})
+    Mirror.sync_all()
+    assert Jason.decode!(call(:get, path).resp_body)["ready"] == []
+    assert Release.find(ctx.ns, "Сборка") == []
+    Agent.update(:fake_origin, &%{&1 | blobs: Map.put(&1.blobs, hex(bytes), bytes)})
+    Mirror.sync_all()
+    assert Jason.decode!(call(:get, path).resp_body)["ready"] == [token]
+    assert public(bytes).resp_body == bytes
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+    Kitsunebi.Store.set_public(ns, ctx.issuer, ctx.ns, false)
+    assert Jason.decode!(call(:get, path).resp_body)["ready"] == []
+    assert call(:get, path <> "missing").status == 404
   end
 end

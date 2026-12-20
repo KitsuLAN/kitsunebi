@@ -126,6 +126,14 @@ defmodule Kitsunebi.HTTP.Node do
 
   defp bandwidth_target(_), do: nil
 
+  get "/replicas" do
+    with {:ok, _} <- authorize(conn, "node:stats") do
+      json(conn, 200, %{groups: Kitsunebi.ReleaseGroup.report()})
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
   get "/replication" do
     with {:ok, claims} <- authorize(conn, "node:usage") do
       replication(conn, claims["iss"])

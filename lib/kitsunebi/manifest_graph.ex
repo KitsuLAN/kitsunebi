@@ -6,30 +6,48 @@ defmodule Kitsunebi.ManifestGraph do
   @budget 64 * 1024 * 1024
 
   def resolve(ns, root, fetch \\ fn _, _ -> :ok end) do
-    visit(ns, fetch, [root], MapSet.new(), %{}, @budget)
+    load = fn hash, limit ->
+      with :ok <- fetch.(hash, limit),
+           {:ok, %{size: size, on_node: true}} when size > 0 and size <= limit <-
+             Store.stat(ns, hash) do
+        read(ns, hash, size)
+      end
+    end
+
+    with {:ok, objects, _} <- visit(load, [root], %{}, %{}, @budget, false), do: {:ok, objects}
   end
 
-  defp visit(_, _, [], _, objects, _), do: {:ok, objects}
+  # Сначала проверяем граф в памяти. Слишком большой релиз не расходует
+  # квоту зеркала даже на корневой манифест.
+  def plan(root, load), do: visit(load, [root], %{}, %{}, @budget, true)
 
-  defp visit(ns, fetch, [hash | rest], seen, objects, budget) do
+  defp visit(_, [], seen, objects, _, _), do: {:ok, objects, seen}
+
+  defp visit(load, [hash | rest], seen, objects, budget, keep) do
     cond do
-      MapSet.member?(seen, hash) ->
-        visit(ns, fetch, rest, seen, objects, budget)
+      Map.has_key?(seen, hash) ->
+        visit(load, rest, seen, objects, budget, keep)
 
-      MapSet.size(seen) >= 257 or budget <= 0 ->
+      map_size(seen) >= 257 or budget <= 0 ->
         {:error, :manifest_limit}
 
       true ->
         limit = min(@max_manifest, budget)
 
-        with :ok <- fetch.(hash, limit),
-             {:ok, %{size: size, on_node: true}} when size > 0 and size <= limit <-
-               Store.stat(ns, hash),
-             {:ok, body} <- read(ns, hash, size),
+        with {:ok, body} when is_binary(body) and byte_size(body) in 1..limit//1 <-
+               load.(hash, limit),
+             size = byte_size(body),
              {:ok, files, children} <- Native.manifest_graph(hash, body),
              {:ok, all} <- merge([{hash, size} | files], objects),
-             true <- map_size(all) - MapSet.size(seen) - 1 <= 200_000 do
-          visit(ns, fetch, children ++ rest, MapSet.put(seen, hash), all, budget - size)
+             true <- map_size(all) - map_size(seen) - 1 <= 200_000 do
+          visit(
+            load,
+            children ++ rest,
+            Map.put(seen, hash, if(keep, do: body)),
+            all,
+            budget - size,
+            keep
+          )
         else
           {:error, _} = error -> error
           :not_found -> {:error, :missing_object}

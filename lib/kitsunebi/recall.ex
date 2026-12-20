@@ -122,7 +122,10 @@ defmodule Kitsunebi.Recall do
       if state.ticks == 0, do: Process.send_after(self(), :tick, @tick_ms)
       {:noreply, %{state | ticks: 1}}
     else
-      _ -> {:noreply, state}
+      _ ->
+        # Курсор уже указывает за этот хеш. Отказ пира не задерживает всю очередь.
+        unless replenishing?(), do: GenServer.cast(Replenish, :next)
+        {:noreply, state}
     end
   end
 
