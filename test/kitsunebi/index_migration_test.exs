@@ -72,6 +72,7 @@ defmodule Kitsunebi.IndexMigrationTest do
              ["snapshot_objects"],
              ["snapshot_pin_versions"],
              ["snapshot_pins"],
+             ["snapshot_policies"],
              ["snapshot_prunes"],
              ["snapshot_removed"]
            ] ==
@@ -85,6 +86,31 @@ defmodule Kitsunebi.IndexMigrationTest do
              query(path, "SELECT name FROM sqlite_schema WHERE name='snapshot_objects_by_hash'")
 
     assert [[0]] == query(path, "SELECT wr FROM pragma_table_list WHERE name='objects'")
+  end
+
+  test "existing schema 15 adds empty retention settings and preserves them on restart", %{
+    path: path
+  } do
+    start(path)
+    query(path, "DROP TABLE snapshot_policies")
+    start(path)
+    assert [[0]] == query(path, "SELECT count(*) FROM snapshot_policies")
+
+    query(
+      path,
+      ~s|INSERT INTO snapshot_policies VALUES (1,'main',2,'{"mode":"off"}',1,'admin',123)|
+    )
+
+    start(path)
+
+    assert [[2, 1]] ==
+             query(
+               path,
+               "SELECT version,paused FROM snapshot_policies WHERE ns=1 AND branch='main'"
+             )
+
+    assert [[15]] == query(path, "PRAGMA user_version")
+    assert [[3]] == query(path, "SELECT count(*) FROM snapshot_objects")
   end
 
   test "schema 14 before snapshots preserves existing chunks and trees", %{path: path} do
