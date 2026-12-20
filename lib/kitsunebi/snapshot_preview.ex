@@ -4,23 +4,54 @@ defmodule Kitsunebi.SnapshotPreview do
   Расчёт без записи. Из объединения объектов ветви вычитаем достижимые
   от оставленных корней. Чужие ссылки на чанки видит только расчёт узла.
   """
-  alias Kitsunebi.{Index, ManifestGraph, Native, ReadPool, Shards, SnapshotPolicy}
+  alias Kitsunebi.{
+    Index,
+    ManifestGraph,
+    Native,
+    ReadPool,
+    Shards,
+    SnapshotPolicy,
+    SnapshotRetention
+  }
+
   @max_manifest_bytes 512 * 1024 * 1024
   @max_revisions 50_000
   @max_objects 1_000_000
   @max_chunks 2_000_000
   @history """
-  SELECT revision,created_at,manifest FROM snapshot_revisions
+  SELECT revision,created_at,manifest,author,operation,restored_from FROM snapshot_revisions
   WHERE ns=?1 AND branch=?2 ORDER BY revision DESC LIMIT #{@max_revisions + 1}
   """
 
+  def history_sql, do: @history
+
+  defp state(q, ns, branch) do
+    rows = q.(@history, [ns, branch])
+
+    pins =
+      q.("SELECT revision FROM snapshot_pins WHERE ns=?1 AND branch=?2 ORDER BY revision", [
+        ns,
+        branch
+      ])
+      |> List.flatten()
+
+    generation =
+      q.("SELECT version FROM snapshot_pin_versions WHERE ns=?1 AND branch=?2", [ns, branch])
+
+    {rows, pins, generation}
+  end
+
   def run(ns, branch, policy, scope, now \\ System.system_time(:second))
       when scope in [:publisher, :admin] do
+    calculate(ns, branch, policy, scope, now, nil)
+  end
+
+  def calculate(ns, branch, policy, scope, now, approval) do
     lock = {__MODULE__, self()}
 
     if :global.set_lock(lock, [node()], 0) do
       try do
-        preview(ns, branch, policy, scope, now)
+        preview(ns, branch, policy, scope, now, approval)
       rescue
         _ -> {:error, :storage_error}
       after
@@ -31,22 +62,34 @@ defmodule Kitsunebi.SnapshotPreview do
     end
   end
 
-  defp preview(ns, branch, policy, scope, now) do
-    {rows, held} =
+  defp preview(ns, branch, policy, scope, now, approval) do
+    {{history, pins, _} = initial, held} =
       Index.readonly_snapshot(fn q ->
-        rows = q.(@history, [ns, branch])
+        initial = state(q, ns, branch)
 
         [[held]] =
           q.("SELECT count(*) FROM snapshot_objects WHERE ns=?1 AND branch=?2", [ns, branch])
 
-        {rows, held}
+        {initial, held}
       end)
+
+    rows = Enum.map(history, &Enum.take(&1, 3))
 
     with :ok <- limit(rows, @max_revisions),
          {:ok, items} <- SnapshotPolicy.plan(rows, policy, now) do
+      pinned = MapSet.new(pins)
+
+      items =
+        Enum.map(items, fn item ->
+          if MapSet.member?(pinned, item.revision),
+            do: %{item | reasons: ["pinned" | item.reasons]},
+            else: item
+        end)
+
       {drop, keep} = Enum.split_with(items, &(&1.reasons == []))
 
       report = %{
+        pinned: pins,
         branch: branch,
         as_of: now,
         head: List.first(rows, [0]) |> hd(),
@@ -55,7 +98,9 @@ defmodule Kitsunebi.SnapshotPreview do
       }
 
       if drop == [] do
-        {:ok, finish(report, %{empty() | retained_objects: held}, scope)}
+        if approval,
+          do: {:error, :history_changed},
+          else: {:ok, finish(report, %{empty() | retained_objects: held}, scope)}
       else
         roots =
           for {item, [_, _, root]} <- Enum.zip(items, rows),
@@ -66,13 +111,20 @@ defmodule Kitsunebi.SnapshotPreview do
         # Чтение S3 и разбор графов проходят вне транзакции подсчёта.
         with :ok <- limit(held, @max_objects),
              {:ok, objects} <- resolve(ns, roots) do
-          Index.readonly_snapshot(fn q ->
-            if q.(@history, [ns, branch]) == rows do
-              count(q, ns, branch, objects, now, scope, report)
-            else
-              {:error, :history_changed}
+          prepare = fn q ->
+            with true <- state(q, ns, branch) == initial || {:error, :history_changed},
+                 {:ok, result} <- count(q, ns, branch, objects, now, scope, report) do
+              logical = Map.drop(result, [:unique_chunks, :unique_chunk_bytes])
+              plan = SnapshotRetention.plan_id(ns, initial, policy, logical)
+              {:ok, Map.put(result, :plan, plan)}
             end
-          end)
+          end
+
+          if approval do
+            SnapshotRetention.commit(ns, branch, history, objects, approval, prepare)
+          else
+            Index.readonly_snapshot(prepare)
+          end
         end
       end
     end

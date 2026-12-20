@@ -128,6 +128,26 @@ defmodule Kitsunebi.Index do
       updated_at INTEGER NOT NULL)
     """,
     """
+    CREATE TABLE IF NOT EXISTS snapshot_pins (
+      ns INTEGER NOT NULL, branch TEXT NOT NULL, revision INTEGER NOT NULL,
+      PRIMARY KEY(ns,branch,revision)) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS snapshot_pin_versions (
+      ns INTEGER NOT NULL, branch TEXT NOT NULL, version INTEGER NOT NULL,
+      PRIMARY KEY(ns,branch)) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS snapshot_removed (
+      ns INTEGER NOT NULL, branch TEXT NOT NULL, operation TEXT NOT NULL,
+      PRIMARY KEY(ns,branch,operation)) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS snapshot_prunes (
+      ns INTEGER NOT NULL, branch TEXT NOT NULL, plan TEXT NOT NULL, removed INTEGER NOT NULL,
+      PRIMARY KEY(ns,branch,plan)) WITHOUT ROWID
+    """,
+    """
     CREATE TABLE IF NOT EXISTS snapshot_revisions (
       ns INTEGER NOT NULL, branch TEXT NOT NULL, revision INTEGER NOT NULL,
       manifest BLOB NOT NULL, author TEXT NOT NULL, created_at INTEGER NOT NULL,
