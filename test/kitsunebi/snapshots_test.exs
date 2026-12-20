@@ -1010,6 +1010,260 @@ defmodule Kitsunebi.SnapshotsTest do
 
     alias Kitsunebi.{SnapshotRules, SnapshotRuns, SnapshotScheduler}
 
+    defp trial_fixture(c) do
+      ns = Index.ns_key(c.issuer, c.ns)
+      on_exit(fn -> Index.query("DELETE FROM snapshot_policies WHERE ns=?1", [ns]) end)
+      {root, _, _} = package(c, "retained by newer root")
+      {other, _, _} = package(c, "old unique data")
+      assert post(c, "main", root, 0, "first").status == 201
+      assert post(c, "main", other, 1, "second").status == 201
+      now = System.system_time(:second)
+      time = DateTime.from_unix!(now - 120) |> Calendar.strftime("%H:%M")
+
+      rule =
+        Map.merge(c.report, %{
+          "schedule" => %{"period" => "daily", "at_utc" => time, "window_minutes" => 60},
+          "guard" => %{"max_remove" => 2, "max_percent" => 50}
+        })
+
+      assert configure(c, "/default", rule, :create).status == 200
+      Index.query("UPDATE snapshot_policies SET updated_at=0 WHERE ns=?1", [ns])
+      :ok = SnapshotScheduler.tick()
+      {:ok, %{runs: [job]}} = SnapshotRuns.list(ns, "main", "")
+      legacy = backup(c, c.tmp_dir)
+
+      receipt =
+        Kitsunebi.Recovery.snapshot_trial_receipt!(
+          c.tmp_dir,
+          c.issuer,
+          c.ns,
+          "main",
+          job.id,
+          "restic-001",
+          now
+        )
+
+      path = "/branches/main/runs/#{job.id}/trial"
+      %{ns: ns, root: root, receipt: receipt, legacy: legacy, path: path, job: job}
+    end
+
+    defp trial(c, fixture, proof) do
+      call(c.node, fixture.path, c.admin, :post, Jason.encode!(proof))
+    end
+
+    @tag :tmp_dir
+    test "trial keeps every post-archive revision and its graph without changing live data", c do
+      f = trial_fixture(c)
+      assert post(c, "main", manifest(c, [], [f.root]), 2, "new-base").status == 201
+      assert post(c, "main", manifest(c), 3, "latest").status == 201
+      assert %{"candidates" => [3, 2, 1]} = preview(c, c.report["policy"])
+      expected = preview(c, %{keep_last: 1, protected: [3]})
+
+      snapshot = fn ->
+        for table <-
+              ~w(snapshot_revisions snapshot_objects snapshot_removed snapshot_prunes snapshot_pins snapshot_runs snapshot_windows snapshot_policies objects object_chunks),
+            do: Index.query("SELECT * FROM #{table} WHERE ns=?1", [f.ns])
+      end
+
+      before = snapshot.()
+      result = trial(c, f, f.receipt)
+      assert result.status == 200
+
+      assert %{
+               "status" => "reported",
+               "candidates" => 2,
+               "removed" => 0,
+               "archive_head" => 2,
+               "newer" => 2,
+               "kept_by_archive_boundary" => 1,
+               "detached_objects" => 3,
+               "head" => 4
+             } = body = json(result)
+
+      assert body["quota_bytes_after_grace"] == expected["quota_bytes_after_grace"]
+      assert body["retained_objects"] == expected["retained_objects"]
+      assert body["expires_at"] <= f.job.deadline
+      assert String.starts_with?(body["trial_id"], "trial-")
+
+      for key <- ~w(plan kept unique_chunk_bytes digest archive),
+          do: refute(Map.has_key?(body, key))
+
+      assert trial(c, f, f.receipt).status == 200
+      assert snapshot.() == before
+      assert pin(c, 1, true).status == 200
+      assert %{"candidates" => 1} = json(trial(c, f, f.receipt))
+      assert pin(c, 2, true).status == 200
+      assert %{"status" => "no_changes", "candidates" => 0} = json(trial(c, f, f.receipt))
+    end
+
+    @tag :tmp_dir
+    test "trial rejects different scopes, revoked authority, modified fields and stale settings",
+         c do
+      f = trial_fixture(c)
+
+      for key <- Map.keys(f.receipt) do
+        assert trial(c, f, Map.put(f.receipt, key, "changed")).status == 403
+      end
+
+      assert trial(c, f, f.legacy).status == 400
+      assert trial(c, f, Map.put(f.receipt, "apply", true)).status == 403
+
+      assert trial(c, %{f | path: String.replace(f.path, "/main/", "/other/")}, f.receipt).status ==
+               403
+
+      assert trial(
+               c,
+               %{f | path: String.replace(f.path, f.job.id, String.duplicate("x", 22))},
+               f.receipt
+             ).status == 403
+
+      token = sign(c, "retention:read", %{"branch" => "main"})
+      assert call(c, "/retention" <> f.path, token, :post, Jason.encode!(f.receipt)).status == 403
+      assert call(c.node, f.path, token, :post, Jason.encode!(f.receipt)).status == 403
+
+      assert {:error, :passport_forbidden} =
+               Kitsunebi.SnapshotTrial.run(f.ns, "main", f.job.id, f.receipt, fn -> false end)
+
+      assert configure(c, "/branches/main/pause", nil, :create).status == 200
+      assert %{"error" => "rule_changed"} = json(trial(c, f, f.receipt))
+    end
+
+    @tag :tmp_dir
+    test "trial rejects stale backup even when count and head match and enforces the time window",
+         c do
+      f = trial_fixture(c)
+
+      issue = fn time ->
+        Kitsunebi.Recovery.snapshot_trial_receipt!(
+          c.tmp_dir,
+          c.issuer,
+          c.ns,
+          "main",
+          f.job.id,
+          "copy",
+          time
+        )
+      end
+
+      assert_raise RuntimeError, ~r/archive_time/, fn -> issue.(f.job.window - 1) end
+      assert_raise RuntimeError, ~r/archive_time/, fn -> issue.(f.job.deadline) end
+
+      assert_raise RuntimeError, ~r/archive_run/, fn ->
+        Kitsunebi.Recovery.snapshot_trial_receipt!(
+          c.tmp_dir,
+          c.issuer,
+          c.ns,
+          "main",
+          String.duplicate("y", 22),
+          "copy",
+          f.job.window
+        )
+      end
+
+      alias Exqlite.Sqlite3
+      {:ok, db} = Sqlite3.open(Path.join(c.tmp_dir, "index.sqlite3"))
+
+      :ok =
+        Sqlite3.execute(
+          db,
+          "UPDATE snapshot_revisions SET author='different' WHERE ns=#{f.ns} AND revision=1"
+        )
+
+      :ok = Sqlite3.close(db)
+      stale = issue.(f.job.window)
+      assert stale["head"] == f.receipt["head"] and stale["count"] == f.receipt["count"]
+      assert %{"error" => "backup_stale"} = json(trial(c, f, stale))
+      assert trial(c, f, f.receipt).status == 200
+
+      fields =
+        f.receipt |> Map.delete("mac") |> Map.put("expires_at", System.system_time(:second) - 1)
+
+      secret = File.read!(Path.join(c.tmp_dir, "node_key"))
+      expired = Map.put(fields, "mac", Kitsunebi.NodeKey.trial_mac(secret, f.ns, "main", fields))
+      assert %{"error" => "backup_expired"} = json(trial(c, f, expired))
+    end
+
+    @tag :tmp_dir
+    test "trial stops when the restored history omits a middle revision", c do
+      root = manifest(c)
+      assert post(c, "main", root, 0, "a").status == 201
+      assert post(c, "main", root, 1, "b").status == 201
+      assert post(c, "main", root, 2, "c").status == 201
+      ns = Index.ns_key(c.issuer, c.ns)
+      on_exit(fn -> Index.query("DELETE FROM snapshot_policies WHERE ns=?1", [ns]) end)
+      assert configure(c, "/default", c.report, :create).status == 200
+      now = System.system_time(:second)
+      :ok = SnapshotRuns.enqueue(ns, SnapshotRules.get(ns, "main"), now - 10, now + 600)
+      :ok = SnapshotScheduler.tick()
+      {:ok, %{runs: [job]}} = SnapshotRuns.list(ns, "main", "")
+      backup(c, c.tmp_dir)
+      alias Exqlite.Sqlite3
+      {:ok, db} = Sqlite3.open(Path.join(c.tmp_dir, "index.sqlite3"))
+
+      :ok =
+        Sqlite3.execute(
+          db,
+          "DELETE FROM snapshot_revisions WHERE ns=#{ns} AND branch='main' AND revision=2"
+        )
+
+      :ok = Sqlite3.close(db)
+
+      proof =
+        Kitsunebi.Recovery.snapshot_trial_receipt!(
+          c.tmp_dir,
+          c.issuer,
+          c.ns,
+          "main",
+          job.id,
+          "copy",
+          now
+        )
+
+      assert proof["count"] == 2
+
+      assert {:error, :backup_stale} =
+               Kitsunebi.SnapshotTrial.run(ns, "main", job.id, proof, fn -> true end)
+    end
+
+    test "trial retries one append, but never changes its mind about a pin", c do
+      ns = Index.ns_key(c.issuer, c.ns)
+      root = manifest(c)
+      assert post(c, "main", root, 0, "one").status == 201
+
+      prepare = fn rows ->
+        if length(rows) == 1 do
+          assert post(c, "main", root, 1, "two").status == 201
+        end
+
+        {:ok, %{}}
+      end
+
+      finish = fn _, report, _ -> {:ok, report.head} end
+
+      assert {:ok, 2} =
+               Kitsunebi.SnapshotPreview.trial(
+                 ns,
+                 "main",
+                 System.system_time(:second),
+                 prepare,
+                 finish
+               )
+
+      change = fn _ ->
+        assert pin(c, 1, true).status == 200
+        {:ok, %{}}
+      end
+
+      assert {:error, :history_changed} =
+               Kitsunebi.SnapshotPreview.trial(
+                 ns,
+                 "main",
+                 System.system_time(:second),
+                 change,
+                 finish
+               )
+    end
+
     defp scheduled(c) do
       ns = Index.ns_key(c.issuer, c.ns)
 

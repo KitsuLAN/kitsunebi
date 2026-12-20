@@ -203,24 +203,27 @@ defmodule Kitsunebi.SnapshotRules do
       true ->
         with {:ok, report} <-
                SnapshotPreview.run(ns, name, rule.effective["policy"], :publisher, now) do
-          count = length(report.candidates)
-          total = count + length(report.kept)
-          guard = rule.effective["guard"]
-
-          review =
-            guard != nil and
-              (count > guard["max_remove"] or 100 * count > total * guard["max_percent"])
-
-          {:ok,
-           Map.merge(row, %{
-             status: if(review, do: "review_required", else: "reported"),
-             head: report.head,
-             revisions: total,
-             candidates: count,
-             quota_bytes: report.quota_bytes,
-             quota_bytes_after_grace: report.quota_bytes_after_grace
-           })}
+          {:ok, Map.merge(row, totals(rule, report))}
         end
     end
+  end
+
+  def totals(rule, report) do
+    count = length(report.candidates)
+    total = count + length(report.kept)
+    guard = rule.effective["guard"]
+
+    review =
+      guard != nil and
+        (count > guard["max_remove"] or 100 * count > total * guard["max_percent"])
+
+    %{
+      status: if(review, do: "review_required", else: "reported"),
+      head: report.head,
+      revisions: total,
+      candidates: count,
+      quota_bytes: report.quota_bytes,
+      quota_bytes_after_grace: report.quota_bytes_after_grace
+    }
   end
 end

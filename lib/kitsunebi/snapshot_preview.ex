@@ -53,11 +53,51 @@ defmodule Kitsunebi.SnapshotPreview do
   end
 
   def calculate(ns, branch, policy, scope, now, approval) do
+    locked(fn -> preview(ns, branch, policy, scope, now, approval) end)
+  end
+
+  # Пробный расчёт никогда не передаёт разрешение на запись.
+  # При дописывании один раз пересобираем защиту на новом снимке.
+  def trial(ns, branch, now, prepare, finish) do
+    locked(fn ->
+      initial = initial_state(ns, branch)
+
+      attempt = fn {{history, _, _} = state, _} = snapshot ->
+        with :ok <- limit(history, @max_revisions),
+             {:ok, policy} <- prepare.(history),
+             {:ok, report} <- evaluate(ns, branch, policy, :publisher, now, nil, snapshot) do
+          Index.readonly_snapshot(fn q ->
+            if unchanged?(q, ns, branch, state),
+              do: finish.(q, report, state),
+              else: {:error, :history_changed}
+          end)
+        end
+      end
+
+      case attempt.(initial) do
+        {:error, reason} = error when reason in [:history_changed, :missing_object] ->
+          current = initial_state(ns, branch)
+          if appended?(initial, current), do: attempt.(current), else: error
+
+        result ->
+          result
+      end
+    end)
+  end
+
+  defp appended?({{before, pins, generation}, _}, {{current, pins, generation}, _}) do
+    added = length(current) - length(before)
+    added > 0 and Enum.drop(current, added) == before
+  end
+
+  defp appended?(_, _), do: false
+
+  defp locked(fun) do
     lock = {__MODULE__, self()}
 
     if :global.set_lock(lock, [node()], 0) do
       try do
-        preview(ns, branch, policy, scope, now, approval)
+        fun.()
       rescue
         _ -> {:error, :storage_error}
       after
@@ -69,16 +109,21 @@ defmodule Kitsunebi.SnapshotPreview do
   end
 
   defp preview(ns, branch, policy, scope, now, approval) do
-    {{history, pins, _} = initial, held} =
-      Index.readonly_snapshot(fn q ->
-        initial = state(q, ns, branch)
+    evaluate(ns, branch, policy, scope, now, approval, initial_state(ns, branch))
+  end
 
-        [[held]] =
-          q.("SELECT count(*) FROM snapshot_objects WHERE ns=?1 AND branch=?2", [ns, branch])
+  defp initial_state(ns, branch) do
+    Index.readonly_snapshot(fn q ->
+      initial = state(q, ns, branch)
 
-        {initial, held}
-      end)
+      [[held]] =
+        q.("SELECT count(*) FROM snapshot_objects WHERE ns=?1 AND branch=?2", [ns, branch])
 
+      {initial, held}
+    end)
+  end
+
+  defp evaluate(ns, branch, policy, scope, now, approval, {{history, pins, _} = initial, held}) do
     rows = Enum.map(history, &Enum.take(&1, 3))
 
     with :ok <- limit(rows, @max_revisions),
