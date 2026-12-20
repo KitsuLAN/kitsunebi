@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 mod auth;
+#[cfg(feature = "s3")]
+mod s3;
 mod storage;
 
 use auth::{Access, Trust};
@@ -18,6 +20,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 struct App {
     pool: Pool,
+    backend: storage::Backend,
     trust: Trust,
     origins: Vec<String>,
     slots: Arc<Semaphore>,
@@ -31,6 +34,8 @@ enum Error {
     Forbidden,
     NotFound,
     Unavailable,
+    #[cfg(feature = "s3")]
+    MissingShard,
 }
 impl From<std::io::Error> for Error {
     fn from(_: std::io::Error) -> Self {
@@ -49,6 +54,8 @@ impl IntoResponse for Error {
             Self::Expired => (StatusCode::UNAUTHORIZED, "passport_expired"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "passport_forbidden"),
             Self::NotFound => return StatusCode::NOT_FOUND.into_response(),
+            #[cfg(feature = "s3")]
+            Self::MissingShard => return Self::Unavailable.into_response(),
             Self::Unavailable => {
                 return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "2")]).into_response();
             }
@@ -138,6 +145,32 @@ fn disposition(mime: &str) -> &'static str {
     }
 }
 
+async fn window(
+    app: &App,
+    obj: &Arc<Object>,
+    pos: u64,
+    end: u64,
+    first: Option<Vec<storage::Chunk>>,
+) -> Result<Vec<u8>> {
+    let plan = || {
+        let current = obj.clone();
+        let remote = app.backend.remote();
+        app.pool
+            .run(move |tx, dir| storage::plan(tx, (!remote).then_some(dir), &current, pos, end))
+    };
+    let parts = match first {
+        Some(parts) => parts,
+        None => plan().await?,
+    };
+    let result = storage::read(parts, app.backend.clone()).await;
+    // A retired generation may have been deleted after COMMIT.
+    #[cfg(feature = "s3")]
+    if matches!(result, Err(Error::MissingShard)) {
+        return storage::read(plan().await?, app.backend.clone()).await;
+    }
+    result
+}
+
 async fn stream(
     app: Arc<App>,
     obj: Arc<Object>,
@@ -146,7 +179,7 @@ async fn stream(
     first: Vec<storage::Chunk>,
     permit: OwnedSemaphorePermit,
 ) -> Result<Body> {
-    let data = storage::read(first).await?;
+    let data = window(&app, &obj, pos, end, Some(first)).await?;
     let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(1);
     tokio::spawn(async move {
         let mut bytes = data;
@@ -155,15 +188,7 @@ async fn stream(
             if tx.send(Ok(bytes)).await.is_err() || pos == end {
                 return;
             }
-            let current = obj.clone();
-            let next = async {
-                let plan = app
-                    .pool
-                    .run(move |tx, dir| storage::plan(tx, dir, &current, pos, end))
-                    .await?;
-                storage::read(plan).await
-            }
-            .await;
+            let next = window(&app, &obj, pos, end, None).await;
             match next {
                 Ok(data) => bytes = data,
                 Err(_) => {
@@ -208,9 +233,11 @@ async fn serve(
     })
     .await
     .map_err(|_| Error::Unavailable)??;
+    let remote = app.backend.remote();
     let (access, obj, range, parts) = app
         .pool
         .run(move |db, dir| {
+            let dir = (!remote).then_some(dir);
             let obj = storage::lookup(db, &access, hash)?;
             let range = select(&headers, &tag, obj.size);
             let parts = match range {
@@ -346,16 +373,12 @@ async fn ready(State(app): State<Arc<App>>) -> Result<&'static str> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {
-    anyhow::ensure!(
-        env::var("KITSUNEBI_S3_BUCKET")
-            .unwrap_or_default()
-            .is_empty(),
-        "local shards only"
-    );
+    let backend = storage::Backend::from_env()?;
     let root = PathBuf::from(env::var_os("KITSUNEBI_DATA_DIR").unwrap_or_else(|| "data".into()));
     let pool = Pool::open(root)?;
     let app = Arc::new(App {
         pool,
+        backend,
         trust: Trust::from_env(),
         origins: auth::list("KITSUNEBI_CORS_ORIGINS"),
         slots: Arc::new(Semaphore::new(24)),

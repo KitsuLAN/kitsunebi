@@ -160,7 +160,7 @@ pub fn lookup(db: &Transaction, access: &Access, hash: Hash) -> Result<Object> {
 }
 
 pub struct Chunk {
-    file: File,
+    file: Option<File>,
     offset: u64,
     len: usize,
     hash: Hash,
@@ -172,7 +172,7 @@ pub struct Chunk {
 // Half-open [start,end). At most eight open descriptors per window.
 pub fn plan(
     db: &Transaction,
-    dir: &Path,
+    dir: Option<&Path>,
     obj: &Object,
     start: u64,
     end: u64,
@@ -202,10 +202,9 @@ pub fn plan(
         {
             return Err(Unavailable);
         }
-        let file = File::open(dir.join(format!("{shard:08}.shard"))).map_err(|_| {
-            eprintln!("reader: cannot open local shard {shard}");
-            Unavailable
-        })?;
+        let file = dir
+            .map(|path| File::open(path.join(format!("{shard:08}.shard"))))
+            .transpose()?;
         let next = (at + len).min(end);
         parts.push(Chunk {
             file,
@@ -224,18 +223,72 @@ pub fn plan(
     Ok(parts)
 }
 
-pub async fn read(parts: Vec<Chunk>) -> Result<Vec<u8>> {
+#[derive(Clone)]
+pub enum Backend {
+    Local,
+    #[cfg(feature = "s3")]
+    S3(Arc<crate::s3::Client>),
+}
+
+impl Backend {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let bucket = std::env::var("KITSUNEBI_S3_BUCKET").unwrap_or_default();
+        if bucket.is_empty() {
+            return Ok(Self::Local);
+        }
+        #[cfg(feature = "s3")]
+        return Ok(Self::S3(Arc::new(crate::s3::Client::from_env(&bucket)?)));
+        #[cfg(not(feature = "s3"))]
+        anyhow::bail!("S3 requires --features s3")
+    }
+
+    pub fn remote(&self) -> bool {
+        !matches!(self, Self::Local)
+    }
+}
+
+pub async fn read(parts: Vec<Chunk>, backend: Backend) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         let mut out = Vec::new();
-        for p in parts {
-            let mut data = vec![0; p.len];
-            if p.file.read_exact_at(&mut data, p.offset).is_err()
-                || blake3::hash(&data).as_bytes() != &p.hash
-            {
-                eprintln!("reader: damaged shard {} at offset {}", p.shard, p.offset);
-                return Err(Unavailable);
+        let mut rest = parts.as_slice();
+        while let Some(p) = rest.first() {
+            let (count, data) = match &backend {
+                Backend::Local => {
+                    let mut data = vec![0; p.len];
+                    p.file
+                        .as_ref()
+                        .ok_or(Unavailable)?
+                        .read_exact_at(&mut data, p.offset)?;
+                    (1, data)
+                }
+                #[cfg(feature = "s3")]
+                Backend::S3(client) => {
+                    let mut len = p.len;
+                    let mut count = 1;
+                    for next in &rest[1..] {
+                        if next.shard != p.shard || next.offset != p.offset + len as u64 {
+                            break;
+                        }
+                        len += next.len;
+                        count += 1;
+                    }
+                    (count, client.get(p.shard, p.offset, len)?)
+                }
+            };
+            let mut start = 0;
+            for part in &rest[..count] {
+                let bytes = &data[start..start + part.len];
+                if blake3::hash(bytes).as_bytes() != &part.hash {
+                    eprintln!(
+                        "reader: damaged shard {} at offset {}",
+                        part.shard, part.offset
+                    );
+                    return Err(Unavailable);
+                }
+                out.extend_from_slice(&bytes[part.from..part.to]);
+                start += part.len;
             }
-            out.extend_from_slice(&data[p.from..p.to]);
+            rest = &rest[count..];
         }
         Ok(out)
     })

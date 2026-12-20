@@ -184,12 +184,14 @@ defmodule Kitsunebi.S3StoreTest do
         [ns, {:blob, drop_hash}, {:blob, keep_hash}]
       )
 
+      planned = Kitsunebi.ReadPool.read(fn q -> Store.stream(ns, keep_hash, 0, 39_999, q) end)
       assert shard in Store.compact(0.99, 0)
       [[moved_to]] = shards_of.(keep_hash)
       assert moved_to != shard
       refute ("node/" <> Kitsunebi.S3.shard_key(shard)) in shard_objects()
       assert ("node/" <> Kitsunebi.S3.shard_key(moved_to)) in shard_objects()
       refute ("node/" <> Kitsunebi.S3.shard_key(moved_to)) in before
+      assert Enum.join(planned) == keep
       assert read(ns, keep_hash, 0, 39_999) == keep
     end)
   end

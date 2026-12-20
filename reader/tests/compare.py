@@ -13,17 +13,18 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("READER_BIN", ROOT / "reader/target/debug/kitsunebi-reader")).resolve()
-ENV = {k: v for k, v in os.environ.items() if not k.startswith("KITSUNEBI_") and k != "READER_FAULT"}
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("KITSUNEBI_") and k not in ("READER_FAULT", "READER_TEST_S3")}
 HEADERS = ("accept-ranges", "content-type", "etag", "content-range", "content-length",
            "cache-control", "x-content-type-options", "content-security-policy",
            "content-disposition", "referrer-policy", "cross-origin-resource-policy")
 
 
 @contextlib.contextmanager
-def reader(directory):
+def reader(directory, **extra):
     env = dict(ENV, KITSUNEBI_DATA_DIR=str(directory), KITSUNEBI_READER_LISTEN="127.0.0.1:0",
                KITSUNEBI_TRUSTED_ISSUERS_FILE=str(directory / "issuers"),
                KITSUNEBI_CORS_ORIGINS="https://chat.example")
+    env.update(extra)
     proc = subprocess.Popen([BIN], env=env, stdout=subprocess.PIPE, text=True)
     try:
         addr = proc.stdout.readline()

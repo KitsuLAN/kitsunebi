@@ -8,6 +8,22 @@ unless Mix.env() == :test and
 dir = System.fetch_env!("READER_FIXTURE")
 false = File.exists?(Path.join(dir, "index.sqlite3"))
 Application.put_env(:kitsunebi, :data_dir, dir)
+s3 = System.get_env("READER_TEST_S3")
+
+if s3 do
+  %{"endpoint" => endpoint, "id" => id, "secret" => secret} = Jason.decode!(s3)
+  true = String.starts_with?(endpoint, "http://127.0.0.1:")
+
+  Application.put_env(:kitsunebi, :s3,
+    endpoint: endpoint,
+    access_key_id: id,
+    secret_access_key: secret,
+    region: "garage",
+    bucket: "fixture",
+    prefix: "node"
+  )
+end
+
 Mix.Task.run("app.start")
 
 alias Kitsunebi.{Index, Passport, Store, Snapshots}
@@ -103,20 +119,47 @@ File.write!(
   })
 )
 
-if System.get_env("READER_FAULT") do
-  Code.require_file("faults.exs", __DIR__)
-  ReaderFaults.run(dir, a.id)
-else
-  # Only a sentinel in the isolated fixture directory, never a live shard.
-  sentinel = 999_999_999
-  File.write!(Kitsunebi.Shards.path(sentinel), "fixture", [:exclusive])
-  IO.puts("FIXTURE READY")
-  "locked\n" = IO.gets("")
-  {:error, :retire_deferred} = Kitsunebi.Shards.delete(sentinel)
-  IO.puts("DEFERRED")
-  "unlocked\n" = IO.gets("")
-  :ok = Kitsunebi.Shards.delete(sentinel)
-  IO.puts("RETIRED")
-  "stop\n" = IO.gets("")
-  :ok = Application.stop(:kitsunebi)
+cond do
+  s3 ->
+    alias Kitsunebi.{S3, Shards}
+    old = for [id] <- Index.query("SELECT DISTINCT shard FROM chunks"), do: id
+    true = old != []
+    true = Enum.all?(old, &(not File.exists?(Shards.path(&1))))
+    IO.puts("FIXTURE READY")
+    "cold\n" = IO.gets("")
+    Enum.each(old, &Shards.Cache.drop/1)
+    0 = Shards.Cache.bytes()
+    planned = Kitsunebi.ReadPool.read(fn q -> Store.stream(a.id, hash, 0, 4095, q) end)
+    IO.puts("COLD")
+    "move\n" = IO.gets("")
+    0 = Shards.Cache.bytes()
+    moved = Store.compact(1.01, 600)
+    true = Enum.all?(old, &(&1 in moved and S3.exists?(S3.shard_key(&1))))
+    IO.puts("RETAINED")
+    "delete\n" = IO.gets("")
+    Store.compact(0, 0)
+    true = Enum.all?(old, &(S3.get_range(S3.shard_key(&1), 0, 1) == {:error, :not_found}))
+    true = Enum.join(planned) == binary_part(data, 0, 4096)
+    IO.puts("RETIRED")
+    "stop\n" = IO.gets("")
+    :ok = Application.stop(:kitsunebi)
+    IO.puts("STOPPED")
+
+  System.get_env("READER_FAULT") ->
+    Code.require_file("faults.exs", __DIR__)
+    ReaderFaults.run(dir, a.id)
+
+  true ->
+    # Only a sentinel in the isolated fixture directory, never a live shard.
+    sentinel = 999_999_999
+    File.write!(Kitsunebi.Shards.path(sentinel), "fixture", [:exclusive])
+    IO.puts("FIXTURE READY")
+    "locked\n" = IO.gets("")
+    {:error, :retire_deferred} = Kitsunebi.Shards.delete(sentinel)
+    IO.puts("DEFERRED")
+    "unlocked\n" = IO.gets("")
+    :ok = Kitsunebi.Shards.delete(sentinel)
+    IO.puts("RETIRED")
+    "stop\n" = IO.gets("")
+    :ok = Application.stop(:kitsunebi)
 end
