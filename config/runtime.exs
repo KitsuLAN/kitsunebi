@@ -30,6 +30,12 @@ if System.get_env("KITSUNEBI_CORS_ORIGINS"),
 if port = System.get_env("KITSUNEBI_PORT"), do: config(:kitsunebi, port: String.to_integer(port))
 if dir = System.get_env("KITSUNEBI_DATA_DIR"), do: config(:kitsunebi, data_dir: dir)
 
+case System.get_env("KITSUNEBI_SHARD_LAYOUT", "aligned") do
+  "aligned" -> config :kitsunebi, shard_layout: :aligned
+  "packed" -> config :kitsunebi, shard_layout: :packed
+  _ -> raise "KITSUNEBI_SHARD_LAYOUT должен быть aligned или packed"
+end
+
 # Запас диска сверх загрузки (байты): без настройки — 5 % диска, не меньше 2 ГиБ (`Kitsunebi.Retention`).
 if bytes = System.get_env("KITSUNEBI_DISK_RESERVE_BYTES"),
   do: config(:kitsunebi, disk_reserve_bytes: String.to_integer(bytes))
