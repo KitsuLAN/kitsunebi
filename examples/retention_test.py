@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """K6.3.3. Run from repository root after MIX_ENV=test mix compile."""
+import argparse
 import base64
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import tempfile
 
@@ -23,15 +25,30 @@ def main():
            if not k.startswith(("KITSUNEBI_", "RESTIC_"))}
     env["MIX_ENV"] = "test"
     state = {"keys": [base64.b64encode(secrets.token_bytes(32)).decode() for _ in range(2)]}
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scheduled", action="store_true")
+    state["scheduled"] = parser.parse_args().scheduled
     state["trial"] = secrets.token_hex(32)
     password = secrets.token_hex(32)
     image = os.environ.get("RESTIC_IMAGE")
+
+    def limit_wal():
+        # Restrict only the disposable child process. The trigger in
+        # scheduled_prune.exs forces a write past this bound at COMMIT.
+        import resource
+        import signal
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (2097152, 2097152))
 
     def phase(name, path):
         proc = subprocess.run(["mix", "run", "--no-compile", "--no-start",
                                "examples/retention_node.exs", name, str(path)],
                               input=json.dumps(state)+"\n", text=True, env=env,
-                              stdout=subprocess.PIPE, timeout=180)
+                              stdout=subprocess.PIPE, timeout=180,
+                              preexec_fn=limit_wal if name == "wal_full" else None)
+        if name in ("before_commit", "after_commit"):
+            assert proc.returncode == (81 if name == "before_commit" else 82), proc.returncode
+            return
         if proc.returncode:
             print(proc.stdout)
             proc.check_returncode()
@@ -69,6 +86,19 @@ def main():
         restic("backup", "/node" if image else "node", mount=f"{live}:/node:ro")
         restic("check", "--read-data")
         state["receipt"] = phase("receipt", restore("check"))
+        if state["scheduled"]:
+            state["approved"] = phase("plan", live)
+            crash = root / "crash"
+            shutil.copytree(live, crash)
+            phase("before_commit", crash)
+            phase("after_commit", crash)
+            assert phase("replay", crash) == 1
+            print("Crash recovery and replay passed", flush=True)
+            wal = root / "wal"
+            shutil.copytree(live, wal)
+            print("WAL write failed at", phase("wal_full", wal), "bytes", flush=True)
+            phase("after_commit", wal)
+            assert phase("replay", wal) == 1
         result = phase("clean", live)
         gc = measure(live)
         assert before == gc

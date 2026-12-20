@@ -4,6 +4,8 @@ unless Mix.env() == :test and
          not Enum.any?(System.get_env(), fn {k, _} -> String.starts_with?(k, "KITSUNEBI_") end),
        do: raise("isolated test only")
 
+Code.require_file("scheduled_prune.exs", __DIR__)
+
 defmodule RetentionTrial do
   alias Kitsunebi.{Index, Native, Passport, Quota, Recovery, SnapshotPreview, Store}
   def digest(data), do: Base.encode16(Native.blake3_hash(data), case: :lower)
@@ -199,18 +201,33 @@ defmodule RetentionTrial do
     1 = report.blocked_objects
     before = measure(a, b, f, false)
 
-    result =
-      request(
-        a,
-        "main",
-        "snapshot:prune",
-        "/snapshots/main/prune",
-        %{as_of: report.as_of, plan: report.plan, policy: policy, backup: receipt},
-        200,
-        %{"resource" => "prune:" <> report.plan}
-      )
+    if is_map(receipt) do
+      run =
+        ScheduledPrune.request(
+          String.replace_suffix(a.base, "/v1/ns/demo", ""),
+          a.issuer,
+          a.secret,
+          "demo",
+          receipt
+        )
 
-    %{"removed" => 1} = Jason.decode!(result)
+      %{status: 200, body: %{"removed" => 1, "replay" => false}} = run.()
+      %{status: 200, body: %{"removed" => 1, "replay" => true}} = run.()
+    else
+      result =
+        request(
+          a,
+          "main",
+          "snapshot:prune",
+          "/snapshots/main/prune",
+          %{as_of: report.as_of, plan: report.plan, policy: policy, backup: receipt},
+          200,
+          %{"resource" => "prune:" <> report.plan}
+        )
+
+      %{"removed" => 1} = Jason.decode!(result)
+    end
+
     verify(a, b, f, true)
     ^before = measure(a, b, f, false)
     quota_probe(a, 507)
@@ -235,7 +252,10 @@ defmodule RetentionTrial do
 
     if phase == "receipt" do
       Recovery.verify!(dir)
-      Recovery.snapshot_receipt!(dir, a.issuer, "demo", "main")
+
+      if state["scheduled"],
+        do: ScheduledPrune.receipt(dir, a.issuer, "demo", state["files"]["job"]),
+        else: Recovery.snapshot_receipt!(dir, a.issuer, "demo", "main")
     else
       if phase == "seed" do
         false = File.exists?(Path.join(dir, "index.sqlite3"))
@@ -246,6 +266,7 @@ defmodule RetentionTrial do
       Application.put_env(:kitsunebi, :data_dir, dir)
       Application.put_env(:kitsunebi, :shard_layout, :packed)
       Application.put_env(:kitsunebi, :trusted_issuers, [a.issuer, b.issuer])
+      if state["scheduled"], do: ScheduledPrune.configure(a.issuer, state["trial"])
       {:ok, _} = Application.ensure_all_started(:kitsunebi)
       {:ok, pid} = Bandit.start_link(plug: Kitsunebi.HTTP.Router, ip: {127, 0, 0, 1}, port: 0)
       {:ok, {_, port}} = ThousandIsland.listener_info(pid)
@@ -255,7 +276,14 @@ defmodule RetentionTrial do
       result =
         case phase do
           "seed" ->
-            seed(a, b)
+            files = seed(a, b)
+
+            if state["scheduled"],
+              do: Map.put(files, :job, ScheduledPrune.seed(ns(a), a.issuer, 1)),
+              else: files
+
+          fault when fault in ["plan", "before_commit", "after_commit", "replay", "wal_full"] ->
+            ScheduledPrune.fault(fault, a.issuer, ns(a), dir, state["receipt"], state["approved"])
 
           "clean" ->
             clean(a, b, f, state["receipt"])

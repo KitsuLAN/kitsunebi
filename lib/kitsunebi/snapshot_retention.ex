@@ -101,19 +101,7 @@ defmodule Kitsunebi.SnapshotRetention do
         with {:ok, report, detached} <- prepare.(q),
              true <- report.plan == id and fresh?(at, exp),
              true <- verified || {:error, :backup_required} do
-          remove_revisions(q, ns, branch, report.candidates)
-
-          for group <- Enum.chunk_every(detached, 256) do
-            sql =
-              "DELETE FROM snapshot_objects WHERE ns=? AND branch=? AND hash IN (" <>
-                params(group) <> ")"
-
-            q.(sql, [ns, branch | Enum.map(group, &{:blob, &1})])
-            check_changes(q, length(group))
-          end
-
-          removed = length(report.candidates)
-          q.("INSERT INTO snapshot_prunes VALUES (?1,?2,?3,?4)", [ns, branch, id, removed])
+          removed = remove(q, ns, branch, id, report.candidates, detached)
           {:ok, %{plan: id, removed: removed, replay: false}}
         else
           false -> {:error, :history_changed}
@@ -122,6 +110,24 @@ defmodule Kitsunebi.SnapshotRetention do
       end,
       checks
     )
+  end
+
+  @doc false
+  def remove(q, ns, branch, id, [_ | _] = candidates, detached) do
+    remove_revisions(q, ns, branch, candidates)
+
+    for group <- Enum.chunk_every(detached, 256) do
+      sql =
+        "DELETE FROM snapshot_objects WHERE ns=? AND branch=? AND hash IN (" <>
+          params(group) <> ")"
+
+      q.(sql, [ns, branch | Enum.map(group, &{:blob, &1})])
+      check_changes(q, length(group))
+    end
+
+    removed = length(candidates)
+    q.("INSERT INTO snapshot_prunes VALUES (?1,?2,?3,?4)", [ns, branch, id, removed])
+    removed
   end
 
   defp remove_revisions(q, ns, branch, revs) do

@@ -987,6 +987,15 @@ defmodule Kitsunebi.SnapshotsTest do
   describe "retention settings" do
     setup c do
       {pub, key} = :crypto.generate_key(:eddsa, :ed25519)
+      previous = Application.get_env(:kitsunebi, :retention_apply)
+      Application.delete_env(:kitsunebi, :retention_apply)
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:kitsunebi, :retention_apply, previous),
+          else: Application.delete_env(:kitsunebi, :retention_apply)
+      end)
+
       admin = Passport.issuer(pub)
       old = Application.get_env(:kitsunebi, :admin_issuers, [])
       Application.put_env(:kitsunebi, :admin_issuers, [admin])
@@ -1264,6 +1273,215 @@ defmodule Kitsunebi.SnapshotsTest do
                )
     end
 
+    defp host_limit(n \\ 1000, p \\ 100) do
+      Application.put_env(:kitsunebi, :retention_apply, {String.duplicate("a", 32), n, p})
+    end
+
+    defp activate(c, f, delegate \\ false) do
+      tag = json(call(c.node, "/default", c.admin))["etag"]
+
+      Req.post!(c.node.base <> "/default/enable",
+        headers: [{"authorization", "Bearer " <> c.admin}, {"if-match", tag}],
+        json: %{run: f.job.id, include_future: true, delegate: delegate},
+        retry: false
+      )
+    end
+
+    defp confirm(c, f, delegate \\ false) do
+      host_limit()
+      assert activate(c, f, delegate).status == 200
+      plan = trial(c, %{f | path: String.replace(f.path, "/trial", "/plan")}, f.receipt)
+      assert plan.status == 200
+      Map.take(json(plan), ["plan", "as_of"]) |> Map.put("receipt", f.receipt)
+    end
+
+    defp execute(c, f, body) do
+      trial(c, %{f | path: String.replace(f.path, "/trial", "/apply")}, body)
+    end
+
+    @tag :tmp_dir
+    test "explicit activation, immutable plan, old history protected by newer graphs, replay after journal expiry",
+         c do
+      f = trial_fixture(c)
+      assert activate(c, f).status == 403
+      assert post(c, "main", manifest(c, [], [f.root]), 2, "new-base").status == 201
+      assert post(c, "main", manifest(c), 3, "latest").status == 201
+      plan = confirm(c, f)
+      assert json(call(c.node, "/branches/new", c.admin))["activation"]["enabled"]
+
+      assert execute(c, f, Map.put(plan, "plan", "apply-" <> String.duplicate("0", 64))).status ==
+               409
+
+      assert execute(c, f, Map.put(plan, "receipt", %{})).status == 403
+      assert execute(c, f, Map.put(plan, "as_of", plan["as_of"] + 3600)).status == 409
+      assert %{"removed" => 2, "replay" => false} = json(execute(c, f, plan))
+
+      assert [[3], [4]] ==
+               Index.query(
+                 "SELECT revision FROM snapshot_revisions WHERE ns=?1 ORDER BY revision",
+                 [f.ns]
+               )
+
+      assert call(c, "/blob/" <> f.root, read(c)).status == 200
+      assert {:ok, %{runs: [%{status: "applied"}]}} = SnapshotRuns.list(f.ns, "", "")
+      SnapshotRuns.cleanup(System.system_time(:second) + 91 * 86400)
+      assert %{"removed" => 2, "replay" => true} = json(execute(c, f, plan))
+      assert execute(c, f, Map.put(plan, "as_of", 0)).status == 409
+    end
+
+    @tag :tmp_dir
+    test "delegation needs exact plan and explicit permission, revocation invalidates uncommitted requests",
+         c do
+      f = trial_fixture(c)
+
+      delegate = fn plan, resource ->
+        token = sign(c, "retention:apply", %{"branch" => "main", "resource" => resource})
+
+        call(
+          c,
+          "/retention" <> String.replace(f.path, "/trial", "/apply"),
+          token,
+          :post,
+          Jason.encode!(plan)
+        )
+      end
+
+      plan = confirm(c, f)
+      assert delegate.(plan, plan["plan"]).status == 403
+      next = confirm(c, f, true)
+      assert delegate.(next, plan["plan"]).status == 403
+      assert delegate.(plan, plan["plan"]).status == 409
+      assert activate(c, f, false).status == 200
+      assert delegate.(next, next["plan"]).status == 403
+      accepted = confirm(c, f, true)
+      assert %{"removed" => 1, "replay" => false} = json(delegate.(accepted, accepted["plan"]))
+      assert %{"removed" => 1, "replay" => true} = json(delegate.(accepted, accepted["plan"]))
+      assert configure(c, "/branches/main/pause", nil, :create).status == 200
+      assert delegate.(accepted, accepted["plan"]).status == 403
+    end
+
+    @tag :tmp_dir
+    test "new head, changed pins, tightened host limits, restore and pause invalidate approval",
+         c do
+      f = trial_fixture(c)
+      plan = confirm(c, f)
+      host_limit(1000, 10)
+      assert json(execute(c, f, plan))["error"] == "review_required"
+      host_limit()
+      assert pin(c, 1, true).status == 200
+      assert pin(c, 1, false).status == 200
+      assert execute(c, f, plan).status == 409
+      plan = confirm(c, f)
+      assert post(c, "main", manifest(c), 2, "post").status == 201
+      assert execute(c, f, plan).status == 409
+      Application.put_env(:kitsunebi, :retention_apply, {String.duplicate("b", 32), 1000, 100})
+      assert execute(c, f, plan).status == 403
+      host_limit()
+      assert configure(c, "/branches/main/pause", nil, :create).status == 200
+      assert execute(c, f, plan).status == 409
+      assert [[3]] == Index.query("SELECT count(*) FROM snapshot_revisions WHERE ns=?1", [f.ns])
+    end
+
+    @tag :tmp_dir
+    test "rollback after deletion on last authorization check or full receipt write, then retry",
+         c do
+      f = trial_fixture(c)
+      plan = confirm(c, f)
+
+      snapshot = fn ->
+        for t <-
+              ~w(snapshot_revisions snapshot_objects snapshot_removed snapshot_prunes snapshot_runs snapshot_run_receipts),
+            do: Index.query("SELECT * FROM #{t} WHERE ns=?1", [f.ns])
+      end
+
+      before = snapshot.()
+      checks = :atomics.new(1, [])
+      auth = fn -> :atomics.add_get(checks, 1, 1) < 4 end
+
+      assert {:error, :passport_forbidden} =
+               Kitsunebi.SnapshotApply.execute(
+                 f.ns,
+                 "main",
+                 f.job.id,
+                 plan,
+                 {:admin, "test"},
+                 auth
+               )
+
+      assert :atomics.get(checks, 1) == 4
+      assert snapshot.() == before
+      Index.query("CREATE TABLE scheduled_fill(bytes BLOB)")
+      [[max_pages]] = Index.query("PRAGMA max_page_count")
+      [[pages]] = Index.query("PRAGMA page_count")
+      [[free]] = Index.query("PRAGMA freelist_count")
+      [[size]] = Index.query("PRAGMA page_size")
+
+      try do
+        Index.query("PRAGMA max_page_count=#{pages + 128}")
+
+        Index.query(
+          "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON snapshot_run_receipts BEGIN INSERT INTO scheduled_fill VALUES(zeroblob(#{(free + 512) * size})); END"
+        )
+
+        assert execute(c, f, plan).status == 507
+        assert snapshot.() == before
+        assert [["ok"]] == Index.query("PRAGMA integrity_check")
+      after
+        Index.query("PRAGMA max_page_count=#{max_pages}")
+        Index.query("DROP TRIGGER IF EXISTS fail_receipt")
+        Index.query("DROP TABLE scheduled_fill")
+      end
+
+      assert %{"removed" => 1, "replay" => false} = json(execute(c, f, plan))
+    end
+
+    @tag :tmp_dir
+    test "pause while waiting for the writer prevents the commit, even if authorization succeeded",
+         c do
+      f = trial_fixture(c)
+      plan = confirm(c, f)
+      # Pause after both the policy and the archive have been validated.
+      counter = :atomics.new(1, [])
+
+      authorize = fn ->
+        if :atomics.add_get(counter, 1, 1) == 2 do
+          assert configure(c, "/branches/main/pause", nil, :create).status == 200
+        end
+
+        true
+      end
+
+      assert {:error, :rule_changed} =
+               Kitsunebi.SnapshotApply.execute(
+                 f.ns,
+                 "main",
+                 f.job.id,
+                 plan,
+                 {:admin, "test"},
+                 authorize
+               )
+
+      assert [[2]] = Index.query("SELECT count(*) FROM snapshot_revisions WHERE ns=?1", [f.ns])
+      assert [] == Index.query("SELECT id FROM snapshot_run_receipts WHERE ns=?1", [f.ns])
+    end
+
+    @tag :tmp_dir
+    test "confirmation expires and the host can revoke activation without touching the rules",
+         c do
+      f = trial_fixture(c)
+      plan = confirm(c, f)
+
+      fields =
+        f.receipt |> Map.delete("mac") |> Map.put("expires_at", System.system_time(:second) - 1)
+
+      secret = File.read!(Path.join(c.tmp_dir, "node_key"))
+      expired = Map.put(fields, "mac", Kitsunebi.NodeKey.trial_mac(secret, f.ns, "main", fields))
+      assert json(execute(c, f, Map.put(plan, "receipt", expired)))["error"] == "backup_expired"
+      Application.delete_env(:kitsunebi, :retention_apply)
+      assert json(execute(c, f, plan))["error"] == "retention_disabled"
+      assert call(c, "/snapshots/main/1", read(c)).status == 200
+    end
+
     defp scheduled(c) do
       ns = Index.ns_key(c.issuer, c.ns)
 
@@ -1507,7 +1725,7 @@ defmodule Kitsunebi.SnapshotsTest do
         assert configure(c, "/default", bad, tag).status == 400
       end
 
-      assert call(c.node, "/default/enable", c.admin, :post, "").status == 404
+      assert call(c.node, "/default/enable", c.admin, :post, "").status == 428
 
       tasks =
         for n <- [2, 3],
