@@ -138,12 +138,46 @@ defmodule Kitsunebi.Store do
     with {:ok, [info]} <- transaction([{up, hash}]), do: {:ok, info}
   end
 
+  @find_object "SELECT size, mime, on_node FROM objects WHERE ns = ?1 AND hash = ?2"
+  @add_object "INSERT INTO objects (ns, hash, size, mime, created_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+  @find_tree "SELECT 1 FROM outboards WHERE hash = ?1"
+  @add_tree "INSERT INTO outboards (hash, size) VALUES (?1, ?2)"
+  @put_chunk """
+  INSERT INTO chunks (hash, shard, offset, size) VALUES (?1, ?2, ?3, ?4)
+  ON CONFLICT (hash) DO UPDATE SET shard = excluded.shard, offset = excluded.offset
+  WHERE chunks.hash IN (SELECT chunk FROM damaged)
+  """
+  @clear_damage "DELETE FROM damaged WHERE chunk = ?1"
+  @add_part "INSERT INTO object_chunks (ns, object, idx, chunk, start) VALUES (?1, ?2, ?3, ?4, ?5)"
+  @inc_ref "UPDATE chunks SET refs = refs + 1 WHERE hash = ?1"
+  @batch_sql [
+    @find_object,
+    @add_object,
+    @find_tree,
+    @add_tree,
+    @put_chunk,
+    @clear_damage,
+    @add_part,
+    @inc_ref
+  ]
+
   defp transaction(prepared) do
     now = System.system_time(:second)
 
-    Index.transaction(fn q ->
-      {:ok, Enum.map(prepared, fn {up, hash} -> commit_one(q, up, hash, now) end)}
-    end)
+    # Подготовка один раз на пакет. Одиночная загрузка выполняет только
+    # те запросы, которые требуются для конкретного состояния объекта.
+    statements =
+      case prepared do
+        [_, _ | _] -> @batch_sql
+        _ -> []
+      end
+
+    Index.transaction(
+      fn q ->
+        {:ok, Enum.map(prepared, fn {up, hash} -> commit_one(q, up, hash, now) end)}
+      end,
+      statements
+    )
   end
 
   defp commit_one(q, up, hash, now) do
@@ -151,7 +185,7 @@ defmodule Kitsunebi.Store do
     manifest = Enum.reverse(up.manifest)
     insert_outboard(q, hash, up.outboard)
 
-    case q.("SELECT size, mime, on_node FROM objects WHERE ns = ?1 AND hash = ?2", [
+    case q.(@find_object, [
            up.ns,
            {:blob, hash}
          ]) do
@@ -177,7 +211,7 @@ defmodule Kitsunebi.Store do
         insert_chunks(q, up.fresh)
 
         q.(
-          "INSERT INTO objects (ns, hash, size, mime, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+          @add_object,
           [up.ns, {:blob, hash}, up.total, mime, now]
         )
 
@@ -189,9 +223,9 @@ defmodule Kitsunebi.Store do
   # Дерево — по содержимому, одно на узел: уже есть — свежие куски этой загрузки остаются мусором.
   # Строка есть у каждого файла, у файла в одну группу — с размером 0: дерево ему не нужно.
   defp insert_outboard(q, hash, ob) do
-    if q.("SELECT 1 FROM outboards WHERE hash = ?1", [{:blob, hash}]) == [] do
+    if q.(@find_tree, [{:blob, hash}]) == [] do
       insert_chunks(q, ob.fresh)
-      q.("INSERT INTO outboards (hash, size) VALUES (?1, ?2)", [{:blob, hash}, ob.total])
+      q.(@add_tree, [{:blob, hash}, ob.total])
 
       ob.manifest
       |> Enum.reverse()
@@ -203,7 +237,7 @@ defmodule Kitsunebi.Store do
           {:blob, chunk}
         ])
 
-        q.("UPDATE chunks SET refs = refs + 1 WHERE hash = ?1", [{:blob, chunk}])
+        q.(@inc_ref, [{:blob, chunk}])
       end)
     end
 
@@ -214,15 +248,11 @@ defmodule Kitsunebi.Store do
   defp insert_chunks(q, fresh) do
     for {chunk, shard, offset, size} <- fresh do
       q.(
-        """
-        INSERT INTO chunks (hash, shard, offset, size) VALUES (?1, ?2, ?3, ?4)
-        ON CONFLICT (hash) DO UPDATE SET shard = excluded.shard, offset = excluded.offset
-        WHERE chunks.hash IN (SELECT chunk FROM damaged)
-        """,
+        @put_chunk,
         [{:blob, chunk}, shard, offset, size]
       )
 
-      q.("DELETE FROM damaged WHERE chunk = ?1", [{:blob, chunk}])
+      q.(@clear_damage, [{:blob, chunk}])
     end
   end
 
@@ -232,11 +262,11 @@ defmodule Kitsunebi.Store do
     |> Enum.with_index()
     |> Enum.reduce(0, fn {{chunk, size}, idx}, start ->
       q.(
-        "INSERT INTO object_chunks (ns, object, idx, chunk, start) VALUES (?1, ?2, ?3, ?4, ?5)",
+        @add_part,
         [ns, {:blob, hash}, idx, {:blob, chunk}, start]
       )
 
-      q.("UPDATE chunks SET refs = refs + 1 WHERE hash = ?1", [{:blob, chunk}])
+      q.(@inc_ref, [{:blob, chunk}])
       start + size
     end)
 

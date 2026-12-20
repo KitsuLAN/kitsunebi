@@ -89,6 +89,25 @@ defmodule Kitsunebi.TorrentFileTest do
     reply
   end
 
+  test "пакет сохраняет распознавание торрента и пропускает обычные данные" do
+    ns = Kitsunebi.Index.ns_key("batch", "#{System.unique_integer([:positive])}")
+    torrent = torrent_file(v1_info())
+
+    entries =
+      for data <- ["", "other", "dictionary", torrent] do
+        {Kitsunebi.Native.blake3_hash(data), data}
+      end
+
+    for _ <- 1..2 do
+      :ok = Kitsunebi.Ingest.finish_batch(ns, entries)
+
+      for {hash, data} <- entries do
+        assert {:ok, info} = Kitsunebi.Store.stat(ns, hash)
+        assert info.mime == TorrentFile.mime() == (data == torrent)
+      end
+    end
+  end
+
   describe "parse" do
     test "a v1 file: SHA-1 of the raw info, name, size and one file" do
       info = v1_info()
