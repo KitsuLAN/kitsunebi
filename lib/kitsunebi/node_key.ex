@@ -215,4 +215,18 @@ defmodule Kitsunebi.NodeKey do
     expected = snapshot_receipt(:persistent_term.get(@secret), ns, branch, history)
     :crypto.hash_equals(expected, receipt)
   end
+
+  @doc false
+  def trial_mac(<<secret::binary-size(32)>>, ns, branch, fields) do
+    data =
+      :erlang.term_to_binary({:kitsunebi_snapshot_trial_v1, ns, branch, fields}, [:deterministic])
+
+    :crypto.mac(:hmac, :sha256, secret, data) |> Base.url_encode64(padding: false)
+  end
+
+  def valid_trial?(ns, branch, fields, mac) when is_binary(mac) and byte_size(mac) == 43 do
+    :crypto.hash_equals(trial_mac(:persistent_term.get(@secret), ns, branch, fields), mac)
+  end
+
+  def valid_trial?(_, _, _, _), do: false
 end

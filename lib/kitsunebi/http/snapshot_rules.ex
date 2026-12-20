@@ -19,6 +19,20 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
     end
   end
 
+  def trial(conn, issuer, ns, branch, id, authorized) do
+    with true <- byte_size(ns) in 1..256 and Snapshots.valid?(branch) and byte_size(id) == 22,
+         {:ok, bytes, conn} <- read_body(conn, length: 8192),
+         {:ok, receipt} when is_map(receipt) <- Jason.decode(bytes) do
+      respond(
+        conn,
+        Kitsunebi.SnapshotTrial.run(Index.ns_key(issuer, ns), branch, id, receipt, authorized)
+      )
+    else
+      {:more, _, conn} -> error(conn, 413, :too_large)
+      _ -> error(conn, 400, :bad_request)
+    end
+  end
+
   def handle(conn, issuer, ns, path, actor) do
     key = Index.ns_key(issuer, ns)
 
@@ -105,6 +119,9 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
         :precondition_failed -> 412
         :bad_request -> 400
         :storage_full -> 507
+        :passport_forbidden -> 403
+        :backup_invalid -> 403
+        r when r in [:backup_expired, :backup_stale, :report_required] -> 409
         :busy -> 503
         :preview_limit -> 413
         r when r in [:history_changed, :rule_changed, :missing_object] -> 409

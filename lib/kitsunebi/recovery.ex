@@ -10,6 +10,51 @@ defmodule Kitsunebi.Recovery do
 
   @doc "Проверка всех ревизий ветви в отдельно восстановленной локальной копии."
   def snapshot_receipt!(dir, issuer, namespace, branch) do
+    verified_branch!(dir, issuer, namespace, branch, fn _db, secret, ns, history ->
+      Kitsunebi.NodeKey.snapshot_receipt(secret, ns, branch, history)
+    end)
+  end
+
+  @doc "Подтверждение из изолированной копии для одного пробного запуска К6.4.3."
+  def snapshot_trial_receipt!(dir, issuer, namespace, branch, id, archive, created_at) do
+    check(
+      is_binary(id) and byte_size(id) == 22 and is_integer(created_at) and
+        is_binary(archive) and Regex.match?(~r/\A[a-zA-Z0-9._-]{1,128}\z/, archive),
+      :archive
+    )
+
+    verified_branch!(dir, issuer, namespace, branch, fn db, secret, ns, history ->
+      job =
+        fold(
+          db,
+          "SELECT window,deadline,etag FROM snapshot_runs WHERE ns=?1 AND branch=?2 AND id=?3",
+          [ns, branch, id],
+          nil,
+          fn row, _ -> row end
+        )
+
+      check(job != nil, :archive_run)
+      [window, deadline, etag] = job
+      now = System.system_time(:second)
+      check(window <= created_at and created_at <= now and now < deadline, :archive_time)
+
+      Kitsunebi.SnapshotTrial.receipt(
+        secret,
+        ns,
+        branch,
+        history,
+        id,
+        etag,
+        archive,
+        created_at,
+        now,
+        window,
+        deadline
+      )
+    end)
+  end
+
+  defp verified_branch!(dir, issuer, namespace, branch, issue) do
     {:ok, _} = Application.ensure_all_started(:exqlite)
     path = Path.join(dir, "index.sqlite3")
     live = Path.join(Application.fetch_env!(:kitsunebi, :data_dir), "index.sqlite3")
@@ -82,12 +127,7 @@ defmodule Kitsunebi.Recovery do
 
       check(count == map_size(objects), :snapshot_union)
 
-      Kitsunebi.NodeKey.snapshot_receipt(
-        File.read!(Path.join(dir, "node_key")),
-        ns,
-        branch,
-        history
-      )
+      issue.(db, File.read!(Path.join(dir, "node_key")), ns, history)
     end)
   end
 
