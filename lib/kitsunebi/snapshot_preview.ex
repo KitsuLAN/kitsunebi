@@ -85,6 +85,18 @@ defmodule Kitsunebi.SnapshotPreview do
     end)
   end
 
+  # Подтверждённый план не пересчитывается молча при новой публикации.
+  def scheduled(ns, branch, at, prepare, commit) do
+    locked(fn ->
+      {{history, _, _}, _} = initial = initial_state(ns, branch)
+
+      with :ok <- limit(history, @max_revisions),
+           {:ok, policy} <- prepare.(history) do
+        evaluate(ns, branch, policy, :publisher, at, {:scheduled, commit}, initial)
+      end
+    end)
+  end
+
   defp appended?({{before, pins, generation}, _}, {{current, pins, generation}, _}) do
     added = length(current) - length(before)
     added > 0 and Enum.drop(current, added) == before
@@ -177,10 +189,20 @@ defmodule Kitsunebi.SnapshotPreview do
             end
           end
 
-          if approval do
-            SnapshotRetention.commit(ns, branch, history, approval, prepare, checks)
-          else
-            with {:ok, result, _} <- Index.readonly_snapshot(prepare, checks), do: {:ok, result}
+          case approval do
+            nil ->
+              with {:ok, result, _} <- Index.readonly_snapshot(prepare, checks), do: {:ok, result}
+
+            {:scheduled, commit} ->
+              Index.transaction(
+                fn q ->
+                  with {:ok, result, objects} <- prepare.(q), do: commit.(q, result, objects)
+                end,
+                checks
+              )
+
+            manual ->
+              SnapshotRetention.commit(ns, branch, history, manual, prepare, checks)
           end
         end
       end

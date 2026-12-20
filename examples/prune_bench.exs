@@ -4,6 +4,8 @@ unless Mix.env() == :test and
          not Enum.any?(System.get_env(), fn {k, _} -> String.starts_with?(k, "KITSUNEBI_") end),
        do: raise("isolated test only")
 
+Code.require_file("scheduled_prune.exs", __DIR__)
+
 defmodule PruneBench do
   alias Kitsunebi.{
     Index,
@@ -275,29 +277,34 @@ defmodule PruneBench do
     true = length(plan.candidates) == revs - keep
     now = System.system_time(:second)
 
-    token =
-      Passport.sign(
-        %{
-          "iss" => issuer,
-          "namespace" => "trial",
-          "action" => "snapshot:prune",
-          "branch" => @branch,
-          "resource" => "prune:" <> plan.plan,
-          "iat" => now,
-          "exp" => now + 600
-        },
-        key
-      )
+    apply_plan =
+      if args["scheduled"] do
+        ScheduledPrune.request("http://127.0.0.1:#{port}", issuer, key, "trial", receipt)
+      else
+        token =
+          Passport.sign(
+            %{
+              "iss" => issuer,
+              "namespace" => "trial",
+              "action" => "snapshot:prune",
+              "branch" => @branch,
+              "resource" => "prune:" <> plan.plan,
+              "iat" => now,
+              "exp" => now + 600
+            },
+            key
+          )
 
-    apply_plan = fn ->
-      Req.post!("http://127.0.0.1:#{port}/v1/ns/trial/snapshots/main/prune",
-        headers: [{"authorization", "Bearer " <> token}],
-        json: %{plan: plan.plan, as_of: plan.as_of, backup: receipt, policy: policy},
-        retry: false,
-        redirect: false,
-        receive_timeout: 180_000
-      )
-    end
+        fn ->
+          Req.post!("http://127.0.0.1:#{port}/v1/ns/trial/snapshots/main/prune",
+            headers: [{"authorization", "Bearer " <> token}],
+            json: %{plan: plan.plan, as_of: plan.as_of, backup: receipt, policy: policy},
+            retry: false,
+            redirect: false,
+            receive_timeout: 180_000
+          )
+        end
+      end
 
     if mode == "full" do
       original = fingerprint(ns)
@@ -365,14 +372,18 @@ issuer = Kitsunebi.Passport.issuer(pub)
 
 result =
   if phase == "receipt" do
-    Kitsunebi.Recovery.snapshot_receipt!(path, issuer, "trial", "main")
+    if args["scheduled"],
+      do: ScheduledPrune.receipt(path, issuer, "trial", args["job"]),
+      else: Kitsunebi.Recovery.snapshot_receipt!(path, issuer, "trial", "main")
   else
     ns = PruneBench.start(path, issuer)
+    if args["scheduled"], do: ScheduledPrune.configure(issuer, args["trial"])
 
     result =
       case phase do
         "seed" ->
-          PruneBench.seed(ns, issuer, args["files"], args["revisions"], args["unique"])
+          data = PruneBench.seed(ns, issuer, args["files"], args["revisions"], args["unique"])
+          if args["scheduled"], do: ScheduledPrune.seed(ns, issuer, hd(args["keep"])), else: data
 
         mode when mode in ["full", "normal"] ->
           PruneBench.run(ns, issuer, key, mode, args)

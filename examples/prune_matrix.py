@@ -21,7 +21,10 @@ def main():
                         help="one unique root per revision, with a shared child")
     parser.add_argument("--keep", type=int, nargs="+", default=[1],
                         help="keep_last values, tested on the same cold copy")
+    parser.add_argument("--scheduled", action="store_true")
     args = parser.parse_args()
+    if args.scheduled and len(args.keep) != 1:
+        parser.error("scheduled runs require one --keep per archive")
     if args.unique and (args.files != 2 * args.revisions or args.files < 100):
         parser.error("--unique requires two files per revision and at least 100 files")
     if not args.unique and args.keep != [1]:
@@ -51,7 +54,11 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="prune-") as work:
         source = Path(work) / "cold"
-        print(phase("seed", source), flush=True)
+        seeded = phase("seed", source)
+        if args.scheduled:
+            state["job"] = seeded
+        else:
+            print(seeded, flush=True)
         started = time.monotonic()
         state["receipt"] = phase("receipt", source)
         print("receipt_seconds", round(time.monotonic() - started, 3), flush=True)

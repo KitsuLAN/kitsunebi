@@ -8,6 +8,18 @@ defmodule Kitsunebi.SnapshotRuns do
   def schema do
     [
       """
+      CREATE TABLE IF NOT EXISTS snapshot_activations (
+        ns INTEGER NOT NULL, branch TEXT NOT NULL, etag TEXT NOT NULL, generation TEXT NOT NULL,
+        actor TEXT NOT NULL, delegated INTEGER NOT NULL, epoch TEXT NOT NULL,
+        PRIMARY KEY(ns,branch))
+      """,
+      """
+      CREATE TABLE IF NOT EXISTS snapshot_run_receipts (
+        id TEXT PRIMARY KEY NOT NULL, ns INTEGER NOT NULL, branch TEXT NOT NULL,
+        plan TEXT NOT NULL, request TEXT NOT NULL, actor TEXT NOT NULL, removed INTEGER NOT NULL,
+        committed INTEGER NOT NULL)
+      """,
+      """
       CREATE TABLE IF NOT EXISTS snapshot_windows (
         ns INTEGER NOT NULL, branch TEXT NOT NULL, last_window INTEGER NOT NULL,
         PRIMARY KEY(ns,branch)) WITHOUT ROWID

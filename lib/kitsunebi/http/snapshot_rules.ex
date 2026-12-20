@@ -2,7 +2,31 @@
 defmodule Kitsunebi.HTTP.SnapshotRules do
   @moduledoc false
   import Plug.Conn
-  alias Kitsunebi.{Index, Passport, SnapshotRules, Snapshots}
+  alias Kitsunebi.{Index, Passport, SnapshotApply, SnapshotRules, Snapshots}
+
+  def publisher(%{method: "POST"} = conn, token, ns, ["branches", branch, "runs", id, "apply"]) do
+    case Passport.snapshot(token, "retention:apply", ns, branch) do
+      {:ok, claims} ->
+        authorized = fn ->
+          Passport.snapshot(token, "retention:apply", ns, branch) == {:ok, claims}
+        end
+
+        confirm(
+          conn,
+          claims["iss"],
+          ns,
+          branch,
+          id,
+          "apply",
+          {:publisher, claims["iss"]},
+          authorized,
+          claims["resource"]
+        )
+
+      _ ->
+        error(conn, 403, :passport_forbidden)
+    end
+  end
 
   def publisher(conn, token, ns, path) do
     branch =
@@ -19,14 +43,21 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
     end
   end
 
-  def trial(conn, issuer, ns, branch, id, authorized) do
+  def confirm(conn, issuer, ns, branch, id, action, actor, authorized, resource \\ nil) do
     with true <- byte_size(ns) in 1..256 and Snapshots.valid?(branch) and byte_size(id) == 22,
          {:ok, bytes, conn} <- read_body(conn, length: 8192),
-         {:ok, receipt} when is_map(receipt) <- Jason.decode(bytes) do
-      respond(
-        conn,
-        Kitsunebi.SnapshotTrial.run(Index.ns_key(issuer, ns), branch, id, receipt, authorized)
-      )
+         {:ok, body} when is_map(body) <- Jason.decode(bytes) do
+      key = Index.ns_key(issuer, ns)
+
+      result =
+        cond do
+          resource != nil and resource != body["plan"] -> {:error, :passport_forbidden}
+          action == "trial" -> Kitsunebi.SnapshotTrial.run(key, branch, id, body, authorized)
+          action == "plan" -> SnapshotApply.plan(key, branch, id, body, authorized)
+          action == "apply" -> SnapshotApply.execute(key, branch, id, body, actor, authorized)
+        end
+
+      respond(conn, result)
     else
       {:more, _, conn} -> error(conn, 413, :too_large)
       _ -> error(conn, 400, :bad_request)
@@ -62,7 +93,11 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
   defp dispatch(%{method: "GET"} = conn, key, branch, [], _) do
     rule = SnapshotRules.get(key, branch)
     next = Kitsunebi.SnapshotScheduler.next_window(rule, System.system_time(:second))
-    respond(conn, {:ok, Map.put(rule, :next_window, next)})
+
+    respond(
+      conn,
+      {:ok, Map.merge(rule, %{next_window: next, activation: SnapshotApply.settings(key, rule)})}
+    )
   end
 
   defp dispatch(%{method: "POST"} = conn, key, branch, ["preview"], _) do
@@ -77,6 +112,18 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
   end
 
   defp dispatch(conn, _, _, _, nil), do: error(conn, 403, :passport_forbidden)
+
+  defp dispatch(%{method: "POST"} = conn, key, branch, ["enable"], actor) do
+    with [tag] <- get_req_header(conn, "if-match"),
+         [] <- get_req_header(conn, "if-none-match"),
+         {:ok, bytes, conn} <- read_body(conn, length: 1024),
+         {:ok, body} <- Jason.decode(bytes) do
+      respond(conn, SnapshotApply.enable(key, branch, actor, tag, body))
+    else
+      [] -> error(conn, 428, :precondition_required)
+      _ -> error(conn, 400, :bad_request)
+    end
+  end
 
   defp dispatch(%{method: "PUT"} = conn, key, branch, [], actor) do
     with {:ok, bytes, conn} <- read_body(conn, length: 8192),
@@ -119,6 +166,8 @@ defmodule Kitsunebi.HTTP.SnapshotRules do
         :precondition_failed -> 412
         :bad_request -> 400
         :storage_full -> 507
+        :retention_disabled -> 403
+        r when r in [:review_required, :already_applied, :no_changes] -> 409
         :passport_forbidden -> 403
         :backup_invalid -> 403
         r when r in [:backup_expired, :backup_stale, :report_required] -> 409

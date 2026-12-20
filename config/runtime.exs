@@ -109,3 +109,14 @@ if System.get_env("KITSUNEBI_TRUSTED_PROXIES", "") != "",
 
 if config_env() == :prod and is_nil(System.get_env("KITSUNEBI_PORT")),
   do: config(:kitsunebi, port: 4200)
+
+# К6.4.4. Внешнее разрешение хостера. После восстановления сменить поколение.
+if epoch = set.("KITSUNEBI_RETENTION_EPOCH") do
+  unless Regex.match?(~r/\A[0-9a-f]{32,64}\z/, epoch),
+    do: raise("invalid KITSUNEBI_RETENTION_EPOCH")
+
+  count = String.to_integer(System.get_env("KITSUNEBI_RETENTION_MAX_REMOVE", "1000"))
+  percent = String.to_integer(System.get_env("KITSUNEBI_RETENTION_MAX_PERCENT", "10"))
+  unless count in 1..50_000 and percent in 1..100, do: raise("invalid retention limits")
+  config :kitsunebi, :retention_apply, {epoch, count, percent}
+end

@@ -84,6 +84,11 @@ defmodule Kitsunebi.SnapshotRules do
             ]
           )
 
+          q.(
+            "DELETE FROM snapshot_activations WHERE ns=?1 AND (branch=?2 OR (?2='' AND ?3=1))",
+            [ns, branch, if(paused, do: 1, else: 0)]
+          )
+
           # Смена шаблона отменяет только наследуемые задания.
           # Пауза пространства останавливает и самостоятельные ветви.
           q.(

@@ -64,7 +64,7 @@ defmodule Kitsunebi.Passport do
          (branch == "*" or Kitsunebi.Snapshots.valid?(branch)) and
          ((action in ["snapshot:read", "snapshot:preview", "retention:read"] and
              is_nil(claims["resource"])) or
-            (action in ["snapshot:pin", "snapshot:prune"] and branch != "*" and
+            (action in ["snapshot:pin", "snapshot:prune", "retention:apply"] and branch != "*" and
                is_binary(claims["resource"])) or
             (action == "snapshot:write" and is_binary(author) and byte_size(author) in 1..128 and
                String.trim(author) != "")) do
@@ -173,6 +173,8 @@ defmodule Kitsunebi.Passport do
 
   # На редких запросах панели читаем списки заново, чтобы отзыв действовал
   # даже при двух заменах файла в одну секунду.
+  def administrator?(issuer), do: issuer in role_issuers(:admin_issuers, :admin_issuers_file)
+
   defp role_issuers(key, file_key) do
     configured = Application.get_env(:kitsunebi, key, [])
 

@@ -405,6 +405,10 @@ defmodule Kitsunebi.Index do
       error ->
         Sqlite3.execute(conn, "ROLLBACK")
         {:reply, {:error, transaction_error(error)}, conn}
+    catch
+      {:rollback, reason} ->
+        :ok = Sqlite3.execute(conn, "ROLLBACK")
+        {:reply, {:error, reason}, conn}
     end
   end
 

@@ -27,14 +27,9 @@ defmodule Kitsunebi.SnapshotTrial do
   end
 
   def run(ns, branch, id, receipt, authorize) when is_map(receipt) do
-    {mac, fields} = Map.pop(receipt, "mac")
     now = System.system_time(:second)
 
-    with true <-
-           (fields["run"] == id and NodeKey.valid_trial?(ns, branch, fields, mac)) ||
-             {:error, :backup_invalid},
-         :ok <- fresh(fields, now),
-         {:ok, rule} <- Index.readonly_snapshot(&context(&1, ns, branch, fields)) do
+    with {:ok, fields, rule} <- verify(ns, branch, id, receipt) do
       prepare = fn history ->
         with :ok <- fresh(fields, System.system_time(:second)),
              do: protect(history, fields, rule.effective["policy"])
@@ -57,7 +52,20 @@ defmodule Kitsunebi.SnapshotTrial do
 
   def run(_, _, _, _, _), do: {:error, :bad_request}
 
-  defp fresh(fields, now) do
+  def verify(ns, branch, id, receipt) do
+    {mac, fields} = Map.pop(receipt, "mac")
+    now = System.system_time(:second)
+
+    with true <-
+           (fields["run"] == id and NodeKey.valid_trial?(ns, branch, fields, mac)) ||
+             {:error, :backup_invalid},
+         :ok <- fresh(fields, now),
+         {:ok, rule} <- Index.readonly_snapshot(&context(&1, ns, branch, fields)) do
+      {:ok, fields, rule}
+    end
+  end
+
+  def fresh(fields, now) do
     cond do
       fields["created_at"] < fields["window"] or fields["created_at"] > fields["checked_at"] or
         fields["checked_at"] > now or now >= fields["expires_at"] or now >= fields["deadline"] ->
@@ -71,7 +79,7 @@ defmodule Kitsunebi.SnapshotTrial do
     end
   end
 
-  defp context(q, ns, branch, fields) do
+  def context(q, ns, branch, fields) do
     rule = SnapshotRules.read(q, ns, branch)
 
     case q.(
@@ -101,7 +109,7 @@ defmodule Kitsunebi.SnapshotTrial do
     end
   end
 
-  defp protect(history, fields, policy) do
+  def protect(history, fields, policy) do
     boundary = fields["head"]
     {newer, archived} = Enum.split_while(history, fn [rev | _] -> rev > boundary end)
 
