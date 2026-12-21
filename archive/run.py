@@ -20,6 +20,8 @@ import sys
 import tempfile
 import time
 
+import archive_policy
+
 
 def now():
     return int(time.time())
@@ -95,8 +97,11 @@ def helper(work, timeout, **job):
     return result
 
 
-def restic(work, timeout, *args):
+def restic(repo, work, timeout, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KITSUNEBI_")}
+    # Freeze the configured backend for the whole cycle, including forget.
+    env.pop("RESTIC_REPOSITORY_FILE", None)
+    env["RESTIC_REPOSITORY"] = repo
     return execute(["restic", "--no-cache", *args], work, env, timeout)
 
 
@@ -251,31 +256,44 @@ def cycle():
                     step = "stage"
                     created = stage(work, source, traffic, timeout)
                     step = "backup"
-                    rows = restic(work, timeout, "backup", "--json", "--tag", "kitsunebi", "node")
+                    rows = restic(repo, work, timeout, "backup", "--json", "--tag", "kitsunebi", "node")
                     archive, = [r["snapshot_id"] for r in map(json.loads, rows)
                                 if r.get("message_type") == "summary"]
                     require(re.fullmatch("[a-f0-9]{64}", archive))
                     step = "check"
-                    restic(work, timeout, "check")
+                    restic(repo, work, timeout, "check")
                     step = "restore"
                     restored = work / "restored"
                     restored.mkdir()
-                    restic(work, timeout, "restore", archive, "--verify", "--target", str(restored))
+                    restic(repo, work, timeout, "restore", archive, "--verify", "--target", str(restored))
                     step = "verify"
                     dest = restored / "node"
                     require((dest / "node_key").read_bytes() == (work / "node/node_key").read_bytes())
                     result = helper(work, timeout, op="verify", dest=dest, targets=targets,
                                     archive=archive, created=created)
                     step = "publish"
+                    verified = now()
                     save(state / "verified.json", dict(result, archive=archive, created_at=created,
-                                                       verified_at=now()))
-                status = {"status": "verified", "started": started, "finished": now(),
+                                                       verified_at=verified))
+                    catalog = archive_policy.remember(state, (dest / "node_key").read_bytes(),
+                                                      archive, created, verified, save)
+                status = {"status": "verified", "started": started,
                           "targets": len(targets), "receipts": sum(bool(r) for r in result["receipts"].values())}
                 settings = os.environ.get("KITSUNEBI_ARCHIVE_APPLY_FILE")
                 if settings:
                     step = "retention"
                     status["removed"] = apply_retention(settings, state, targets, result["receipts"],
                                                        archive, min(timeout, 180))
+                policy = os.environ.get("KITSUNEBI_ARCHIVE_POLICY_FILE")
+                if policy:
+                    step = "archive_policy"
+                    with tempfile.TemporaryDirectory(prefix="run-", dir=state) as directory:
+                        def command(*args):
+                            return restic(repo, Path(directory), timeout, *args)
+
+                        status["archive_policy"] = archive_policy.process(
+                            policy, state, catalog, archive, command, save)
+                status["finished"] = now()
                 save(state / "status.json", status)
                 print(json.dumps(status), flush=True)
                 return 0

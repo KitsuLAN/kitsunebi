@@ -22,6 +22,10 @@ def docker(*args):
 @contextlib.contextmanager
 def garage(root):
     name = "k646-" + secrets.token_hex(8)
+    mounts = []
+    if os.getenv("MEASURE_GARAGE"):
+        (root/"blocks").mkdir()
+        mounts = ["-v", f"{root / 'blocks'}:/var/lib/garage/data"]
     config = root / "garage.toml"
     config.write_text(f'''metadata_dir = "/var/lib/garage/meta"
 data_dir = "/var/lib/garage/data"
@@ -40,6 +44,7 @@ root_domain = ".s3.garage.localhost"
         cleanup.callback(docker, "network", "rm", network)
         cid = docker("run", "-d", "--pull=never", "--network", name,
                      "--network-alias", "store", "-p", "127.0.0.1::3900",
+                     *mounts,
                      "-v", f"{config}:/etc/garage.toml:ro",
                      "dxflrs/garage:v2.5.0", "/garage", "server")
         cleanup.callback(docker, "rm", "-fv", cid)
@@ -118,8 +123,8 @@ exec docker run --rm --pull=never --network "$TRIAL_NETWORK" -v "$PWD:$PWD" -w "
     cold.mkdir()
 
     def restic(*args):
-        subprocess.run(["restic", *args], cwd=cold, env=job_env, check=True,
-                       capture_output=True, text=True, timeout=180)
+        return subprocess.run(["restic", *args], cwd=cold, env=job_env, check=True,
+                              capture_output=True, text=True, timeout=180).stdout
 
     restic("init")
     # Keep the HTTP writer open while the external service takes the backup.
@@ -172,7 +177,60 @@ exec docker run --rm --pull=never --network "$TRIAL_NETWORK" -v "$PWD:$PWD" -w "
             watchdog.cancel()
             if server.poll() is None:
                 server.kill()
+    if os.getenv("MEASURE_GARAGE"):
+        def usage():
+            stats = []
+            for p in (root/"blocks").rglob("*"):
+                # Garage unlinks files concurrently with the measurement.
+                with contextlib.suppress(FileNotFoundError):
+                    if p.is_file():
+                        stats.append(p.stat())
+            return dict(files=len(stats), bytes=sum(s.st_size for s in stats),
+                        allocated=sum(s.st_blocks * 512 for s in stats))
+
+        before = usage()
+        print("before", before, flush=True)
+        assert before["allocated"] > result["forecast"]
+        start = time.monotonic()
+        compact = phase("compact")
+        assert compact["usage"] == result["after_gc"]
+        with contextlib.closing(sqlite3.connect(live/"index.sqlite3")) as db:
+            assert db.execute("SELECT count(*) FROM shards WHERE retired_at IS NOT NULL").fetchone() == (0,)
+            remaining, = db.execute("SELECT count(*) FROM shards WHERE sealed=1 AND length>0").fetchone()
+            assert count - remaining == compact["retired"]
+        print("retired", compact["retired"], "immediate", usage(), flush=True)
+        last = None
+        while True:
+            current = usage()
+            elapsed = int(time.monotonic()-start)
+            if current != last or elapsed % 60 < 5:
+                print(elapsed, current, flush=True)
+                last = current
+            # Seed data is incompressible. Allow one 64 KiB chunk of variation
+            # for filesystem allocation rounding and the small inline object.
+            freed = before["allocated"] - current["allocated"]
+            if freed >= result["forecast"] - 65536:
+                assert current["files"] < before["files"]
+                print("freed", freed, "elapsed", elapsed, flush=True)
+                break
+            assert elapsed < 3900, "Garage has not released the blocks"
+            time.sleep(5)
     assert phase("live") == result["after_gc"]
+    if os.getenv("TEST_ARCHIVE_POLICY"):
+        # Keep the recovery point used for branch deletion. Retire only
+        # the redundant first backup, then restore the pinned archive.
+        config = root / "policy.json"
+        repo = json.loads(restic("cat", "config"))["id"]
+        config.write_text(json.dumps(dict(mode="auto", repository=repo,
+                                          pins=[report["archive"]], max_percent=50,
+                                          daily=0, weekly=0, monthly=0)))
+        verify_only["KITSUNEBI_ARCHIVE_POLICY_FILE"] = str(config)
+        run = subprocess.run([sys.executable, "archive/run.py"], env=verify_only,
+                             capture_output=True, text=True, timeout=240, check=True)
+        print(run.stdout, flush=True)
+        assert json.loads(run.stdout)["archive_policy"]["forgotten"] == 1
+        latest = json.loads((state/"verified.json").read_bytes())["archive"]
+        assert {r["id"] for r in json.loads(restic("snapshots", "--json"))} == {latest, report["archive"]}
     restic("check", "--read-data")
     restic("restore", report["archive"], "--verify", "--target", str(cold))
     docker("stop", cid)

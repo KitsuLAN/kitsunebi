@@ -285,7 +285,7 @@ defmodule RetentionTrial do
       # Only the disposable Garage test can start with remote shards.
       # Offline restore always verifies all files before starting the server.
       if s3 = state["garage"] do
-        true = phase in ["seed", "clean", "live", "serve"]
+        true = phase in ["seed", "clean", "live", "serve", "compact"]
         port = s3["port"]
         true = is_integer(port) and port in 1024..65535
 
