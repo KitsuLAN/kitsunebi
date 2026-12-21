@@ -108,9 +108,15 @@ defmodule Kitsunebi.Retention do
   Состояние роя файла для клиента: есть ли копия на узле, сколько раздают и качают, ход сбора из роя
   (Ш6д) — `recall` с `progress` или `nil`.
   """
-  def swarm_status(hash, info) do
-    %{on_node: info.on_node, recall: Recall.progress(hash)}
-    |> Map.merge(Tracker.counts(Torrent.swarms(hash)))
+  def swarm_status(ns, hash, info) do
+    recall =
+      case Recall.progress(hash) do
+        nil -> nil
+        job -> Map.take(job, [:progress])
+      end
+
+    %{on_node: info.on_node, recall: recall}
+    |> Map.merge(Tracker.counts(Torrent.swarms(hash), ns))
   end
 
   # Хеши торрента — до отпуска: копия без них ушла бы безвозвратно.

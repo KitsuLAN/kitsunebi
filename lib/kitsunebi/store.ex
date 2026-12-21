@@ -996,6 +996,8 @@ defmodule Kitsunebi.Store do
       q.("DELETE FROM torrent_infos WHERE hash NOT IN (SELECT hash FROM objects)", [])
       q.("DELETE FROM previews WHERE expires_at <= ?1", [System.system_time(:second)])
 
+      q.("DELETE FROM swarm_keys WHERE expires<=?1", [System.system_time(:second)])
+
       # Пробы живут сутки; неделя — с запасом для журнала.
       q.("DELETE FROM probes WHERE at <= ?1 OR hash NOT IN (SELECT hash FROM objects)", [
         System.system_time(:second) - 7 * 86_400

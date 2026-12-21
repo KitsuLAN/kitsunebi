@@ -216,7 +216,9 @@ defmodule Kitsunebi.RecallTest do
     assert get_resp_header(ranged, "content-range") == ["bytes 1000-599999/600000"]
 
     # Пока идёт сбор, раздающие получают адрес пира узла, а анонсы — чаще.
-    pass = ctx.sign.(ctx.ns, %{"action" => "cas:swarm", "resource" => "*"})
+    pass =
+      ctx.sign.(ctx.ns, %{"action" => "cas:swarm2", "epoch" => 0, "resource" => "blake3:" <> hex})
+
     assert Recall.active_swarm?(swarm)
     assert %{progress: 0.5} = Recall.progress(hash)
 
@@ -242,7 +244,9 @@ defmodule Kitsunebi.RecallTest do
     seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 2)
     assert {:stream, _} = Recall.serve(hash)
 
-    pass = ctx.sign.(ctx.ns, %{"action" => "cas:swarm", "resource" => "*"})
+    pass =
+      ctx.sign.(ctx.ns, %{"action" => "cas:swarm2", "epoch" => 0, "resource" => "blake3:" <> hex})
+
     {:ok, %{v1: v1}} = Torrent.info(Index.ns_key(ctx.issuer, ctx.ns), hash, "file.bin")
 
     query =

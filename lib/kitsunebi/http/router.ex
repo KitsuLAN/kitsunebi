@@ -16,7 +16,7 @@ defmodule Kitsunebi.HTTP.Router do
     `{size, mime, refs, meta}`. `POST …/blob/{blake3}/copy` — ссылка на файл из неймспейса `from`
     паспорта (`cas:copy`, пересылка Р351): копия на тех же кусках, ответ — как у `ref`.
   - `GET …/blob/{blake3}/torrent?passport=&name=` — `.torrent` файла (Ш6б) по пропуску в рой
-    (`cas:swarm`); в нём трекер и веб-сид с тем же пропуском.
+    (`cas:swarm2`); в нём трекер и веб-сид с тем же пропуском.
   - `GET /v1/ns/{неймспейс}/swarm/{пропуск}/announce` — анонс трекера (BEP 3, 7, 23): рои файлов
     неймспейса и чужих торрентов, которые сводит ядро (Р357 KitsuLAN).
   - `POST /v1/ns/{неймспейс}/tracked/{хеш анонса}/ref` и `…/unref` — ссылки ядра на чужой торрент
@@ -62,6 +62,7 @@ defmodule Kitsunebi.HTTP.Router do
     Ingest,
     Mime,
     NodeKey,
+    SwarmGrant,
     Passport,
     Peer,
     Previews,
@@ -328,9 +329,13 @@ defmodule Kitsunebi.HTTP.Router do
   # Состояние роя (Ш6г, Р230): есть ли копия на узле, сколько раздают и качают.
   get "/v1/ns/:ns/blob/:hex/swarm" do
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, claims} <- authorize(conn, "cas:swarm", ns, hash),
+         {:ok, claims} <- SwarmGrant.status(credential(conn), ns, hash, hex),
          {:ok, info} <- Store.stat(Quota.bind(claims["iss"], ns), hash) do
-      json(conn, 200, Retention.swarm_status(hash, info))
+      json(
+        put_resp_header(conn, "cache-control", "private, no-store"),
+        200,
+        Retention.swarm_status(Index.ns_key(claims["iss"], ns), hash, info)
+      )
     else
       :bad_hash -> send_resp(conn, 404, "")
       :not_found -> error(conn, 404, "not_found")
@@ -343,21 +348,27 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   get "/v1/ns/:ns/swarm/:pass/blob/:hex" do
-    serve(conn, ns, hex, check(pass, "cas:swarm", ns, nil))
+    serve(conn, ns, hex, SwarmGrant.file(pass, ns, hex, :file))
   end
 
   head "/v1/ns/:ns/swarm/:pass/blob/:hex" do
-    serve(conn, ns, hex, check(pass, "cas:swarm", ns, nil))
+    serve(conn, ns, hex, SwarmGrant.file(pass, ns, hex, :file))
   end
 
   # Короткий ключ узла (Р366 KitsuLAN): паспорт — только в заголовке, в адресе его и нужно избежать.
+  post "/v1/ns/:ns/swarm/revoke" do
+    case SwarmGrant.revoke(header_passport(conn), ns) do
+      :ok -> json(conn, 200, %{revoked: true})
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
   post "/v1/ns/:ns/key" do
     with token when is_binary(token) <- header_passport(conn),
-         {:ok, claims} <- Passport.verify_exchange(token, ns),
-         {:ok, key} <- NodeKey.mint(claims) do
+         {:ok, claims, key} <- SwarmGrant.exchange(token, ns) do
       conn
       |> put_resp_header("cache-control", "no-store")
-      |> json(200, %{key: key, expires_at: claims["exp"]})
+      |> json(200, %{key: key, expires_at: Map.get(claims, "exp", 0)})
     else
       nil -> deny(conn, :invalid)
       {:error, :unsupported} -> error(conn, 400, "key_unsupported")
@@ -904,15 +915,6 @@ defmodule Kitsunebi.HTTP.Router do
       else: Passport.verify(token, action, ns, hash)
   end
 
-  # Пропуск в рой для адресов `.torrent` (трекер, веб-сид): ключ узла по полям проверенного запроса
-  # (Р366 KitsuLAN); паспорт, ключа из которого не выйдет, — как пришёл.
-  defp swarm_pass(conn, claims) do
-    case NodeKey.mint(claims) do
-      {:ok, key} -> key
-      {:error, :unsupported} -> credential(conn)
-    end
-  end
-
   # --- Проверяемая отдача (Р301) ---
 
   defp tree(conn, ns, hex, kind) do
@@ -964,10 +966,13 @@ defmodule Kitsunebi.HTTP.Router do
   # только браузеру того, кто скачал.
   defp private_cache(conn, claims) do
     conn = Traffic.attach(conn, claims["iss"])
-    if claims["action"] == "snapshot:read", do: assign(conn, :snapshot, true), else: conn
+
+    if claims["action"] in ["snapshot:read", "cas:swarm2"],
+      do: assign(conn, :sensitive, true),
+      else: conn
   end
 
-  defp cache_control(%{assigns: %{snapshot: true}}), do: "private, no-store"
+  defp cache_control(%{assigns: %{sensitive: true}}), do: "private, no-store"
   defp cache_control(%{assigns: %{public: true}}), do: "public, max-age=31536000, immutable"
   defp cache_control(_conn), do: "private, max-age=31536000, immutable"
 
@@ -1056,7 +1061,7 @@ defmodule Kitsunebi.HTTP.Router do
     conn = fetch_query_params(conn)
 
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, claims} <- authorize(conn, "cas:swarm", ns, hash),
+         {:ok, claims} <- SwarmGrant.file(credential(conn), ns, hex, :file),
          ns_key = Quota.bind(claims["iss"], ns),
          {:ok, info} <- Store.stat(ns_key, hash),
          name = Torrent.clean_name(conn.query_params["name"] || hex),
@@ -1065,12 +1070,13 @@ defmodule Kitsunebi.HTTP.Router do
              {ns, ns_key},
              hash,
              name,
-             swarm_pass(conn, claims),
+             SwarmGrant.key(credential(conn), claims),
              Address.base_url(conn),
              info.on_node
            ) do
       conn
       |> secure_headers()
+      |> put_resp_header("cache-control", "private, no-store")
       |> put_resp_content_type("application/x-bittorrent", nil)
       |> put_resp_header(
         "content-disposition",
@@ -1091,19 +1097,25 @@ defmodule Kitsunebi.HTTP.Router do
     conn = fetch_query_params(conn)
 
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, claims} <- authorize(conn, "cas:swarm", ns, hash),
+         {:ok, claims} <- SwarmGrant.file(credential(conn), ns, hex, :tracked),
          ns_key = Quota.bind(claims["iss"], ns),
          {:ok, info} <- Store.stat(ns_key, hash),
          {:ok, meta} <- foreign_torrent(info),
          :ok <- tracked?(ns_key, meta),
+         :ok <-
+           if(claims["resource"] == "btih:" <> String.slice(meta["v1"] || meta["v2"], 0, 40),
+             do: :ok,
+             else: {:error, :forbidden}
+           ),
          {:ok, data} <- torrent_bytes(ns_key, hash, info),
          announce =
-           "#{Address.base_url(conn)}/v1/ns/#{ns}/swarm/#{swarm_pass(conn, claims)}/announce",
+           "#{Address.base_url(conn)}/v1/ns/#{ns}/swarm/#{SwarmGrant.key(credential(conn), claims)}/announce",
          {:ok, torrent} <- TorrentFile.with_tracker(data, announce) do
       name = Torrent.clean_name(meta["name"])
 
       conn
       |> secure_headers()
+      |> put_resp_header("cache-control", "private, no-store")
       |> put_resp_content_type(TorrentFile.mime(), nil)
       |> put_resp_header(
         "content-disposition",
@@ -1198,15 +1210,12 @@ defmodule Kitsunebi.HTTP.Router do
   defp announce(conn, ns, token) do
     query = raw_query(conn.query_string)
 
-    with {:ok, claims} <- check(token, "cas:swarm", ns, nil),
+    with {:ok, claims} <- SwarmGrant.verify(token, ns),
          ns_key = Quota.bind(claims["iss"], ns),
          {:ok, peer} <- announced_peer(conn, query),
-         {:ok, hash, swarm} <- swarm_of(ns_key, query["info_hash"]) do
-      # Чей пропуск — тот человек; без `sub` — каждый клиент сам по себе. Рой — по ключу неймспейса:
-      # у неймспейсов двух инстансов с одним именем рои разные (Р300).
-      result =
-        Tracker.announce({ns_key, swarm}, Map.put(peer, :person, claims["sub"] || peer.peer_id))
-
+         {:ok, hash, swarm} <- swarm_of(ns_key, query["info_hash"]),
+         :ok <- if(SwarmGrant.matches?(claims, hash, swarm), do: :ok, else: {:error, :forbidden}),
+         {:ok, result} <- Tracker.register({ns_key, swarm}, peer, claims) do
       {v4, v6} =
         result.peers
         |> with_node_peer(swarm)

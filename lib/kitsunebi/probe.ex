@@ -61,6 +61,10 @@ defmodule Kitsunebi.Probe do
     named
     |> Enum.map(&elem(&1, 1))
     |> Tracker.peers()
+    |> Enum.map(fn
+      %{person: {issuer, sub}} = p -> %{p | person: Jason.encode!([issuer, sub])}
+      p -> p
+    end)
     |> Enum.filter(&(&1.left == 0 and not MapSet.member?(probed, &1.person)))
     |> Enum.uniq_by(& &1.person)
     |> Enum.count(fn peer ->

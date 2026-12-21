@@ -43,7 +43,8 @@ defmodule Kitsunebi.Tracker do
     if peer.event == "stopped" do
       :ets.delete(@table, key)
     else
-      :ets.insert(@table, {key, peer.ip, peer.port, peer.left, now + 2 * interval(), peer.person})
+      ttl = min(2 * interval(), Map.get(peer, :ttl, 2 * interval()))
+      :ets.insert(@table, {key, peer.ip, peer.port, peer.left, now + ttl, peer.person})
     end
 
     peers =
@@ -71,13 +72,13 @@ defmodule Kitsunebi.Tracker do
   Считаются люди (`sub` пропуска), а не клиенты: два клиента одного человека — одна копия, а не
   здоровый рой. Раздаёт хоть одним клиентом — раздающий.
   """
-  def counts(swarms) do
+  def counts(swarms, namespace \\ :_) do
     now = System.monotonic_time(:second)
 
     people =
       for swarm <- swarms,
           {_, _, _, left, expires, person} <-
-            :ets.match_object(@table, {{{:_, swarm}, :_}, :_, :_, :_, :_, :_}),
+            :ets.match_object(@table, {{{namespace, swarm}, :_}, :_, :_, :_, :_, :_}),
           expires > now,
           reduce: %{} do
         acc -> Map.update(acc, person, left, &min(&1, left))
@@ -127,6 +128,44 @@ defmodule Kitsunebi.Tracker do
           :ets.match_object(@table, {{{:_, swarm}, :_}, :_, :_, :_, :_, :_}),
         expires > now,
         do: %{swarm: swarm, ip: ip, port: port, left: left, person: person}
+  end
+
+  # Упорядочиваем публикацию адреса и отзыв. Проверяем поколение ещё раз
+  # внутри процесса, чтобы запоздавший анонс не вернул отозванный адрес.
+  def register(swarm, peer, c), do: GenServer.call(__MODULE__, {:register, swarm, peer, c})
+  def revoke(ns, sub, epoch), do: GenServer.call(__MODULE__, {:revoke, ns, sub, epoch})
+
+  @impl true
+  def handle_call({:register, swarm, peer, c}, _, state) do
+    result =
+      with :ok <- Kitsunebi.SwarmGrant.active(c),
+           do:
+             {:ok,
+              announce(
+                swarm,
+                Map.merge(peer, %{
+                  person: {c["iss"], c["sub"]},
+                  ttl:
+                    if(c["permanent"],
+                      do: 2 * interval(),
+                      else: c["exp"] - System.system_time(:second)
+                    )
+                })
+              )}
+
+    {:reply, result, state}
+  end
+
+  def handle_call({:revoke, ns, sub, epoch}, _, state) do
+    changed =
+      Kitsunebi.Index.query(
+        "INSERT INTO swarm_epochs(ns,sub,epoch) VALUES (?,?,?) ON CONFLICT(ns,sub) DO UPDATE SET epoch=excluded.epoch WHERE epoch < excluded.epoch RETURNING epoch",
+        [ns, sub, epoch]
+      )
+
+    Kitsunebi.SwarmGrant.forget(ns, sub, epoch)
+    if changed != [], do: :ets.match_delete(@table, {{{ns, :_}, :_}, :_, :_, :_, :_, {:_, sub}})
+    {:reply, :ok, state}
   end
 
   @impl true

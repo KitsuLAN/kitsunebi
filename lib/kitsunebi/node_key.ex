@@ -11,7 +11,7 @@ defmodule Kitsunebi.NodeKey do
   | Байты | Что |
   |---|---|
   | 0 | версия, 1 |
-  | 1 | действие: 1 — `cas:download`, 2 — `cas:swarm` |
+  | 1 | действие: 1 — `cas:download`. Старый код 2 отклоняется. Код 3 обрабатывает SwarmGrant |
   | 2 | файл: 0 — весь неймспейс (`*`), 1 — файл из адреса (`blake3:<hex>`) |
   | 3–6 | `exp` паспорта, секунды, u32 big-endian |
   | 7 | человек (`sub`): 0 — нет, 1 — `guest`, 2 — `core`, 3 — id |
@@ -153,12 +153,14 @@ defmodule Kitsunebi.NodeKey do
     ])
   end
 
+  # Привязка шифротекста к секрету этого узла и предъявленному ключу роя.
+  def swarm_secret(key),
+    do: :crypto.mac(:hmac, :sha256, :persistent_term.get(@secret), ["kitsunebi.swarm.v2", key])
+
   defp action_code("cas:download"), do: {:ok, 1}
-  defp action_code("cas:swarm"), do: {:ok, 2}
   defp action_code(_), do: :error
 
   defp action_name(1), do: {:ok, "cas:download"}
-  defp action_name(2), do: {:ok, "cas:swarm"}
   defp action_name(_), do: :error
 
   defp scope("*"), do: {:ok, 0, ""}
