@@ -1,0 +1,12 @@
+# Optional override. The directory must contain only archive-policy.json.
+services:
+  archive:
+    environment:
+      KITSUNEBI_ARCHIVE_POLICY_FILE: /policy/archive-policy.json
+    volumes:
+      - type: bind
+        source: ${ARCHIVE_POLICY_DIR:?Set ARCHIVE_POLICY_DIR}
+        target: /policy
+        read_only: true
+        bind:
+          create_host_path: false

@@ -88,7 +88,27 @@ exec docker run --rm --network none -v "$RESTIC_REPOSITORY:/repo" -v "$RESTIC_PA
         assert verified.stat().st_mode & 0o077 == 0
         # Run a second cycle without any selected branches.
         env.pop("KITSUNEBI_ARCHIVE_TARGETS_FILE")
-        assert run(0)["receipts"] == 0
+        policy = root / "policy.json"
+        policy.write_text(json.dumps(dict(daily=0, weekly=0, monthly=0)))
+        env["KITSUNEBI_ARCHIVE_POLICY_FILE"] = str(policy)
+        preview = run(0)
+        assert preview["receipts"] == 0
+        assert preview["archive_policy"]["forgotten"] == 0
+        journal = state/"archive-policy.json"
+        plan = json.loads(journal.read_text())
+        assert plan["verified"] == 2 and plan["candidates"] == [proof["archive"]]
+        second = plan["archive"]
+        policy.write_text(json.dumps(dict(mode="auto", repository=plan["repository"],
+                                          pins=[proof["archive"]], max_percent=50,
+                                          daily=0, weekly=0, monthly=0)))
+        assert run(0)["archive_policy"]["forgotten"] == 1
+        applied = json.loads(journal.read_text())
+        assert applied["candidates"] == [second]
+        assert "pin" in applied["protected"][proof["archive"]]
+        assert "latest" in applied["protected"][applied["archive"]]
+        assert not (state/"forget-pending.json").exists()
+        subprocess.run(["restic", "check", "--read-data"], cwd=root/"init", env=env,
+                       check=True, stdout=subprocess.DEVNULL, timeout=90)
         report = json.loads(verified.read_bytes())
         assert report["archive"] != proof["archive"] and report["receipts"] == {}
         with (state/"lock").open() as lock:
@@ -104,6 +124,7 @@ exec docker run --rm --network none -v "$RESTIC_REPOSITORY:/repo" -v "$RESTIC_PA
         (root/"password").write_text(secrets.token_hex(32))
         assert run(1)["step"] == "backup"
         assert json.loads(verified.read_bytes()) == report
+        assert json.loads(journal.read_bytes()) == applied
         print("verified archive, receipt, lock, missing shard, bad password and cleanup")
 
 
