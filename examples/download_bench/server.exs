@@ -15,7 +15,14 @@ defmodule BenchPlug do
 end
 
 alias Kitsunebi.{Passport, Quota, Store}
-[bin, work] = System.argv()
+[bin, work, suite] = System.argv()
+
+{modes, columns} =
+  case suite do
+    "scheduler" -> {~w(sdk sdk4 lan1 lan4), ~w(us)}
+    "stream" -> {~w(sdk sdk4 stream1 stream4), ~w(us first_us peak_kib)}
+  end
+
 data = Path.join(work, "node")
 File.mkdir!(data)
 {public, _} = :crypto.generate_key(:eddsa, :ed25519)
@@ -30,7 +37,7 @@ counters = :atomics.new(2, [])
 {:ok, pid} = Bandit.start_link(plug: {BenchPlug, counters}, ip: {127, 0, 0, 1}, port: 0)
 {:ok, {_, port}} = ThousandIsland.listener_info(pid)
 :rand.seed(:exsss, {4, 4, 1})
-IO.puts("bytes,delay_ms,round,mode,requests,us")
+IO.puts("bytes,delay_ms,round,mode,requests," <> Enum.join(columns, ","))
 
 for size <- [262_144, 33_554_432] do
   {:ok, up} = Store.feed(Store.upload(ns, size), :rand.bytes(size))
@@ -38,7 +45,7 @@ for size <- [262_144, 33_554_432] do
   {:ok, _} = Store.ref(ns, hash)
 
   for delay <- [0, 25], n <- 0..8, i <- 0..3 do
-    mode = Enum.at(~w(sdk sdk4 lan1 lan4), rem(i + n, 4))
+    mode = Enum.at(modes, rem(i + n, 4))
     :atomics.put(counters, 1, 0)
     :atomics.put(counters, 2, delay)
 
@@ -50,8 +57,9 @@ for size <- [262_144, 33_554_432] do
         to_string(mode)
       ])
 
-    us = String.trim(out) |> String.to_integer()
-    IO.puts(Enum.join([size, delay, n, mode, :atomics.get(counters, 1), us], ","))
+    values = String.trim(out) |> String.split(",") |> Enum.map(&String.to_integer/1)
+    true = length(values) == length(columns)
+    IO.puts(Enum.join([size, delay, n, mode, :atomics.get(counters, 1) | values], ","))
   end
 end
 
