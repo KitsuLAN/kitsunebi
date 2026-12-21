@@ -9,8 +9,8 @@ defmodule Kitsunebi.Passport do
   - `namespace` — имя неймспейса целиком; сверяется с адресом запроса по имени. Неймспейс принадлежит
     подписанту (Р300): ключ хранения — от `iss` и имени (`Kitsunebi.Index.ns_key/2`), поэтому паспорт
     одного инстанса не открывает одноимённый неймспейс другого.
-  - `action` — `cas:upload`, `cas:download`, `cas:ref`, `cas:unref` или `cas:swarm` (пропуск в рой
-    торрентов неймспейса, Ш6б: трекер, веб-сид, `.torrent`; открывает и скачивание); `resource` —
+  - `action` — `cas:upload`, `cas:download`, `cas:ref`, `cas:unref` или `cas:swarm2` (отзывной пропуск
+    одного объекта или внешнего роя, К10.3); `resource` —
     `*` или `blake3:<hex>`; `max_bytes` — предел загрузки. `cas:preview` — превью ссылок (Ш6в), только
     ядру. `cas:copy` — ссылка ядра на файл (`blake3:<hex>`) из другого своего неймспейса, его имя — в
     `from` (пересылка, Р351): проверяет маршрут. `cas:track` — ссылка ядра на чужой торрент в рое
@@ -89,7 +89,7 @@ defmodule Kitsunebi.Passport do
         claims["action"] == "snapshot:read" ->
           with :ok <- snapshot_scope(claims, "snapshot:read", ns), do: {:ok, claims}
 
-        claims["action"] in ["cas:download", "cas:swarm"] and claims["namespace"] == ns and
+        claims["action"] == "cas:download" and claims["namespace"] == ns and
             (claims["resource"] == "*" or file_resource?(claims["resource"])) ->
           {:ok, claims}
 
@@ -120,17 +120,62 @@ defmodule Kitsunebi.Passport do
 
   def verify_exchange(token, namespace, now) when is_binary(token) do
     with {:ok, claims} <- signed(token, "JWT"),
-         :ok <- check_time(claims, now) do
+         :ok <- check_exchange_time(claims, now) do
       action = claims["action"]
 
-      if action in ["cas:download", "cas:swarm"] and claims["namespace"] == namespace and
-           (claims["resource"] == "*" or file_resource?(claims["resource"])),
-         do: {:ok, claims},
-         else: {:error, :forbidden}
+      cond do
+        action == "cas:swarm2" ->
+          swarm_scope(claims, namespace, action, now)
+
+        action == "cas:download" and claims["namespace"] == namespace and
+            (claims["resource"] == "*" or file_resource?(claims["resource"])) ->
+          {:ok, claims}
+
+        true ->
+          {:error, :forbidden}
+      end
     end
   end
 
   def verify_exchange(_token, _namespace, _now), do: {:error, :invalid}
+
+  def swarm(token, namespace, action) do
+    now = System.system_time(:second)
+
+    with {:ok, c} <- signed(token, "JWT"),
+         :ok <- check_exchange_time(c, now),
+         do: swarm_scope(c, namespace, action, now)
+  end
+
+  # Бессрочность должна быть явно подписана. Другие операции всегда требуют exp.
+  defp check_exchange_time(
+         %{"action" => "cas:swarm2", "permanent" => true, "iat" => iat} = c,
+         now
+       )
+       when not is_map_key(c, "exp") and is_integer(iat) and iat >= 0 and iat <= now + @leeway,
+       do: :ok
+
+  defp check_exchange_time(c, now) do
+    if Map.has_key?(c, "permanent"), do: {:error, :invalid}, else: check_time(c, now)
+  end
+
+  defp swarm_scope(c, ns, action, now) do
+    lifetime = if action == "cas:revoke_swarm", do: 2_592_000, else: 0xFFFFFFFF
+
+    valid =
+      is_binary(c["sub"]) and byte_size(c["sub"]) in 1..128 and
+        is_integer(c["epoch"]) and c["epoch"] in 0..9_223_372_036_854_775_807 and
+        (c["permanent"] == true or
+           (c["exp"] in 1..0xFFFFFFFF and c["exp"] > now and (c["exp"] - c["iat"]) in 1..lifetime))
+
+    if valid and c["namespace"] == ns and c["action"] == action and
+         (action == "cas:revoke_swarm" or file_resource?(c["resource"]) or
+            (is_binary(c["resource"]) and Regex.match?(~r/\Abtih:[a-f0-9]{40}\z/, c["resource"]))) do
+      {:ok, c}
+    else
+      {:error, :forbidden}
+    end
+  end
 
   defp file_resource?("blake3:" <> hex),
     do: match?({:ok, <<_::256>>}, Base.decode16(hex, case: :lower))
@@ -297,12 +342,11 @@ defmodule Kitsunebi.Passport do
   # Загрузка — без файла: хеш станет известен после неё. Скачивание — весь неймспейс или один файл.
   # Ссылки — только на свой файл.
   # Пропуск в рой (Ш6б, Р216) открывает и скачивание: веб-сид торрента — та же отдача файла.
-  defp granted?("cas:swarm", "cas:download"), do: true
+  defp granted?("cas:swarm", _), do: false
   defp granted?(given, wanted), do: given == wanted
 
   defp resource?(resource, "cas:upload", _hash), do: resource in [nil, ""]
   defp resource?(resource, "ns:public", _hash), do: resource in [nil, ""]
-  defp resource?("*", "cas:swarm", _hash), do: true
   defp resource?("*", "cas:preview", _hash), do: true
   defp resource?("*", "cas:download", _hash), do: true
 

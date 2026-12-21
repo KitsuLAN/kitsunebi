@@ -18,6 +18,7 @@ defmodule Kitsunebi.NodeKeyTest do
     sign = fn claims ->
       %{"iss" => issuer, "sub" => "42", "namespace" => ns, "iat" => now, "exp" => now + 3600}
       |> Map.merge(claims)
+      |> then(fn c -> if c["exp"] == :omit, do: Map.delete(c, "exp"), else: c end)
       |> Passport.sign(private)
     end
 
@@ -141,7 +142,10 @@ defmodule Kitsunebi.NodeKeyTest do
 
   describe "рой" do
     setup ctx do
-      %{key: key!(ctx, %{"action" => "cas:swarm", "resource" => "*"})}
+      %{
+        key:
+          key!(ctx, %{"action" => "cas:swarm2", "epoch" => 0, "resource" => "blake3:" <> ctx.hex})
+      }
     end
 
     test "трекер и веб-сид принимают ключ в пути", ctx do
@@ -166,22 +170,131 @@ defmodule Kitsunebi.NodeKeyTest do
           "compact" => "1"
         })
 
-      reply = call(:get, "/v1/ns/#{ctx.ns}/swarm/#{ctx.key}/announce?" <> query)
-      assert {:ok, %{"interval" => _}} = Bencode.decode(reply.resp_body)
+      permanent =
+        ctx.sign.(%{
+          "action" => "cas:swarm2",
+          "epoch" => 0,
+          "resource" => "blake3:" <> ctx.hex,
+          "permanent" => true,
+          "exp" => :omit
+        })
+
+      %{"key" => permanent_key} = Jason.decode!(exchange(ctx, permanent).resp_body)
+
+      for key <- [ctx.key, permanent_key] do
+        reply = call(:get, "/v1/ns/#{ctx.ns}/swarm/#{key}/announce?" <> query)
+        assert {:ok, %{"interval" => _}} = Bencode.decode(reply.resp_body)
+      end
     end
 
-    test "истёкший ключ в анонсе — «пропуск истёк»", ctx do
-      claims = %{
-        "iss" => ctx.issuer,
-        "sub" => "42",
-        "namespace" => ctx.ns,
-        "action" => "cas:swarm",
-        "resource" => "*",
-        "exp" => ctx.now - 120
+    test "revoked JWTs and address keys cannot be reused, including as downloads", ctx do
+      grant = fn epoch ->
+        ctx.sign.(%{
+          "action" => "cas:swarm2",
+          "resource" => "blake3:" <> ctx.hex,
+          "epoch" => epoch
+        })
+      end
+
+      legacy = ctx.sign.(%{"action" => "cas:swarm", "resource" => "*"})
+      assert exchange(ctx, legacy).status == 403
+
+      assert call(:get, "/v1/ns/#{ctx.ns}/blob/#{ctx.hex}/verified", [
+               {"kitsunebi-passport", legacy}
+             ]).status == 403
+
+      assert call(:get, "/v1/ns/#{ctx.ns}/blob/#{ctx.hex}/swarm?passport=#{legacy}").status == 403
+
+      assert call(:get, "/v1/ns/#{ctx.ns}/blob/#{ctx.hex}/swarm?passport=#{grant.(0)}").status ==
+               200
+
+      assert call(:get, "/v1/ns/#{ctx.ns}/blob/#{ctx.hex}", [{"kitsunebi-passport", legacy}]).status ==
+               403
+
+      seed = fn key, hex -> call(:get, "/v1/ns/#{ctx.ns}/swarm/#{key}/blob/#{hex}") end
+      assert seed.(ctx.key, String.duplicate("0", 64)).status == 403
+      assert seed.(legacy, ctx.hex).status == 403
+      assert seed.(grant.(0), ctx.hex).status == 200
+
+      revoke = fn epoch ->
+        token = ctx.sign.(%{"action" => "cas:revoke_swarm", "epoch" => epoch})
+
+        assert call(:post, "/v1/ns/#{ctx.ns}/swarm/revoke", [{"kitsunebi-passport", token}]).status ==
+                 200
+      end
+
+      revoke.(2)
+      revoke.(1)
+      assert exchange(ctx, grant.(0)).status == 403
+
+      for token <- [ctx.key, grant.(0), grant.(1)] do
+        assert seed.(token, ctx.hex).status == 403
+      end
+
+      assert seed.(grant.(2), ctx.hex).status == 200
+    end
+
+    test "explicit permanent passes survive years and are removed on revocation", ctx do
+      scope = %{
+        "action" => "cas:swarm2",
+        "epoch" => 0,
+        "resource" => "blake3:" <> ctx.hex,
+        "exp" => :omit
       }
 
-      {:ok, key} = NodeKey.mint(claims)
-      reply = call(:get, "/v1/ns/#{ctx.ns}/swarm/#{key}/announce?info_hash=x")
+      grant = Map.put(scope, "permanent", true)
+      token = ctx.sign.(grant)
+      assert {:ok, _} = Passport.verify_exchange(token, ctx.ns, ctx.now + 10 * 365 * 86400)
+
+      for invalid <- [
+            scope,
+            Map.put(grant, "exp", ctx.now + 1),
+            Map.put(grant, "action", "cas:download"),
+            Map.put(grant, "iat", ctx.now + 3600)
+          ] do
+        assert {:error, _} = Passport.verify_exchange(ctx.sign.(invalid), ctx.ns)
+      end
+
+      assert {:error, _} =
+               Passport.swarm(
+                 ctx.sign.(Map.put(grant, "action", "cas:revoke_swarm")),
+                 ctx.ns,
+                 "cas:revoke_swarm"
+               )
+
+      assert {:ok, _} =
+               Passport.verify_exchange(
+                 ctx.sign.(Map.put(scope, "exp", ctx.now + 365 * 86400)),
+                 ctx.ns
+               )
+
+      %{"key" => key, "expires_at" => 0} = exchange(ctx, token).resp_body |> Jason.decode!()
+      path = "/v1/ns/#{ctx.ns}/swarm/#{key}/blob/#{ctx.hex}"
+      assert call(:get, path).status == 200
+      revoke = ctx.sign.(%{"action" => "cas:revoke_swarm", "epoch" => 1})
+
+      assert call(:post, "/v1/ns/#{ctx.ns}/swarm/revoke", [{"kitsunebi-passport", revoke}]).status ==
+               200
+
+      assert call(:get, path).status == 401
+      assert exchange(ctx, token).status == 403
+
+      assert [] ==
+               Kitsunebi.Index.query("SELECT digest FROM swarm_permanent WHERE digest=?", [
+                 {:blob, :crypto.hash(:sha256, key)}
+               ])
+    end
+
+    test "expired swarm passport is refused", ctx do
+      pass =
+        ctx.sign.(%{
+          "action" => "cas:swarm2",
+          "resource" => "blake3:" <> ctx.hex,
+          "epoch" => 0,
+          "exp" => ctx.now - 120
+        })
+
+      reply = call(:get, "/v1/ns/#{ctx.ns}/swarm/#{pass}/announce?info_hash=x")
       assert {:ok, %{"failure reason" => "swarm pass expired"}} = Bencode.decode(reply.resp_body)
     end
   end

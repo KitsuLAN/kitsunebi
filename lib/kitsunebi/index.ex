@@ -246,6 +246,7 @@ defmodule Kitsunebi.Index do
 
           Enum.each(
             @schema ++
+              Kitsunebi.SwarmGrant.schema() ++
               Kitsunebi.SnapshotRuns.schema() ++
               Kitsunebi.Quota.schema() ++ Kitsunebi.Replication.schema(),
             fn sql ->

@@ -66,7 +66,8 @@ defmodule Kitsunebi.RetentionTest do
     Jason.decode!(conn.resp_body)
   end
 
-  defp swarm_pass(ctx, ns), do: ctx.sign.(ns, %{"action" => "cas:swarm", "resource" => "*"})
+  defp swarm_pass(ctx, ns, hex),
+    do: ctx.sign.(ns, %{"action" => "cas:swarm2", "epoch" => 0, "resource" => "blake3:" <> hex})
 
   # Люди, которые раздают файл под его именем в неймспейсе `ns`, — по клиенту на человека; пробу
   # куска они прошли (Ш6д: здоровье — по пробам, а не по словам анонса).
@@ -93,6 +94,21 @@ defmodule Kitsunebi.RetentionTest do
 
   defp on_node?(ctx, ns, hash),
     do: match?({:ok, %{on_node: true}}, Store.stat(Index.ns_key(ctx.issuer, ns), hash))
+
+  test "client counts only include the requesting namespace", ctx do
+    bytes = data(300_000)
+    {hex, hash} = held(ctx, ctx.ns, bytes, ctx.now + 1000)
+    held(ctx, ctx.other, bytes, ctx.now + 1000)
+    seeders(ctx, ctx.ns, hash, 1, "first")
+    seeders(ctx, ctx.other, hash, 1, "second")
+    assert Tracker.counts(Torrent.swarms(hash)).seeders == 2
+
+    for ns <- [ctx.ns, ctx.other] do
+      pass = ctx.sign.(ns, %{"action" => "cas:download", "resource" => "blake3:" <> hex})
+      status = call(:get, "/v1/ns/#{ns}/blob/#{hex}/swarm?passport=#{pass}")
+      assert %{"seeders" => 1, "leechers" => 0} = Jason.decode!(status.resp_body)
+    end
+  end
 
   test "the disk keeps a reserve for the database: 5 % of it, at least 2 GiB, at most a quarter" do
     gib = 1024 * 1024 * 1024
@@ -128,7 +144,7 @@ defmodule Kitsunebi.RetentionTest do
 
     assert head.status == 404
 
-    pass = swarm_pass(ctx, ctx.ns)
+    pass = swarm_pass(ctx, ctx.ns, hex)
     file = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}/torrent?passport=#{pass}&name=file.bin")
     assert file.status == 200
     {:ok, torrent} = Bencode.decode(file.resp_body)

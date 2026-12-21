@@ -22,7 +22,7 @@ defmodule Kitsunebi.TorrentFileTest do
       |> Passport.sign(private)
     end
 
-    %{ns: ns, sign: sign, swarm: sign.(%{"action" => "cas:swarm", "resource" => "*"})}
+    %{ns: ns, sign: sign}
   end
 
   defp call(method, path, headers \\ [], body \\ "") do
@@ -79,12 +79,27 @@ defmodule Kitsunebi.TorrentFileTest do
     )
   end
 
+  defp grant(ctx, swarm, attachment \\ nil),
+    do:
+      ctx.sign.(%{
+        "action" => "cas:swarm2",
+        "epoch" => 0,
+        "resource" => "btih:" <> hex(swarm),
+        "attachment" => attachment
+      })
+
   defp announce(ctx, info_hash, peer_id, port, extra \\ "") do
     query =
       "info_hash=#{URI.encode_www_form(info_hash)}&peer_id=#{URI.encode_www_form(peer_id)}&port=#{port}&left=0&compact=1" <>
         extra
 
-    conn = call(:get, "/v1/ns/#{ctx.ns}/swarm/#{ctx.swarm}/announce?" <> query)
+    conn =
+      call(
+        :get,
+        "/v1/ns/#{ctx.ns}/swarm/#{grant(ctx, Map.get(ctx, :canonical, info_hash))}/announce?" <>
+          query
+      )
+
     {:ok, reply} = Bencode.decode(conn.resp_body)
     reply
   end
@@ -230,10 +245,13 @@ defmodule Kitsunebi.TorrentFileTest do
       assert track(ctx, v1, "ref", body).status == 200
       assert track(ctx, v2, "ref", body).status == 200
 
+      assert %{"failure reason" => "swarm pass refused"} =
+               announce(Map.put(ctx, :canonical, <<0::160>>), v1, String.duplicate("a", 20), 6881)
+
       announce(ctx, v1, String.duplicate("a", 20), 6881)
 
       assert %{"peers" => <<127, 0, 0, 1, 6881::16>>} =
-               announce(ctx, v2, String.duplicate("b", 20), 6882)
+               announce(Map.put(ctx, :canonical, v1), v2, String.duplicate("b", 20), 6882)
     end
 
     test "the pass names the hash, the action and the namespace", ctx do
@@ -264,7 +282,7 @@ defmodule Kitsunebi.TorrentFileTest do
       raw = Bencode.encode(info)
       v1 = :crypto.hash(:sha, raw)
       %{"blake3" => blob} = upload(ctx, torrent_file(info))
-      path = "/v1/ns/#{ctx.ns}/blob/#{blob}/tracked?passport=#{ctx.swarm}"
+      path = "/v1/ns/#{ctx.ns}/blob/#{blob}/tracked?passport=#{grant(ctx, v1, blob)}"
 
       conn = call(:get, path)
       assert conn.status == 404
@@ -302,12 +320,23 @@ defmodule Kitsunebi.TorrentFileTest do
       %{"blake3" => blob} = upload(ctx, torrent_file(info))
       assert track(ctx, :crypto.hash(:sha, Bencode.encode(info)), "ref").status == 200
 
-      conn = call(:get, "/v1/ns/#{ctx.ns}/blob/#{blob}/tracked?passport=#{ctx.swarm}")
+      conn =
+        call(
+          :get,
+          "/v1/ns/#{ctx.ns}/blob/#{blob}/tracked?passport=#{grant(ctx, :crypto.hash(:sha, Bencode.encode(info)), blob)}"
+        )
+
       assert conn.status == 403
       assert get_resp_header(conn, "kitsunebi-error") == ["private_torrent"]
 
       %{"blake3" => plain} = upload(ctx, "just text")
-      conn = call(:get, "/v1/ns/#{ctx.ns}/blob/#{plain}/tracked?passport=#{ctx.swarm}")
+
+      conn =
+        call(
+          :get,
+          "/v1/ns/#{ctx.ns}/blob/#{plain}/tracked?passport=#{grant(ctx, <<0::160>>, plain)}"
+        )
+
       assert conn.status == 404
       assert get_resp_header(conn, "kitsunebi-error") == ["not_torrent"]
     end

@@ -20,7 +20,7 @@ defmodule Kitsunebi.TorrentTest do
       |> Passport.sign(private)
     end
 
-    %{ns: ns, sign: sign, swarm: sign.(%{"action" => "cas:swarm", "resource" => "*"})}
+    %{ns: ns, sign: sign}
   end
 
   defp call(method, path, headers \\ [], body \\ "") do
@@ -36,11 +36,14 @@ defmodule Kitsunebi.TorrentTest do
     conn.resp_body |> Jason.decode!() |> Map.fetch!("blake3")
   end
 
+  defp grant(ctx, hex),
+    do: ctx.sign.(%{"action" => "cas:swarm2", "epoch" => 0, "resource" => "blake3:" <> hex})
+
   defp torrent(ctx, hex, name) do
     conn =
       call(
         :get,
-        "/v1/ns/#{ctx.ns}/blob/#{hex}/torrent?passport=#{ctx.swarm}&name=#{URI.encode_www_form(name)}"
+        "/v1/ns/#{ctx.ns}/blob/#{hex}/torrent?passport=#{grant(ctx, hex)}&name=#{URI.encode_www_form(name)}"
       )
 
     assert conn.status == 200, conn.resp_body
@@ -142,7 +145,7 @@ defmodule Kitsunebi.TorrentTest do
     # веб-сид отдаёт файл.
     [_, key] = Regex.run(~r{/v1/ns/[^/]+/swarm/([^/]+)/announce$}, announce)
     assert Kitsunebi.NodeKey.key?(key)
-    refute announce =~ ctx.swarm
+    refute announce =~ grant(ctx, hex)
 
     # Веб-сид — без строки запроса: пропуск в пути (защита от SSRF в libtorrent).
     assert seed =~ "/v1/ns/#{ctx.ns}/swarm/#{key}/blob/#{hex}"
@@ -166,6 +169,7 @@ defmodule Kitsunebi.TorrentTest do
       info_bytes = Bencode.encode(info)
 
       %{
+        swarm: grant(ctx, hex),
         v1: :crypto.hash(:sha, info_bytes),
         v2: binary_part(:crypto.hash(:sha256, info_bytes), 0, 20)
       }
@@ -194,6 +198,26 @@ defmodule Kitsunebi.TorrentTest do
       # Ушедший пир ещё получает список, но других больше не видит в нём.
       announce(ctx, ctx.swarm, ctx.v1, b, 6882, "&event=stopped")
       assert %{"peers" => "", "complete" => 0} = announce(ctx, ctx.swarm, ctx.v1, a, 6881)
+    end
+
+    test "announces are bound to one file and revocation drops live peers", ctx do
+      other = upload(ctx, :crypto.strong_rand_bytes(300_000))
+      peer = String.duplicate("d", 20)
+
+      assert %{"failure reason" => "swarm pass refused"} =
+               announce(ctx, grant(ctx, other), ctx.v1, peer, 6881)
+
+      assert %{"interval" => _} = announce(ctx, ctx.swarm, ctx.v1, peer, 6881)
+      assert [_] = Kitsunebi.Tracker.peers([ctx.v1])
+      revoke = ctx.sign.(%{"action" => "cas:revoke_swarm", "epoch" => 1})
+
+      assert call(:post, "/v1/ns/#{ctx.ns}/swarm/revoke", [{"kitsunebi-passport", revoke}]).status ==
+               200
+
+      assert [] = Kitsunebi.Tracker.peers([ctx.v1])
+
+      assert %{"failure reason" => "swarm pass refused"} =
+               announce(ctx, ctx.swarm, ctx.v1, peer, 6881)
     end
 
     test "a pass of another namespace, an expired pass or an unknown torrent is refused", ctx do

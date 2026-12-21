@@ -48,7 +48,7 @@ Reader должен обслуживать новые запросы к подт
    недействительность паспорта дают 401 passport_invalid, истечение срока —
    401 passport_expired. Несовпадение области — 403 passport_forbidden.
    Код ошибки передаётся в Kitsunebi-Error. HEAD не содержит тела.
-2. Для cas:download и разрешающего скачивание cas:swarm проверить namespace
+2. Для cas:download проверить namespace
    и resource (`*` или `blake3:{hex}`). Для snapshot:read проверить
    [область ветви](snapshots.md) и принадлежность адреса к snapshot_objects
    разрешённой истории. Звёздочка разрешает любую ветвь этого пространства.

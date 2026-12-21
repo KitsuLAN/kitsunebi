@@ -155,7 +155,7 @@ pub fn authorize(
     let res = &claims["resource"];
     let access = match claims["action"].as_str() {
         Some("cas:upload") if head && (res.is_null() || res == "") => Ok(Access::Probe(id)),
-        Some("cas:download" | "cas:swarm") if res == "*" || res == &format!("blake3:{hex}") => {
+        Some("cas:download") if res == "*" || res == &format!("blake3:{hex}") => {
             Ok(Access::Download(id))
         }
         Some("snapshot:read") if !in_url && res.is_null() => {
