@@ -105,7 +105,7 @@ def connect(handle, peers):
         try:
             handle.connect_peer((ip, int(port)))
         except Exception as error:  # адрес не разобрать — следующий
-            print("peer: не подключиться к раздающему:", error, flush=True)
+            print("peer: не подключиться к раздающему:", type(error).__name__, flush=True)
 
 
 def recall(body):
@@ -251,8 +251,14 @@ def drain_alerts(done):
     while not done.is_set():
         for alert in session.pop_alerts():
             if alert.category() & lt.alert.category_t.error_notification:
-                print("peer:", type(alert).__name__, alert.message(), flush=True)
+                print("peer:", type(alert).__name__, flush=True)
         done.wait(1)
+
+
+class PeerServer(ThreadingHTTPServer):
+    # Стандартный обработчик печатает адрес запроса и исключение целиком.
+    def handle_error(self, request, client_address):
+        print("peer: request failed", flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -305,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["probe"]:
                 return self.json(200, probe(self.body()))
         except (KeyError, ValueError, RuntimeError) as error:
-            return self.json(400, {"error": "bad_request", "detail": str(error)})
+            return self.json(400, {"error": "bad_request", "detail": type(error).__name__})
         self.json(404, {"error": "not_found"})
 
     def do_DELETE(self):
@@ -333,7 +339,7 @@ def main():
     host, port = API.rsplit(":", 1)
     done = threading.Event()
     alerts = threading.Thread(target=drain_alerts, args=(done,), daemon=True)
-    with ThreadingHTTPServer((host, int(port)), Handler) as server:
+    with PeerServer((host, int(port)), Handler) as server:
         server.timeout = 0.25
         alerts.start()
         print("peer: libtorrent", lt.__version__, "— пир на", LISTEN, ", API на", API, flush=True)
