@@ -6,11 +6,12 @@ defmodule Kitsunebi.Retention do
 
   - До срока и с закрепом копия держится всегда — это гарантия.
   - После срока копия отпускается, когда рой здоров: столько разных людей, сколько велит правило
-    размещения ядра (Ш6е; у старых файлов — два), прошли пробу куска за последние сутки (Ш6д, Р235,
+    размещения ядра (Ш6е; у старых файлов — два), непрерывно раздают с момента успешной пробы за последние сутки (Ш6д, Р235,
     `Kitsunebi.Probe`). Без пира узла проб нет — и рой
     здоровым не считается.
   - Узлу нужно место — бюджет (`max_bytes`) превышен или новая загрузка в него не входит: копии после
-    срока отпускаются по очереди — сначала со здоровым роем, потом самые старые.
+    срока отпускаются по очереди — сначала со здоровым роем, потом самые старые
+    в режиме standard. Режим keep исключает отпуск.
   - Нет ни того, ни другого — копия остаётся: без нужды файл не теряется.
 
   Отпущенный файл живёт торрентом: объект, ссылки ядра, хеши кусков и трекер остаются, поэтому
@@ -75,7 +76,6 @@ defmodule Kitsunebi.Retention do
   """
   def run(now \\ System.system_time(:second)) do
     prepare(now)
-    Probe.run(Enum.map(Store.releasable(now), & &1.hash), now)
     {healthy, rest} = now |> candidates() |> Enum.split_with(& &1.healthy)
     released = Enum.count(healthy, &release/1)
     released + free(rest, over_budget(0))
@@ -108,15 +108,26 @@ defmodule Kitsunebi.Retention do
   Состояние роя файла для клиента: есть ли копия на узле, сколько раздают и качают, ход сбора из роя
   (Ш6д) — `recall` с `progress` или `nil`.
   """
-  def swarm_status(ns, hash, info) do
+  def swarm_status(ns, hash, info, name \\ nil) do
     recall =
       case Recall.progress(hash) do
         nil -> nil
         job -> Map.take(job, [:progress])
       end
 
-    %{on_node: info.on_node, recall: recall}
-    |> Map.merge(Tracker.counts(Torrent.swarms(hash), ns))
+    # Без имени сохраняем контракт старых клиентов. Чтение статуса не создаёт
+    # новый торрент и не раскрывает имён или числа пиров других пространств.
+    named = Torrent.named_swarms(hash)
+    counts = Tracker.counts(Enum.map(named, &elem(&1, 1)), ns)
+    status = Map.merge(%{on_node: info.on_node, recall: recall}, counts)
+
+    if is_binary(name) do
+      clean = Torrent.clean_name(name)
+      exact = for {^clean, swarm} <- named, do: swarm
+      Map.put(status, :torrent, Tracker.counts(exact, ns))
+    else
+      status
+    end
   end
 
   # Хеши торрента — до отпуска: копия без них ушла бы безвозвратно.

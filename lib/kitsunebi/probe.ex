@@ -6,39 +6,26 @@ defmodule Kitsunebi.Probe do
   хеш (`Kitsunebi.Peer.probe/2`); одна проба отвечает, есть ли у человека файл и можно ли до него
   достучаться.
 
-  - Пробуются раздающие файлов, копию которых узел может отпустить (`run/1`, со сборщиком раз в час):
-    человек — не чаще раза в сутки на файл; клиентов у человека несколько — пробуется один.
-  - Итог — в индексе (`probes`): файл, человек (`sub` пропуска), когда, прошла ли.
+  - Пробуются раздающие файлов, копию которых узел может отпустить (`run/1`, в отдельном процессе):
+    при непрерывной раздаче человек проверяется раз в сутки на файл; клиентов у человека несколько — пробуется один.
+  - Статистика попыток живёт только в памяти. Для решения об отпуске нужны живые анонсы и пробы из ETS.
   - Рой здоров от стольких разных людей с пройденной пробой за сутки, сколько велит правило
     размещения ядра (`healthy_people/1`, `Kitsunebi.Retention`);
     отправитель в счёте. Без пира узла проб нет — и рой здоровым не считается.
   """
 
-  alias Kitsunebi.{Index, Peer, Torrent, Tracker}
+  alias Kitsunebi.{Peer, Torrent, Tracker}
 
-  require Logger
-
-  @valid 86_400
-
-  @doc "Сколько разных людей прошли пробу файла за последние сутки."
-  def healthy_people(hash, now \\ System.system_time(:second), q \\ &Index.query/2) do
-    [[count]] =
-      q.(
-        "SELECT COUNT(*) FROM probes WHERE hash = ?1 AND ok = 1 AND at > ?2",
-        [{:blob, hash}, now - @valid]
-      )
-
-    count
+  @doc "Число разных людей с действующей успешной пробой и живой полной раздачей."
+  def healthy_people(hash, now \\ System.system_time(:second)) do
+    Tracker.checked(hash, now)
+    |> Enum.filter(&elem(&1, 1))
+    |> MapSet.new(&elem(&1, 0))
+    |> MapSet.size()
   end
 
-  @doc "Записать итог пробы."
-  def record(hash, person, ok, now \\ System.system_time(:second)) do
-    Index.query(
-      "INSERT OR REPLACE INTO probes (hash, person, at, ok) VALUES (?1, ?2, ?3, ?4)",
-      [{:blob, hash}, person, now, if(ok, do: 1, else: 0)]
-    )
-
-    :ok
+  def record(hash, peer, ok, now \\ System.system_time(:second)) do
+    Tracker.checked_peer(hash, peer, ok, now)
   end
 
   @doc """
@@ -56,35 +43,22 @@ defmodule Kitsunebi.Probe do
   defp probe_file(hash, now) do
     named = Torrent.named_swarms(hash)
     names = Map.new(named, fn {name, swarm} -> {swarm, name} end)
-    probed = recent(hash, now)
+    probed = MapSet.new(Tracker.checked(hash, now), &elem(&1, 0))
 
     named
     |> Enum.map(&elem(&1, 1))
     |> Tracker.peers()
-    |> Enum.map(fn
-      %{person: {issuer, sub}} = p -> %{p | person: Jason.encode!([issuer, sub])}
-      p -> p
-    end)
     |> Enum.filter(&(&1.left == 0 and not MapSet.member?(probed, &1.person)))
     |> Enum.uniq_by(& &1.person)
+    |> Enum.shuffle()
     |> Enum.count(fn peer ->
       with {:ok, torrent} <- Torrent.bare(hash, names[peer.swarm]),
-           {:ok, ok, reason} <- Peer.probe(torrent, {peer.ip, peer.port}) do
-        record(hash, peer.person, ok, now)
-        unless ok, do: Logger.info("проба: #{Base.encode16(hash, case: :lower)} — #{reason}")
+           {:ok, ok, _reason} <- Peer.probe(torrent, {peer.ip, peer.port}),
+           :ok <- record(hash, peer, ok, now) do
         true
       else
         _ -> false
       end
     end)
-  end
-
-  # Кого уже пробовали за сутки — удачно или нет: неудачного не мучить каждый час.
-  defp recent(hash, now) do
-    Index.query("SELECT person FROM probes WHERE hash = ?1 AND at > ?2", [
-      {:blob, hash},
-      now - @valid
-    ])
-    |> MapSet.new(fn [person] -> person end)
   end
 end

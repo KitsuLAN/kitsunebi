@@ -15,4 +15,19 @@ defmodule Kitsunebi.HTTP.Address do
         "#{conn.scheme}://#{conn.host}#{if default?, do: "", else: ":#{conn.port}"}"
     end
   end
+
+  # Локальный трекер libtorrent ожидает под /announce. Префикс прокси сохраняем.
+  def announce(base, ns, pass) do
+    root =
+      case URI.parse(base) do
+        %URI{host: host, path: path}
+        when host in ["localhost", "127.0.0.1", "::1"] and path in [nil, "", "/"] ->
+          String.trim_trailing(base, "/") <> "/announce"
+
+        _ ->
+          base
+      end
+
+    "#{root}/v1/ns/#{ns}/swarm/#{pass}/announce"
+  end
 end

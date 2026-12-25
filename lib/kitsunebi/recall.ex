@@ -5,7 +5,7 @@ defmodule Kitsunebi.Recall do
   скачивается обычной ссылкой.
 
   - Просят файл без копии (`serve/1`) — пир узла (`Kitsunebi.Peer`) получает торрент без трекера и
-    адреса раздающих из трекера узла. Рой выбирается тот (имя файла в торренте), где раздающих больше.
+    адреса раздающих из трекера узла. Сначала выбирается рой с проверенными источниками. При простое пробуем другие имена.
   - Пока идёт сбор, трекер подмешивает в ответы этого роя адрес пира узла (`active_swarm?/1`):
     раздающие за NAT подключаются к нему сами.
   - Раздающий на связи — файл идёт потоком по мере сборки (`stream/3`); нет — `:waiting`, сбор ждёт.
@@ -24,6 +24,7 @@ defmodule Kitsunebi.Recall do
   @tick_ms 2_000
   # Раздающих пиру — раз в столько тиков: новые могли появиться в трекере.
   @peers_every 5
+  @switch_after 30
   # Сбор без единого куска дольше суток — оставить: раздающих нет.
   @give_up 86_400
   @hold 86_400
@@ -104,7 +105,9 @@ defmodule Kitsunebi.Recall do
     case job do
       {:ok, job} ->
         if state.ticks == 0, do: Process.send_after(self(), :tick, @tick_ms)
-        {:reply, if(online?(job), do: {:stream, job.size}, else: :waiting), %{state | ticks: 1}}
+
+        {:reply, if(online?(job), do: {:stream, job.size}, else: :waiting),
+         %{state | ticks: max(state.ticks, 1)}}
 
       :unavailable ->
         {:reply, :unavailable, state}
@@ -120,7 +123,7 @@ defmodule Kitsunebi.Recall do
          {:ok, _} <- start(hash) do
       :ets.insert(@table, {:background, hash})
       if state.ticks == 0, do: Process.send_after(self(), :tick, @tick_ms)
-      {:noreply, %{state | ticks: 1}}
+      {:noreply, %{state | ticks: max(state.ticks, 1)}}
     else
       _ ->
         # Курсор уже указывает за этот хеш. Отказ пира не задерживает всю очередь.
@@ -156,33 +159,82 @@ defmodule Kitsunebi.Recall do
   # --- Сбор ---
 
   defp start(hash) do
-    with [_ | _] = named <- Torrent.named_swarms(hash),
-         {name, swarm} = busiest(named),
-         {:ok, torrent} <- Torrent.bare(hash, name),
-         {:ok, status} <- Peer.recall(hex(hash), torrent, seeders(swarm)) do
-      job = %{
-        hash: hash,
-        name: name,
-        swarm: swarm,
-        torrent: torrent,
-        size: status["size"],
-        progress: status["progress"],
-        peers: status["peers"],
-        seeds: status["seeds"],
-        started: now(),
-        moved: now()
-      }
+    case attempt(hash, ranked(hash), MapSet.new()) do
+      {:ok, job} ->
+        :ets.insert(@table, [{{:job, hash}, job}, {{:swarm, job.swarm}, hash}])
+        {:ok, job}
 
-      :ets.insert(@table, [{{:job, hash}, job}, {{:swarm, swarm}, hash}])
-      {:ok, job}
-    else
-      _ -> :unavailable
+      {:unavailable, _} ->
+        :unavailable
     end
   end
 
-  # Рой, где раздающих больше: у каждого имени файла — свой.
-  defp busiest(named) do
-    Enum.max_by(named, fn {_name, swarm} -> length(seeders(swarm)) end)
+  # Если пир отверг метаданные имени, пробуем следующее. Ограничиваем число
+  # последовательных HTTP-запросов, чтобы не задерживать другие задания.
+  defp attempt(hash, options, tried), do: try_names(hash, Enum.take(options, 3), tried)
+  defp try_names(_, [], tried), do: {:unavailable, tried}
+
+  defp try_names(hash, [{name, swarm, peers, _score} | rest], tried) do
+    tried = MapSet.put(tried, swarm)
+
+    with {:ok, torrent} <- Torrent.bare(hash, name),
+         {:ok, status} <- Peer.recall(hex(hash), torrent, peers, swarm),
+         true <- status["swarm"] in [nil, hex(swarm)] do
+      {:ok,
+       %{
+         hash: hash,
+         name: name,
+         swarm: swarm,
+         torrent: torrent,
+         size: status["size"],
+         progress: status["progress"],
+         peers: status["peers"],
+         seeds: status["seeds"],
+         tried: tried,
+         moved: now(),
+         attempted: now(),
+         best: status["progress"]
+       }}
+    else
+      :not_found -> try_names(hash, rest, tried)
+      {:error, {:status, 400}} -> try_names(hash, rest, tried)
+      _ -> {:unavailable, tried}
+    end
+  end
+
+  defp ranked(hash) do
+    verified = Tracker.verified_swarms(hash)
+
+    for {name, swarm} <- Torrent.named_swarms(hash) do
+      peers = seeders(swarm)
+      score = {MapSet.size(Map.get(verified, swarm, MapSet.new())), length(peers)}
+      {name, swarm, peers, score}
+    end
+    |> Enum.sort_by(&elem(&1, 3), :desc)
+  end
+
+  # Переключаем только простаивающий сбор. Потоки сохраняют смещение. За проход
+  # даём шанс каждому доступному имени, включая появившиеся после старта.
+  defp switch(job) do
+    choices =
+      Enum.reject(ranked(job.hash), fn {_, swarm, peers, _} ->
+        swarm == job.swarm or peers == []
+      end)
+
+    fresh = Enum.reject(choices, &MapSet.member?(job.tried, elem(&1, 1)))
+
+    {options, tried} =
+      if fresh == [], do: {choices, MapSet.new([job.swarm])}, else: {fresh, job.tried}
+
+    case attempt(job.hash, options, tried) do
+      {:ok, next} ->
+        :ets.delete(@table, {:swarm, job.swarm})
+        :ets.insert(@table, {{:swarm, next.swarm}, job.hash})
+        %{next | moved: job.moved, best: job.best}
+
+      {:unavailable, seen} ->
+        %{job | tried: seen, attempted: now()}
+    end
   end
 
   defp seeders(swarm) do
@@ -193,34 +245,21 @@ defmodule Kitsunebi.Recall do
 
   defp check(job, push_peers?) do
     case Peer.status(hex(job.hash)) do
-      {:ok, %{"done" => true}} ->
-        finish(job)
-
       {:ok, status} ->
-        job =
-          if status["progress"] > job.progress,
-            do: %{job | moved: now()},
-            else: job
-
-        job = %{
-          job
-          | progress: status["progress"],
-            peers: status["peers"],
-            seeds: status["seeds"]
-        }
-
         cond do
-          now() - job.moved >
-              if(background?(job.hash) and streams(job.hash) == 0, do: 300, else: @give_up) ->
-            Logger.info("сбор из роя: #{hex(job.hash)} — истёк срок ожидания раздающих")
-            drop(job)
+          status["swarm"] not in [nil, hex(job.swarm)] ->
+            # Ответ смены мог потеряться. Никогда не читаем путь чужой попытки.
+            forget(job)
 
-          push_peers? ->
-            Peer.recall(hex(job.hash), job.torrent, seeders(job.swarm))
-            :ets.insert(@table, {{:job, job.hash}, job})
+          status["done"] ->
+            slot = Map.get(status, "slot", hex(job.hash))
+
+            if is_binary(slot) and Regex.match?(~r/\A[a-f0-9]{64}\z/, slot),
+              do: finish(job, slot),
+              else: drop(job)
 
           true ->
-            :ets.insert(@table, {{:job, job.hash}, job})
+            advance(job, status, push_peers?)
         end
 
       :not_found ->
@@ -232,9 +271,48 @@ defmodule Kitsunebi.Recall do
     end
   end
 
+  defp advance(job, status, push_peers?) do
+    progress = status["progress"]
+    current = now()
+
+    # Повторный набор тех же процентов не продлевает общую жизнь задания.
+    job = %{
+      job
+      | progress: progress,
+        peers: status["peers"],
+        seeds: status["seeds"],
+        moved: if(progress > job.best, do: current, else: job.moved),
+        best: max(progress, job.best),
+        attempted: if(progress > job.progress, do: current, else: job.attempted)
+    }
+
+    idle = current - job.attempted
+    limit = if background?(job.hash) and streams(job.hash) == 0, do: 300, else: @give_up
+
+    cond do
+      current - job.moved > limit ->
+        Logger.info("сбор из роя: #{hex(job.hash)} — истёк срок ожидания раздающих")
+        drop(job)
+
+      true ->
+        replace =
+          status["swarm"] != nil and
+            (idle >= Application.get_env(:kitsunebi, :recall_switch_after, @switch_after) or
+               (job.peers == 0 and seeders(job.swarm) == []))
+
+        next = if replace, do: switch(job), else: job
+
+        if push_peers? and next.swarm == job.swarm do
+          Peer.recall(hex(job.hash), job.torrent, seeders(job.swarm), job.swarm)
+        end
+
+        :ets.insert(@table, {{:job, job.hash}, next})
+    end
+  end
+
   # Собрано: копия — на место, держать сутки (Р243); файл пира — когда его дочитают.
-  defp finish(job) do
-    path = Path.join([recall_dir(), hex(job.hash), job.name])
+  defp finish(job, slot) do
+    path = Path.join([recall_dir(), slot, job.name])
 
     result =
       if background?(job.hash) do
@@ -253,7 +331,7 @@ defmodule Kitsunebi.Recall do
         drop(job)
 
       :ok ->
-        Store.hold_all(job.hash, now() + @hold)
+        Store.hold_all(job.hash, System.system_time(:second) + @hold)
         Logger.info("сбор из роя: копия #{hex(job.hash)} вернулась")
         drop(job)
 
@@ -290,5 +368,5 @@ defmodule Kitsunebi.Recall do
 
   defp recall_dir, do: Application.get_env(:kitsunebi, :recall_dir, "/recall")
   defp hex(hash), do: Base.encode16(hash, case: :lower)
-  defp now, do: System.system_time(:second)
+  defp now, do: System.monotonic_time(:second)
 end

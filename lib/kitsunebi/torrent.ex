@@ -142,7 +142,7 @@ defmodule Kitsunebi.Torrent do
 
       torrent =
         %{
-          "announce" => "#{ns_url}/swarm/#{passport}/announce",
+          "announce" => Kitsunebi.HTTP.Address.announce(base_url, ns, passport),
           "created by" => "Kitsunebi",
           "creation date" => System.system_time(:second),
           "info" => {:raw, info}

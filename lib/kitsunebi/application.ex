@@ -23,6 +23,7 @@ defmodule Kitsunebi.Application do
         # Доверенные прокси (край KitsuLAN, Ш7б): их имена перерешиваются.
         Kitsunebi.HTTP.ClientAddress.Proxies,
         Kitsunebi.Tracker,
+        Kitsunebi.Probe.Scheduler,
         # Возврат отпущенных копий из роя через пира узла (Ш6д).
         Kitsunebi.Recall,
         Kitsunebi.Replenish,

@@ -504,10 +504,14 @@ defmodule Kitsunebi.Store do
       [ns, {:blob, info_hash}, {:blob, swarm}, System.system_time(:second)]
     )
 
+    Kitsunebi.SwarmGrant.remember(ns, "btih:" <> Base.encode16(swarm, case: :lower), swarm, [
+      info_hash
+    ])
+
     {:ok, tracked_refs(ns, info_hash)}
   end
 
-  @doc "Снять ссылку ядра с чужого торрента (Р357); последняя — рой неймспейса закрыт. Ответ — ссылок теперь."
+  @doc "Снять ссылку ядра с чужого торрента (Р357); прежние пропуска сохраняют анонс. Ответ — ссылок теперь."
   def untrack(ns, info_hash) do
     Index.transaction(fn q ->
       q.("UPDATE tracked SET refs = refs - 1 WHERE ns = ?1 AND info_hash = ?2", [
@@ -695,7 +699,7 @@ defmodule Kitsunebi.Store do
   кусков, на которые больше никто не ссылается, — мусор для компакции.
   """
   def release_copy(hash, reason \\ :retention) do
-    Index.transaction(fn q ->
+    Kitsunebi.Tracker.retention_transaction(fn q ->
       unless Replication.allowed?(q, hash, reason) do
         :protected
       else
