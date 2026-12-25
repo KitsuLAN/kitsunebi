@@ -17,6 +17,7 @@ defmodule Kitsunebi.TorrentTest do
     sign = fn claims ->
       %{"iss" => issuer, "sub" => "1", "namespace" => ns, "iat" => now, "exp" => now + 3600}
       |> Map.merge(claims)
+      |> SwarmFixture.aliases()
       |> Passport.sign(private)
     end
 
@@ -37,7 +38,13 @@ defmodule Kitsunebi.TorrentTest do
   end
 
   defp grant(ctx, hex),
-    do: ctx.sign.(%{"action" => "cas:swarm2", "epoch" => 0, "resource" => "blake3:" <> hex})
+    do:
+      ctx.sign.(%{
+        "action" => "cas:swarm4",
+        "serial" => 1,
+        "epoch" => 0,
+        "resource" => "blake3:" <> hex
+      })
 
   defp torrent(ctx, hex, name) do
     conn =

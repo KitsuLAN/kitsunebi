@@ -30,6 +30,7 @@ defmodule Kitsunebi.FakePeer do
       done = MapSet.member?(s.done, hex)
 
       %{
+        swarm: Map.get(s.swarms, hex),
         progress: if(done, do: 1.0, else: 0.5),
         done: done,
         peers: 1,
@@ -51,7 +52,18 @@ defmodule Kitsunebi.FakePeer do
 
   post "/recall" do
     note({:recall, conn.body_params["hash"], conn.body_params["peers"]})
-    reply_status(conn, status_of(conn.body_params["hash"]))
+
+    if conn.body_params["swarm"] == Map.get(state(), :rejected) and
+         not is_nil(conn.body_params["swarm"]) do
+      send_resp(conn, 400, "")
+    else
+      Agent.update(
+        :fake_peer,
+        &put_in(&1, [:swarms, conn.body_params["hash"]], conn.body_params["swarm"])
+      )
+
+      reply_status(conn, status_of(conn.body_params["hash"]))
+    end
   end
 
   get "/recall/:hex" do
@@ -83,6 +95,7 @@ defmodule Kitsunebi.FakePeer do
 
   post "/probe" do
     note({:probe, conn.body_params["ip"], conn.body_params["port"]})
+    Process.sleep(Map.get(state(), :delay, 0))
     ok = conn.body_params["ip"] in state().reachable
     json(conn, %{ok: ok, reason: if(ok, do: "piece_verified", else: "unreachable")})
   end
@@ -103,7 +116,9 @@ defmodule Kitsunebi.RecallTest do
 
     {:ok, _} =
       Agent.start_link(
-        fn -> %{calls: [], files: %{}, done: MapSet.new(), seeds: 1, reachable: []} end,
+        fn ->
+          %{calls: [], swarms: %{}, files: %{}, done: MapSet.new(), seeds: 1, reachable: []}
+        end,
         name: :fake_peer
       )
 
@@ -134,6 +149,7 @@ defmodule Kitsunebi.RecallTest do
     sign = fn ns, claims ->
       %{"iss" => issuer, "sub" => "core", "namespace" => ns, "iat" => now, "exp" => now + 3600}
       |> Map.merge(claims)
+      |> SwarmFixture.aliases()
       |> Passport.sign(private)
     end
 
@@ -217,7 +233,12 @@ defmodule Kitsunebi.RecallTest do
 
     # Пока идёт сбор, раздающие получают адрес пира узла, а анонсы — чаще.
     pass =
-      ctx.sign.(ctx.ns, %{"action" => "cas:swarm2", "epoch" => 0, "resource" => "blake3:" <> hex})
+      ctx.sign.(ctx.ns, %{
+        "action" => "cas:swarm4",
+        "serial" => 1,
+        "epoch" => 0,
+        "resource" => "blake3:" <> hex
+      })
 
     assert Recall.active_swarm?(swarm)
     assert %{progress: 0.5} = Recall.progress(hash)
@@ -245,7 +266,12 @@ defmodule Kitsunebi.RecallTest do
     assert {:stream, _} = Recall.serve(hash)
 
     pass =
-      ctx.sign.(ctx.ns, %{"action" => "cas:swarm2", "epoch" => 0, "resource" => "blake3:" <> hex})
+      ctx.sign.(ctx.ns, %{
+        "action" => "cas:swarm4",
+        "serial" => 1,
+        "epoch" => 0,
+        "resource" => "blake3:" <> hex
+      })
 
     {:ok, %{v1: v1}} = Torrent.info(Index.ns_key(ctx.issuer, ctx.ns), hash, "file.bin")
 
@@ -330,6 +356,34 @@ defmodule Kitsunebi.RecallTest do
     assert {:ok, ^bytes} = Kitsunebi.Native.tree_decode(hash, 300_000, 0, 300_000, conn.resp_body)
   end
 
+  test "100 delayed probes cannot hold up retention or exceed the worker budget", ctx do
+    bytes = :crypto.strong_rand_bytes(300_000)
+    token = ctx.sign.(ctx.ns, %{"action" => "cas:upload", "max_bytes" => byte_size(bytes)})
+    up = call(:put, "/v1/ns/#{ctx.ns}/blob", [{"authorization", "Bearer " <> token}], bytes)
+    hash = up.resp_body |> Jason.decode!() |> Map.fetch!("blake3") |> Base.decode16!(case: :lower)
+    ns_key = Index.ns_key(ctx.issuer, ctx.ns)
+    {:ok, _} = Store.ref(ns_key, hash)
+    {:ok, _} = Store.hold(ns_key, hash, {:until, ctx.now - 10})
+    {:ok, %{v1: swarm}} = Torrent.info(Index.ns_key(ctx.issuer, ctx.ns), hash, "file.bin")
+
+    for n <- 1..100, do: seed(ns_key, swarm, n)
+    Agent.update(:fake_peer, &Map.put(&1, :delay, 25))
+    started = System.monotonic_time(:millisecond)
+
+    worker =
+      Task.async(fn -> Kitsunebi.Probe.Scheduler.bounded(fn -> Probe.run([hash]) end, 500) end)
+
+    assert eventually(fn -> length(Agent.get(:fake_peer, & &1.calls)) > 0 end)
+    {us, _} = :timer.tc(fn -> Retention.run() end)
+    assert Task.await(worker, 2000) == :timeout
+    elapsed = System.monotonic_time(:millisecond) - started
+    count = Enum.count(Agent.get(:fake_peer, & &1.calls), &match?({:probe, _, _}, &1))
+    IO.inspect({elapsed, count, us}, label: "K10.3.4 elapsed_ms, probes_started, retention_us")
+    assert count in 1..30
+    assert Probe.healthy_people(hash) == 0
+    assert on_node?(ctx, ctx.ns, hash)
+  end
+
   test "probes: only people the node's peer reached count, each once a day", ctx do
     bytes = :crypto.strong_rand_bytes(300_000)
     token = ctx.sign.(ctx.ns, %{"action" => "cas:upload", "max_bytes" => byte_size(bytes)})
@@ -381,8 +435,8 @@ defmodule Kitsunebi.RecallTest do
       Replication.configure(ctx.issuer, "standard", nil)
     end)
 
-    Probe.record(hash, "one", true)
-    Probe.record(hash, "two", true)
+    seed(ns, swarm, 2)
+    for source <- Tracker.peers([swarm]), do: assert(:ok == Probe.record(hash, source, true))
     :ok = Replication.configure(ctx.issuer, "verified", 2)
     assert Replication.target(hash) == nil
     Quota.configure(ctx.issuer, 100, [])
@@ -430,7 +484,7 @@ defmodule Kitsunebi.RecallTest do
   test "a successful renewed probe avoids a full background transfer", ctx do
     {hex, hash, swarm} = released(ctx, ctx.ns, :crypto.strong_rand_bytes(300_000))
     seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 1)
-    Probe.record(hash, "person-1", true, ctx.now - 86401)
+    Probe.record(hash, hd(Tracker.peers([swarm])), true, ctx.now - 86401)
     Agent.update(:fake_peer, &%{&1 | reachable: ["127.0.0.1"]})
     :ok = Kitsunebi.Replication.configure(ctx.issuer, "verified", 1)
     assert eventually(fn -> Probe.healthy_people(hash) == 1 end)
@@ -471,5 +525,52 @@ defmodule Kitsunebi.RecallTest do
                hex in [bad, good],
                do: hex
              )
+  end
+
+  test "a verified source outranks more unverified announcements under a different name", ctx do
+    {_, hash, first} = released(ctx, ctx.ns, :crypto.strong_rand_bytes(300_000))
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+    {:ok, %{v1: other}} = Torrent.info(ns, hash, "second.bin")
+    for n <- [1, 2], do: seed(ns, first, n)
+    seed(ns, other, 3)
+    [source] = Tracker.peers([other])
+    :ok = Probe.record(hash, source, true)
+    assert {:stream, _} = Recall.serve(hash)
+    assert Recall.active_swarm?(other)
+    refute Recall.active_swarm?(first)
+  end
+
+  test "stalled recall tries a new name, keeps one job and restores the original content", ctx do
+    bytes = :crypto.strong_rand_bytes(300_000)
+    {hex, hash, first} = released(ctx, ctx.ns, bytes)
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+    for n <- [1, 2], do: seed(ns, first, n)
+    assert {:stream, _} = Recall.serve(hash)
+    assert Recall.active_swarm?(first)
+    {:ok, %{v1: other}} = Torrent.info(ns, hash, "second.bin")
+    seed(ns, other, 3)
+    {:ok, %{v1: rejected}} = Torrent.info(ns, hash, "rejected.bin")
+    for n <- [4, 5], do: seed(ns, rejected, n)
+    Agent.update(:fake_peer, &Map.put(&1, :rejected, Base.encode16(rejected, case: :lower)))
+    Application.put_env(:kitsunebi, :recall_switch_after, 0)
+    on_exit(fn -> Application.delete_env(:kitsunebi, :recall_switch_after) end)
+    assert eventually(fn -> Recall.active_swarm?(other) end)
+    Application.delete_env(:kitsunebi, :recall_switch_after)
+    refute Recall.active_swarm?(first)
+
+    assert Enum.any?(Agent.get(:fake_peer, & &1.calls), fn
+             {:recall, ^hex, peers} -> ["127.0.0.4", 6881] in peers
+             _ -> false
+           end)
+
+    refute Recall.active_swarm?(rejected)
+    assert {:recall, hex, [["127.0.0.3", 6881]]} in Agent.get(:fake_peer, & &1.calls)
+    path = Path.join([ctx.recall_dir, hex, "second.bin"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, bytes)
+    Agent.update(:fake_peer, &%{&1 | done: MapSet.put(&1.done, hex)})
+    assert eventually(fn -> on_node?(ctx, ctx.ns, hash) end)
+    assert download(ctx, ctx.ns, hex).resp_body == bytes
+    refute Recall.active_swarm?(other)
   end
 end

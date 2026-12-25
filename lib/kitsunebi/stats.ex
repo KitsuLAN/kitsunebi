@@ -9,7 +9,7 @@ defmodule Kitsunebi.Stats do
     их объём; картинки и видео отдельно;
   - `large` — большие файлы (Ш6г): закреплены, на сроке, после срока (ждут здорового роя или нужды в
     месте), отпущены в рой — у каждого число и байты;
-  - `swarm` — рои, люди в них и раздающие (`Kitsunebi.Tracker`), пробы раздающих за сутки, пир узла
+  - `swarm` — рои, источники и раздающие (`Kitsunebi.Tracker`), попытки проб за последние сутки с запуска, пир узла
     (`off`, `available`, `unavailable`) и сборы из роя;
   - `maintenance` — последний проход сборщика и следующий, идёт ли бэкап;
   - `integrity` — проверка диска (Р301, `Kitsunebi.Scrub`): круги и испорченные куски и файлы;
@@ -198,9 +198,7 @@ defmodule Kitsunebi.Stats do
   end
 
   defp swarm(now) do
-    probes =
-      Index.query("SELECT ok, COUNT(*) FROM probes WHERE at > ?1 GROUP BY ok", [now - 86_400])
-      |> Map.new(fn [ok, count] -> {ok == 1, count} end)
+    probes = Tracker.probe_totals(now)
 
     peer =
       cond do

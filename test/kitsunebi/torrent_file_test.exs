@@ -19,6 +19,7 @@ defmodule Kitsunebi.TorrentFileTest do
     sign = fn claims ->
       %{"iss" => issuer, "sub" => "1", "namespace" => ns, "iat" => now, "exp" => now + 3600}
       |> Map.merge(claims)
+      |> SwarmFixture.aliases()
       |> Passport.sign(private)
     end
 
@@ -82,7 +83,8 @@ defmodule Kitsunebi.TorrentFileTest do
   defp grant(ctx, swarm, attachment \\ nil),
     do:
       ctx.sign.(%{
-        "action" => "cas:swarm2",
+        "action" => "cas:swarm4",
+        "serial" => 1,
         "epoch" => 0,
         "resource" => "btih:" <> hex(swarm),
         "attachment" => attachment
@@ -211,7 +213,7 @@ defmodule Kitsunebi.TorrentFileTest do
   end
 
   describe "tracked swarm" do
-    test "peers of a foreign torrent meet only while the core holds it", ctx do
+    test "peers of a foreign torrent keep announcing after the last reference", ctx do
       v1 = :crypto.strong_rand_bytes(20)
       a = String.duplicate("a", 20)
       b = String.duplicate("b", 20)
@@ -235,7 +237,7 @@ defmodule Kitsunebi.TorrentFileTest do
       assert %{"refs" => 0} =
                ctx |> track(v1, "unref") |> Map.fetch!(:resp_body) |> Jason.decode!()
 
-      assert %{"failure reason" => "unknown torrent"} = announce(ctx, v1, a, 6881)
+      assert %{"interval" => _} = announce(ctx, v1, a, 6881)
     end
 
     test "both hashes of a hybrid share one swarm", ctx do

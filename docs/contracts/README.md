@@ -114,7 +114,7 @@ cargo run --locked --manifest-path "$core/Cargo.toml" --example check_release --
 |---|---|---|
 | PUT `/blob` | `cas:upload` | В паспорте положительный целый `max_bytes`, без `resource`. Тело — байты файла. 201, JSON с `blake3` и `size`. Сверить с локальными данными. |
 | GET `/blob/{hex}` | `cas:download` | `resource=blake3:<hex>` или `*` на всё пространство. 200, байты. Для диапазона 206. |
-| POST `/key` | `cas:download` или [`cas:swarm2`](swarm.md) | Только паспорт в заголовке. 200, JSON с `key` и `expires_at`. |
+| POST `/key` | `cas:download` или [`cas:swarm4`](swarm.md) | Только паспорт в заголовке. 200, JSON с `key` и `expires_at`. |
 | POST `/blob/{hex}/ref`, `/blob/{hex}/unref` | `cas:ref`, `cas:unref` соответственно | Только `resource=blake3:<hex>`. Увеличить или уменьшить число ссылок. 200, JSON с `refs`. |
 | PUT `/public` | `ns:public` | Без `resource`. Тело `{"public":true}` или `{"public":false}`. 200. Меняется видимость всего пространства. |
 

@@ -9,7 +9,7 @@ defmodule Kitsunebi.Passport do
   - `namespace` — имя неймспейса целиком; сверяется с адресом запроса по имени. Неймспейс принадлежит
     подписанту (Р300): ключ хранения — от `iss` и имени (`Kitsunebi.Index.ns_key/2`), поэтому паспорт
     одного инстанса не открывает одноимённый неймспейс другого.
-  - `action` — `cas:upload`, `cas:download`, `cas:ref`, `cas:unref` или `cas:swarm2` (отзывной пропуск
+  - `action` — `cas:upload`, `cas:download`, `cas:ref`, `cas:unref` или `cas:swarm4` (отзывной пропуск
     одного объекта или внешнего роя, К10.3); `resource` —
     `*` или `blake3:<hex>`; `max_bytes` — предел загрузки. `cas:preview` — превью ссылок (Ш6в), только
     ядру. `cas:copy` — ссылка ядра на файл (`blake3:<hex>`) из другого своего неймспейса, его имя — в
@@ -124,7 +124,7 @@ defmodule Kitsunebi.Passport do
       action = claims["action"]
 
       cond do
-        action == "cas:swarm2" ->
+        action == "cas:swarm4" ->
           swarm_scope(claims, namespace, action, now)
 
         action == "cas:download" and claims["namespace"] == namespace and
@@ -149,7 +149,7 @@ defmodule Kitsunebi.Passport do
 
   # Бессрочность должна быть явно подписана. Другие операции всегда требуют exp.
   defp check_exchange_time(
-         %{"action" => "cas:swarm2", "permanent" => true, "iat" => iat} = c,
+         %{"action" => "cas:swarm4", "permanent" => true, "iat" => iat} = c,
          now
        )
        when not is_map_key(c, "exp") and is_integer(iat) and iat >= 0 and iat <= now + @leeway,
@@ -160,15 +160,23 @@ defmodule Kitsunebi.Passport do
   end
 
   defp swarm_scope(c, ns, action, now) do
-    lifetime = if action == "cas:revoke_swarm", do: 2_592_000, else: 0xFFFFFFFF
+    lifetime =
+      if action in ["cas:revoke_swarm", "cas:swarm_state"], do: 2_592_000, else: 0xFFFFFFFF
 
     valid =
-      is_binary(c["sub"]) and byte_size(c["sub"]) in 1..128 and
+      pseudonym?(c["sub"]) and
         is_integer(c["epoch"]) and c["epoch"] in 0..9_223_372_036_854_775_807 and
         (c["permanent"] == true or
            (c["exp"] in 1..0xFFFFFFFF and c["exp"] > now and (c["exp"] - c["iat"]) in 1..lifetime))
 
-    if valid and c["namespace"] == ns and c["action"] == action and
+    scoped =
+      action == "cas:revoke_swarm" or
+        (c["serial"] in 1..9_223_372_036_854_775_807 and
+           ((action == "cas:swarm4" and pseudonym?(c["source"])) or
+              (action == "cas:swarm_state" and is_boolean(c["blocked"]) and
+                 c["seq"] in 1..9_223_372_036_854_775_807)))
+
+    if scoped and valid and c["namespace"] == ns and c["action"] == action and
          (action == "cas:revoke_swarm" or file_resource?(c["resource"]) or
             (is_binary(c["resource"]) and Regex.match?(~r/\Abtih:[a-f0-9]{40}\z/, c["resource"]))) do
       {:ok, c}
@@ -176,6 +184,9 @@ defmodule Kitsunebi.Passport do
       {:error, :forbidden}
     end
   end
+
+  defp pseudonym?(s),
+    do: is_binary(s) and byte_size(s) == 43 and Regex.match?(~r/\A[A-Za-z0-9_-]{43}\z/, s)
 
   defp file_resource?("blake3:" <> hex),
     do: match?({:ok, <<_::256>>}, Base.decode16(hex, case: :lower))

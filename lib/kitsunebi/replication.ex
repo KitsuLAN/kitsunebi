@@ -143,7 +143,7 @@ defmodule Kitsunebi.Replication do
          ) do
       [[minimum, verified]] ->
         (reason == :pressure and verified == 0) or
-          Kitsunebi.Probe.healthy_people(hash, now, q) >= minimum
+          Kitsunebi.Probe.healthy_people(hash, max(now, System.system_time(:second))) >= minimum
 
       [] ->
         false
@@ -162,7 +162,7 @@ defmodule Kitsunebi.Replication do
          ) do
       [[minimum, verified]] ->
         verified == 0 or
-          Kitsunebi.Probe.healthy_people(hash, System.system_time(:second), q) >= minimum
+          Kitsunebi.Probe.healthy_people(hash) >= minimum
 
       [] ->
         false
@@ -190,7 +190,7 @@ defmodule Kitsunebi.Replication do
         [[ns, size, "verified"]] ->
           [[needed]] = q.("SELECT #{@threshold} #{@owners} WHERE o.hash=?1", [{:blob, hash}])
 
-          if Kitsunebi.Probe.healthy_people(hash, System.system_time(:second), q) < needed,
+          if Kitsunebi.Probe.healthy_people(hash) < needed,
             do: {ns, size, :verified}
 
         [] ->

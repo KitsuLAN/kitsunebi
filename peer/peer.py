@@ -112,20 +112,32 @@ def recall(body):
     hexhash = body["hash"]
     if not HEX.match(hexhash):
         raise ValueError("hash")
+    swarm = body.get("swarm")
     with recalls_lock:
         job = recalls.get(hexhash)
-        if job is None:
+        if job is None or (swarm and swarm != job["swarm"]):
+            if job and job["handle"].status().is_seeding:
+                return status(hexhash)
             params = lt.add_torrent_params()
             params.ti = torrent_info(body["torrent"])
-            params.save_path = os.path.join(DIR, hexhash)
+            actual = str(params.ti.info_hashes().v1)
+            if swarm and actual != swarm:
+                raise ValueError("swarm")
+            # Новый каталог для каждой попытки. Отложенная уборка прежнего
+            # торрента не должна удалить уже начатую сборку другого имени.
+            slot = secrets.token_hex(32) if swarm else hexhash
+            params.save_path = os.path.join(DIR, slot)
             params.flags |= lt.torrent_flags.sequential_download
             handle = session.add_torrent(params)
-            # Трекер узла пиру не нужен: раздающих даёт сам узел, а к пиру подключаются по его адресу.
             handle.replace_trackers([])
-            job = {"handle": handle, "ti": params.ti, "path": os.path.join(params.save_path, params.ti.files().file_path(0))}
+            old = job
+            job = {"handle": handle, "ti": params.ti, "slot": slot,
+                   "swarm": actual, "path": os.path.join(params.save_path, params.ti.files().file_path(0))}
             recalls[hexhash] = job
-    connect(job["handle"], body.get("peers", []))
-    return status(hexhash)
+            if old:
+                retire(old)
+        connect(job["handle"], body.get("peers", []))
+        return status(hexhash)
 
 
 def status(hexhash):
@@ -134,6 +146,8 @@ def status(hexhash):
         return None
     s = job["handle"].status()
     return {
+        "swarm": job["swarm"],
+        "slot": job["slot"],
         "progress": s.progress,
         "done": s.is_seeding,
         "peers": s.num_peers,
@@ -145,11 +159,14 @@ def status(hexhash):
 def forget(hexhash):
     with recalls_lock:
         job = recalls.pop(hexhash, None)
-    if job is not None:
-        session.remove_torrent(job["handle"], lt.session.delete_files)
-        # libtorrent удаляет файл сам, но не каталог сбора: убрать его, когда тот закончит.
-        directory = os.path.join(DIR, hexhash)
-        threading.Timer(5, shutil.rmtree, args=(directory,), kwargs={"ignore_errors": True}).start()
+        if job is not None:
+            retire(job)
+
+
+def retire(job):
+    session.remove_torrent(job["handle"], lt.session.delete_files)
+    directory = os.path.join(DIR, job["slot"])
+    threading.Timer(5, shutil.rmtree, args=(directory,), kwargs={"ignore_errors": True}).start()
 
 
 def stream(handler, hexhash, offset):
@@ -157,8 +174,7 @@ def stream(handler, hexhash, offset):
     if job is None:
         handler.send_error(404)
         return
-    handle, ti = job["handle"], job["ti"]
-    size, piece_length = ti.total_size(), ti.piece_length()
+    size = job["ti"].total_size()
     if offset >= size:
         handler.send_response(416)
         handler.end_headers()
@@ -166,27 +182,43 @@ def stream(handler, hexhash, offset):
     handler.send_response(206 if offset else 200)
     handler.send_header("Content-Length", str(size - offset))
     handler.end_headers()
+    deadline = time.monotonic() + STALL_TIMEOUT
+    requested = None
     while offset < size:
-        piece = offset // piece_length
-        for ahead in range(AHEAD):
-            if piece + ahead < ti.num_pieces() and not handle.have_piece(piece + ahead):
-                handle.set_piece_deadline(piece + ahead, 500 * (ahead + 1))
-        waited = 0.0
-        while not handle.have_piece(piece):
-            if waited >= STALL_TIMEOUT:
+        # Переход на другое имя не меняет байтовое смещение HTTP-потока.
+        # Старый handle нельзя снять между проверкой куска и чтением файла.
+        with recalls_lock:
+            job = recalls.get(hexhash)
+            if job is None or job["ti"].total_size() != size:
+                return
+            handle, ti = job["handle"], job["ti"]
+            piece_length = ti.piece_length()
+            piece = offset // piece_length
+            if requested != (job["slot"], piece):
+                requested = (job["slot"], piece)
+                for ahead in range(AHEAD):
+                    if piece + ahead < ti.num_pieces() and not handle.have_piece(piece + ahead):
+                        handle.set_piece_deadline(piece + ahead, 500 * (ahead + 1))
+            data = None
+            if handle.have_piece(piece):
+                end = min((piece + 1) * piece_length, size)
+                with open(job["path"], "rb") as file:
+                    file.seek(offset)
+                    data = file.read(end - offset)
+                if len(data) != end - offset:
+                    return
+        if data is None:
+            if time.monotonic() >= deadline:
                 print("peer: поток встал на куске", piece, flush=True)
                 return
             time.sleep(0.2)
-            waited += 0.2
-        end = min((piece + 1) * piece_length, size)
-        with open(job["path"], "rb") as file:
-            file.seek(offset)
-            data = file.read(end - offset)
+            continue
         try:
             handler.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             return
         offset = end
+        deadline = time.monotonic() + STALL_TIMEOUT
 
 
 def probe(body):

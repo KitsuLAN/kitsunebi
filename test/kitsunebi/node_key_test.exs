@@ -19,6 +19,7 @@ defmodule Kitsunebi.NodeKeyTest do
       %{"iss" => issuer, "sub" => "42", "namespace" => ns, "iat" => now, "exp" => now + 3600}
       |> Map.merge(claims)
       |> then(fn c -> if c["exp"] == :omit, do: Map.delete(c, "exp"), else: c end)
+      |> SwarmFixture.aliases()
       |> Passport.sign(private)
     end
 
@@ -144,7 +145,12 @@ defmodule Kitsunebi.NodeKeyTest do
     setup ctx do
       %{
         key:
-          key!(ctx, %{"action" => "cas:swarm2", "epoch" => 0, "resource" => "blake3:" <> ctx.hex})
+          key!(ctx, %{
+            "action" => "cas:swarm4",
+            "serial" => 1,
+            "epoch" => 0,
+            "resource" => "blake3:" <> ctx.hex
+          })
       }
     end
 
@@ -172,7 +178,8 @@ defmodule Kitsunebi.NodeKeyTest do
 
       permanent =
         ctx.sign.(%{
-          "action" => "cas:swarm2",
+          "action" => "cas:swarm4",
+          "serial" => 1,
           "epoch" => 0,
           "resource" => "blake3:" <> ctx.hex,
           "permanent" => true,
@@ -181,16 +188,62 @@ defmodule Kitsunebi.NodeKeyTest do
 
       %{"key" => permanent_key} = Jason.decode!(exchange(ctx, permanent).resp_body)
 
+      for base <- ["http://localhost:4200", "http://127.0.0.1:4200", "http://[::1]:4200"] do
+        url = Kitsunebi.HTTP.Address.announce(base, ctx.ns, ctx.key)
+        assert url == base <> "/announce/v1/ns/#{ctx.ns}/swarm/#{ctx.key}/announce"
+
+        assert {:ok, %{"interval" => _}} =
+                 Bencode.decode(call(:get, URI.parse(url).path <> "?" <> query).resp_body)
+      end
+
+      assert Kitsunebi.HTTP.Address.announce("https://localhost/files", "abc", "key") ==
+               "https://localhost/files/v1/ns/abc/swarm/key/announce"
+
       for key <- [ctx.key, permanent_key] do
         reply = call(:get, "/v1/ns/#{ctx.ns}/swarm/#{key}/announce?" <> query)
         assert {:ok, %{"interval" => _}} = Bencode.decode(reply.resp_body)
       end
     end
 
+    test "restore verifies persisted state and rejects stale or conflicting confirmations", ctx do
+      send_state = fn fields ->
+        jwt =
+          ctx.sign.(
+            Map.merge(%{"verify" => true, "epoch" => 1, "action" => "cas:revoke_swarm"}, fields)
+          )
+
+        call(:post, "/v1/ns/#{ctx.ns}/swarm/revoke", [{"kitsunebi-passport", jwt}])
+      end
+
+      assert %{"verified" => true} = Jason.decode!(send_state.(%{}).resp_body)
+
+      state = %{
+        "action" => "cas:swarm_state",
+        "resource" => "blake3:" <> ctx.hex,
+        "serial" => 2,
+        "seq" => 8,
+        "blocked" => true
+      }
+
+      assert %{"verified" => true} = Jason.decode!(send_state.(state).resp_body)
+
+      for stale <- [
+            %{"epoch" => 0},
+            %{state | "serial" => 1},
+            %{state | "seq" => 7},
+            %{state | "blocked" => false}
+          ] do
+        assert send_state.(stale).status == 403
+      end
+
+      assert %{"verified" => true} = Jason.decode!(send_state.(state).resp_body)
+    end
+
     test "revoked JWTs and address keys cannot be reused, including as downloads", ctx do
       grant = fn epoch ->
         ctx.sign.(%{
-          "action" => "cas:swarm2",
+          "action" => "cas:swarm4",
+          "serial" => 1,
           "resource" => "blake3:" <> ctx.hex,
           "epoch" => epoch
         })
@@ -236,7 +289,8 @@ defmodule Kitsunebi.NodeKeyTest do
 
     test "explicit permanent passes survive years and are removed on revocation", ctx do
       scope = %{
-        "action" => "cas:swarm2",
+        "action" => "cas:swarm4",
+        "serial" => 1,
         "epoch" => 0,
         "resource" => "blake3:" <> ctx.hex,
         "exp" => :omit
@@ -280,7 +334,7 @@ defmodule Kitsunebi.NodeKeyTest do
       assert exchange(ctx, token).status == 403
 
       assert [] ==
-               Kitsunebi.Index.query("SELECT digest FROM swarm_permanent WHERE digest=?", [
+               Kitsunebi.Index.query("SELECT digest FROM swarm_passes WHERE digest=?", [
                  {:blob, :crypto.hash(:sha256, key)}
                ])
     end
@@ -288,7 +342,8 @@ defmodule Kitsunebi.NodeKeyTest do
     test "expired swarm passport is refused", ctx do
       pass =
         ctx.sign.(%{
-          "action" => "cas:swarm2",
+          "action" => "cas:swarm4",
+          "serial" => 1,
           "resource" => "blake3:" <> ctx.hex,
           "epoch" => 0,
           "exp" => ctx.now - 120
