@@ -37,6 +37,33 @@ defmodule Kitsunebi.PreviewsSite do
     html(conn, "<html><head><title>Кириллица в пути</title></head></html>")
   end
 
+  get "/gallery/:count" do
+    tags =
+      for i <- 1..String.to_integer(count),
+          into: "",
+          do: ~s(<meta property="og:image" content="/photo/#{i}">)
+
+    html(conn, "<html><head>" <> tags <> tags <> "</head></html>")
+  end
+
+  get "/mixed" do
+    html(conn, """
+    <html><head>
+    <meta property="og:image" content="/gone">
+    <meta property="og:image" content="/photo/1">
+    <meta property="og:image" content="/photo/1?alias">
+    <meta property="og:image" content="/photo/2">
+    <meta name="twitter:image" content="/photo/3">
+    </head></html>
+    """)
+  end
+
+  get "/photo/:id" do
+    conn
+    |> put_resp_content_type("image/png")
+    |> send_resp(200, picture(80 + String.to_integer(id), 64))
+  end
+
   get "/plain" do
     html(conn, "<html><head><title>Только заголовок</title></head></html>")
   end
@@ -219,6 +246,31 @@ defmodule Kitsunebi.PreviewsTest do
     assert Policy.public?({0x2606, 0x2800, 0x21F, 0, 0, 0, 0, 1})
   end
 
+  test "broken images and duplicate content do not displace the next image", ctx do
+    {:ok, card} = Previews.preview(ctx.key, "#{ctx.site}/mixed", true)
+    assert [first, second] = card["images"]
+    assert first == card["image"]
+    refute first.blake3 == second.blake3
+    assert hits("/photo/3") == 0
+  end
+
+  test "gallery caps unique images, copies cached files and keeps the legacy reply", ctx do
+    url = "#{ctx.site}/gallery/21"
+    {:ok, legacy} = Previews.preview(ctx.key, url)
+    refute Map.has_key?(legacy, "images")
+    assert hits("/photo/2") == 0
+    {:ok, card} = Previews.preview(ctx.key, url, true)
+    assert length(card["images"]) == 20
+    assert hd(card["images"]) == legacy["image"]
+    assert hits("/photo/21") == 0
+    assert hits("/photo/2") == 1
+    other = Index.ns_key(@issuer, ctx.ns <> "-other")
+    {:ok, copy} = Previews.preview(other, url, true)
+    assert Enum.map(copy["images"], & &1.blake3) == Enum.map(card["images"], & &1.blake3)
+    assert hits("/gallery/21") == 2
+    refute Jason.encode!(copy) =~ "ns_key"
+  end
+
   test "the HTTP route is the core's only", ctx do
     {public, private} = :crypto.generate_key(:eddsa, :ed25519)
     Application.put_env(:kitsunebi, :trusted_issuers, [Passport.issuer(public)])
@@ -240,6 +292,20 @@ defmodule Kitsunebi.PreviewsTest do
       conn(:post, "/v1/ns/#{ctx.ns}/previews", Jason.encode!(%{url: url}))
       |> put_req_header("kitsunebi-passport", passport)
       |> Router.call(Router.init([]))
+    end
+
+    for count <- [1, 10, 11, 20, 21] do
+      body = Jason.encode!(%{url: "#{ctx.site}/gallery/#{count}", gallery: true})
+
+      response =
+        conn(:post, "/v1/ns/#{ctx.ns}/previews", body)
+        |> put_req_header("kitsunebi-passport", sign.("cas:preview"))
+        |> Router.call(Router.init([]))
+
+      assert response.status == 200
+      card = Jason.decode!(response.resp_body)
+      assert length(card["images"]) == min(count, 20)
+      assert card["image"] == hd(card["images"])
     end
 
     ok = call.(sign.("cas:preview"), "#{ctx.site}/plain?#{ctx.tag}")

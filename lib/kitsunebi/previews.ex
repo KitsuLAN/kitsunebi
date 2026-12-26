@@ -9,6 +9,10 @@ defmodule Kitsunebi.Previews do
   - Картинка декодируется и перекодируется в WebP до 1200×630 — чужие байты не отдаются, SVG не
     принимается — и ложится файлом в неймспейс сообщения (Р223): дальше её обрабатывает
     `Kitsunebi.Images`, ссылку ставит ядро.
+  - В режиме галереи берём до 20 разных адресов Open Graph или запасные Twitter Image.
+    На загрузку картинок отводится 14 секунд и 20 МиБ на страницу, до 5 МиБ на файл.
+    Ошибка загрузки расходует лимит одной попытки. Совпадающие после перекодирования
+    файлы возвращаем один раз. В обычном режиме скачиваем только обложку.
   - Кеш по адресу: карточка — сутки, «превью нет» — час (как у Chatto). Сбой, который пройдёт сам
     (сайт не ответил, `5xx`, `429` — просит подождать), — пять минут: иначе один отказ сайта прятал
     бы превью на час. Причина — в журнал, без адреса. Картинка из кеша в другом
@@ -22,6 +26,9 @@ defmodule Kitsunebi.Previews do
   require Logger
 
   @fetch_bytes 5 * 1024 * 1024
+  @gallery_limit 20
+  @gallery_bytes 20 * 1024 * 1024
+  @gallery_ms 14_000
   @html_bytes 2 * 1024 * 1024
   @success_ttl 86_400
   @failure_ttl 3_600
@@ -40,11 +47,21 @@ defmodule Kitsunebi.Previews do
   карточке `image` — файл неймспейса `{blake3, size, mime, meta}` или `nil`. Кеш — по адресу на весь
   узел (страница публичная); где лежит картинка из кеша, он помнит ключом неймспейса.
   """
-  def preview(ns, url) do
-    case cached(url) do
-      {:ok, :none} -> :none
-      {:ok, card} -> with_image_in(ns, url, card)
-      :miss -> fetch_and_cache(ns, url)
+  def preview(ns, url, gallery \\ false) do
+    # Отдельный ключ для полного набора. Старые запросы и кеши остаются однокадровыми.
+    key = if gallery, do: "gallery:" <> url, else: url
+
+    case cached(key) do
+      {:ok, :none} ->
+        :none
+
+      {:ok, card} ->
+        if Enum.all?(images(card), &ensure_image(ns, &1)),
+          do: {:ok, reply(ns, card, gallery)},
+          else: fetch_and_cache(ns, url, key, gallery)
+
+      :miss ->
+        fetch_and_cache(ns, url, key, gallery)
     end
   end
 
@@ -71,51 +88,39 @@ defmodule Kitsunebi.Previews do
     )
   end
 
-  defp fetch_and_cache(ns, url) do
-    {result, ttl} = build(ns, url)
-    remember(url, result, ttl)
+  defp fetch_and_cache(ns, url, key, gallery) do
+    {result, ttl} = build(ns, url, gallery)
+    remember(key, result, ttl)
 
     case result do
-      {:ok, card} -> {:ok, reply(ns, card)}
+      {:ok, card} -> {:ok, reply(ns, card, gallery)}
       :none -> :none
     end
   end
 
-  # Картинка карточки из кеша могла лечь в другой неймспейс или уйти со сборщиком.
-  defp with_image_in(ns, url, %{"image" => %{"blake3" => hex, "ns_key" => from}} = card) do
+  defp images(card), do: card["images"] || List.wrap(card["image"])
+
+  defp ensure_image(ns, %{"blake3" => hex, "ns_key" => from}) do
     hash = Base.decode16!(hex, case: :lower)
-
-    cond do
-      match?({:ok, _}, Store.stat(ns, hash)) ->
-        {:ok, reply(ns, card)}
-
-      Store.copy(from, ns, hash) == :ok ->
-        {:ok, reply(ns, card)}
-
-      true ->
-        fetch_and_cache(ns, url)
-    end
+    match?({:ok, _}, Store.stat(ns, hash)) or Store.copy(from, ns, hash) == :ok
   end
 
-  defp with_image_in(ns, _url, card), do: {:ok, reply(ns, card)}
-
-  # Ответ ядру: сведения о картинке — из индекса неймспейса.
-  defp reply(ns, card) do
-    image =
-      with %{"blake3" => hex} <- card["image"],
-           {:ok, info} <- Store.stat(ns, Base.decode16!(hex, case: :lower)) do
+  # В ответе нет ключей исходного неймспейса или адресов изображений.
+  defp reply(ns, card, gallery) do
+    files =
+      for %{"blake3" => hex} <- images(card),
+          {:ok, info} <- [Store.stat(ns, Base.decode16!(hex, case: :lower))] do
         %{blake3: hex, size: info.size, mime: info.mime, meta: info.meta}
-      else
-        _ -> nil
       end
 
-    card |> Map.delete("image") |> Map.put("image", image)
+    card = card |> Map.delete("images") |> Map.put("image", List.first(files))
+    if gallery, do: Map.put(card, "images", files), else: card
   end
 
   # --- Загрузка и разбор ---
 
   # Результат и сколько его помнить.
-  defp build(ns, url) do
+  defp build(ns, url, gallery) do
     case Outbound.get(url, max_bytes: @fetch_bytes, accept: @accept) do
       {:ok, %{body: body, content_type: content_type, url: final}} ->
         cond do
@@ -139,7 +144,8 @@ defmodule Kitsunebi.Previews do
               url,
               final,
               binary_part(body, 0, min(byte_size(body), @html_bytes)),
-              content_type
+              content_type,
+              gallery
             )
 
           true ->
@@ -167,7 +173,7 @@ defmodule Kitsunebi.Previews do
          String.match?(binary_part(body, 0, min(512, byte_size(body))), ~r/<html|<!doctype html/i))
   end
 
-  defp page(ns, url, final, html, content_type) do
+  defp page(ns, url, final, html, content_type, gallery) do
     tags = Native.page_meta(html, charset(content_type, html))
 
     tag = fn keys ->
@@ -182,25 +188,9 @@ defmodule Kitsunebi.Previews do
     title = tag.(["og:title", "twitter:title", "title"])
     description = tag.(["og:description", "description", "twitter:description"])
 
-    image_url =
-      tag.([
-        "og:image:secure_url",
-        "og:image",
-        "og:image:url",
-        "twitter:image",
-        "twitter:image:src"
-      ])
-
-    # Картинка не загрузилась из-за сбоя, что пройдёт сам, — карточку помнить недолго.
-    {image, ttl} =
-      with url when is_binary(url) <- image_url && absolute(final, image_url),
-           {:ok, %{body: bytes}} <- Outbound.get(url, max_bytes: @fetch_bytes, accept: "image/*"),
-           {:ok, hex} <- store_image(ns, bytes) do
-        {%{"blake3" => hex, "ns_key" => ns}, @success_ttl}
-      else
-        {:error, reason} -> {nil, if(fetch_failed(reason), do: @retry_ttl, else: @success_ttl)}
-        _ -> {nil, @success_ttl}
-      end
+    urls = image_urls(tags, final) |> Enum.take(if(gallery, do: @gallery_limit, else: 1))
+    {pictures, ttl} = fetch_images(ns, urls)
+    image = List.first(pictures)
 
     if title == nil and description == nil and image == nil do
       {:none, min(ttl, @failure_ttl)}
@@ -214,9 +204,69 @@ defmodule Kitsunebi.Previews do
           "site_name" =>
             cut(tag.(["og:site_name", "application-name"]) || host(final), @max_site),
           "color" => color(tag.(["theme-color"])),
-          "image" => image
+          "images" => pictures
         }}, ttl}
     end
+  end
+
+  # secure_url заменяет адрес своего og:image, а не создаёт ещё одну плитку.
+  defp image_urls(tags, base) do
+    og =
+      Enum.reduce(tags, [], fn
+        {key, value}, acc when key in ["og:image", "og:image:url"] and value != "" ->
+          [value | acc]
+
+        {"og:image:secure_url", "https://" <> _ = value}, acc ->
+          [value | Enum.drop(acc, 1)]
+
+        _, acc ->
+          acc
+      end)
+
+    candidates =
+      if og == [] do
+        for {k, v} <- tags, k in ["twitter:image", "twitter:image:src"], v != "", do: v
+      else
+        Enum.reverse(og)
+      end
+
+    candidates |> Enum.map(&absolute(base, &1)) |> Enum.reject(&is_nil/1) |> Enum.uniq()
+  end
+
+  # Последовательная обработка ограничивает память libvips. Срок общий для всех картинок.
+  defp fetch_images(ns, urls) do
+    deadline = System.monotonic_time(:millisecond) + @gallery_ms
+
+    {pics, _, ttl} =
+      Enum.reduce_while(urls, {[], @gallery_bytes, @success_ttl}, fn url, {pics, left, ttl} ->
+        remaining = deadline - System.monotonic_time(:millisecond)
+
+        if remaining <= 0 or left <= 0 do
+          {:halt, {pics, left, if(remaining <= 0, do: @retry_ttl, else: ttl)}}
+        else
+          limit = min(@fetch_bytes, left)
+          task = Task.async(fn -> Outbound.get(url, max_bytes: limit, accept: "image/*") end)
+
+          case Task.yield(task, remaining) || Task.shutdown(task, :brutal_kill) do
+            {:ok, {:ok, %{body: bytes}}} ->
+              next =
+                case store_image(ns, bytes) do
+                  {:ok, hex} -> [%{"blake3" => hex, "ns_key" => ns} | pics]
+                  :none -> pics
+                end
+
+              {:cont, {next, left - byte_size(bytes), ttl}}
+
+            {:ok, {:error, reason}} ->
+              {:cont, {pics, left - limit, if(fetch_failed(reason), do: @retry_ttl, else: ttl)}}
+
+            _ ->
+              {:halt, {pics, left, @retry_ttl}}
+          end
+        end
+      end)
+
+    {pics |> Enum.reverse() |> Enum.uniq_by(& &1["blake3"]), ttl}
   end
 
   # Статья — с большой картинкой: так её рисует клиент.

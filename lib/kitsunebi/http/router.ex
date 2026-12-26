@@ -28,7 +28,8 @@ defmodule Kitsunebi.HTTP.Router do
     а не в строке запроса — libtorrent (qBittorrent) не пускает к веб-сиду в локальной сети адреса со
     строкой запроса (защита от SSRF), а KitsuLAN часто живёт в LAN.
   - `POST /v1/ns/{неймспейс}/previews` — превью ссылки `{url}` для ядра (`cas:preview`, Ш6в): `200` и
-    карточка или `204` — превью нет.
+    карточка или `204` — превью нет. При `gallery: true` карточка также содержит `images`
+    (до 20 файлов в порядке страницы), `image` остаётся первым файлом или null.
   - `GET …/blob/{blake3}/outboard` — дерево BLAKE3 файла (Р301): пары узлов по 64 байта в порядке
     post-order, группы по 16 КиБ; файл до 16 КиБ — пустое тело. По дереву клиент проверяет диапазоны,
     полученные откуда угодно.
@@ -397,8 +398,8 @@ defmodule Kitsunebi.HTTP.Router do
   post "/v1/ns/:ns/previews" do
     with {:ok, claims} <- authorize(conn, "cas:preview", ns, nil),
          {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 16_384),
-         {:ok, %{"url" => url}} when is_binary(url) <- Jason.decode(body) do
-      case Previews.preview(Quota.bind(claims["iss"], ns), url) do
+         {:ok, %{"url" => url} = request} when is_binary(url) <- Jason.decode(body) do
+      case Previews.preview(Quota.bind(claims["iss"], ns), url, request["gallery"] == true) do
         {:ok, card} -> json(conn, 200, card)
         :none -> send_resp(conn, 204, "")
       end
