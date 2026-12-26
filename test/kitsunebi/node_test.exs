@@ -173,10 +173,10 @@ defmodule Kitsunebi.NodeTest do
     assert %{"swarms" => _, "seeders" => _, "peer" => "off", "probes_ok" => _} = stats["swarm"]
     assert %{"last" => _, "next_at" => next_at, "backup_hold" => false} = stats["maintenance"]
     assert is_integer(next_at)
-    assert %{"commit" => _, "built_at" => _, "core_version" => "0.3.0"} = stats["version"]
+    assert %{"commit" => _, "built_at" => _, "core_version" => "0.4.0"} = stats["version"]
     assert stats["version"]["version"] == Mix.Project.config()[:version]
     assert stats["version"]["display_version"] =~ "0.5.0."
-    assert stats["version"]["display_version"] =~ " · Alpha 2 · "
+    assert stats["version"]["display_version"] =~ " · Alpha 3 · "
 
     assert %{"trusted_issuers" => 1, "peer" => false, "cors_origins" => _, "public_url" => _} =
              stats["config"]

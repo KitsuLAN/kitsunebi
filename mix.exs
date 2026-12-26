@@ -4,7 +4,7 @@ defmodule Kitsunebi.MixProject do
   def project do
     [
       app: :kitsunebi,
-      version: "0.5.0-alpha.2",
+      version: "0.5.0-alpha.3",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
