@@ -163,6 +163,18 @@ defmodule Kitsunebi.HTTP.Router do
     tracked_torrent(conn, ns, hex)
   end
 
+  get "/v1/features/ranges" do
+    conn |> secure_headers() |> send_resp(200, "KNR1")
+  end
+
+  post "/v1/ns/:ns/blob/:hex/ranges" do
+    tree(conn, ns, hex, :ranges)
+  end
+
+  post "/v1/public/:hex/ranges" do
+    tree_public(conn, hex, :ranges)
+  end
+
   get "/v1/ns/:ns/blob/:hex/outboard" do
     tree(conn, ns, hex, :outboard)
   end
@@ -1007,7 +1019,7 @@ defmodule Kitsunebi.HTTP.Router do
   # Копии нет (Ш6г): проверяемая отдача запускает сбор из роя, как обычное скачивание (Р304), и
   # просит зайти позже — пока копия не вернётся. Собирать не у кого — `410`.
   defp tree_reply(conn, kind, _ns_key, hash, %{on_node: false})
-       when kind in [:verified, :size_proof] do
+       when kind in [:verified, :size_proof, :ranges] do
     case Recall.serve(hash) do
       :unavailable ->
         error(conn, 410, "swarm_only")
@@ -1019,6 +1031,10 @@ defmodule Kitsunebi.HTTP.Router do
         |> put_resp_header("retry-after", "#{@recall_retry}")
         |> error(503, code)
     end
+  end
+
+  defp tree_reply(conn, :ranges, ns_key, hash, info) do
+    Kitsunebi.HTTP.Ranges.handle(conn, ns_key, hash, info.size)
   end
 
   defp tree_reply(conn, :size_proof, ns_key, hash, info) do

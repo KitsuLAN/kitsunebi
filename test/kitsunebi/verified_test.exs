@@ -204,4 +204,66 @@ defmodule Kitsunebi.VerifiedTest do
     conn = call(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}/outboard", [{"kitsunebi-passport", token}])
     assert conn.status == 404
   end
+
+  test "KNR1 sorts, rounds, coalesces, bounds and verifies independently", ctx do
+    size = 128 * @group + 731
+    data = :binary.copy(<<42>>, size)
+    hex = upload(ctx, ctx.ns, data)
+    root = Base.decode16!(hex, case: :lower)
+    token = ctx.sign.(ctx.ns, %{"action" => "cas:download", "resource" => "*"})
+    url = "/v1/ns/#{ctx.ns}/blob/#{hex}/ranges"
+
+    post = fn pairs, pass ->
+      body = for {a, b} <- pairs, into: <<"KNR1", length(pairs)::16>>, do: <<a::64, b::64>>
+
+      call(
+        :post,
+        url,
+        [{"authorization", "Bearer " <> pass}, {"content-type", "application/octet-stream"}],
+        body
+      )
+    end
+
+    assert call(:get, "/v1/features/ranges", []).resp_body == "KNR1"
+
+    input = [
+      {64 * @group, 65 * @group},
+      {@group, @group + 1},
+      {@group, 2 * @group},
+      {size - 1, size}
+    ]
+
+    r = post.(input, token)
+    assert r.status == 200
+    assert get_resp_header(r, "cache-control") == ["private, no-store"]
+    assert <<"KNR1", ^root::binary-size(32), 3::16, frames::binary>> = r.resp_body
+
+    {rest, count} =
+      Enum.reduce(
+        [{@group, 2 * @group}, {64 * @group, 65 * @group}, {128 * @group, size}],
+        {frames, 0},
+        fn {a, b}, {buf, n} ->
+          <<^a::64, ^b::64, len::64, proof::binary-size(len), tail::binary>> = buf
+          assert {:ok, bytes} = Native.tree_decode(root, size, a, b, proof)
+          assert bytes == binary_part(data, a, b - a)
+          {tail, n + byte_size(bytes)}
+        end
+      )
+
+    assert {rest, count} == {"", 33499}
+    assert post.([{0, 0}], token).status == 416
+    assert post.([{0, size + 1}], token).status == 416
+    assert post.(List.duplicate({0, 1}, 65), token).status == 413
+    assert post.(input, "bad").status in [401, 403]
+
+    for i <- 1..8 do
+      {:ok, _} = Registry.register(Kitsunebi.HTTP.Ranges, i, nil)
+    end
+
+    assert post.(input, token).status == 429
+    for i <- 1..8, do: Registry.unregister(Kitsunebi.HTTP.Ranges, i)
+    Application.put_env(:kitsunebi, :trusted_issuers, [])
+    assert post.(input, token).status in [401, 403]
+    assert Registry.count(Kitsunebi.HTTP.Ranges) == 0
+  end
 end

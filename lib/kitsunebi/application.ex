@@ -35,6 +35,7 @@ defmodule Kitsunebi.Application do
         Kitsunebi.Mirror,
         {Kitsunebi.Traffic, Application.get_env(:kitsunebi, :traffic_dir, data_dir)},
         {Kitsunebi.Bandwidth, Application.get_env(:kitsunebi, :traffic_dir, data_dir)},
+        {Registry, keys: :unique, name: Kitsunebi.HTTP.Ranges},
         {Registry, keys: :duplicate, name: Kitsunebi.SnapshotEvents}
       ] ++ reports() ++ Kitsunebi.Resumable.child_specs() ++ http()
 

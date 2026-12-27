@@ -172,4 +172,29 @@ defmodule Kitsunebi.PublicTest do
     assert get_resp_header(conn, "access-control-allow-origin") == ["*"]
     assert get_resp_header(conn, "access-control-allow-headers") == ["range"]
   end
+
+  test "KNR1 cannot use a withdrawn public reference or exceed the rounded data limit", ctx do
+    size = 4 * 1024 * 1024 + 1
+    hex = upload(ctx, ctx.public_ns, :binary.copy(<<33>>, size))
+    assert set_public(ctx, ctx.public_ns, true).status == 200
+    ref(ctx, ctx.public_ns, hex)
+
+    ranges = fn body ->
+      call(
+        :post,
+        "/v1/public/#{hex}/ranges",
+        [{"content-type", "application/octet-stream"}],
+        body
+      )
+    end
+
+    one = <<"KNR1", 1::16, 0::64, 1::64>>
+    assert ranges.(one).status == 200
+    assert ranges.(<<"KNR1", 1::16, 1::64, size::64>>).status == 413
+    assert ranges.(<<"KNR1", 1::16, 2::64, 1::64>>).status == 416
+    assert ranges.(<<"KNR1", 1::16>>).status == 400
+    assert ranges.(<<"KNR2", 1::16, 0::64, 1::64>>).status == 400
+    ref(ctx, ctx.public_ns, hex, "unref")
+    assert ranges.(one).status == 404
+  end
 end

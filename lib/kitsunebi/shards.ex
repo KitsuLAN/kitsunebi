@@ -73,8 +73,16 @@ defmodule Kitsunebi.Shards do
   end
 
   if Mix.env() == :test do
-    defp local_read(shard, parts),
-      do: Kitsunebi.ReaderProbe.time(:shard, fn -> read_local(shard, parts) end)
+    defp local_read(shard, parts) do
+      if Process.get(:install_bench) do
+        :ets.update_counter(:install_bench, :reads, [
+          {2, 1},
+          {3, Enum.sum(for {_, n} <- parts, do: n)}
+        ])
+      end
+
+      Kitsunebi.ReaderProbe.time(:shard, fn -> read_local(shard, parts) end)
+    end
   else
     defp local_read(shard, parts), do: read_local(shard, parts)
   end
