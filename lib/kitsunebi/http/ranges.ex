@@ -9,12 +9,16 @@ defmodule Kitsunebi.HTTP.Ranges do
   @response @max + 256 * 1024
 
   def handle(conn, ns, hash, size) do
+    with_slot(conn, fn c -> serve(c, ns, hash, size) end)
+  end
+
+  def with_slot(conn, fun) do
     conn = put_resp_header(conn, "cache-control", "private, no-store")
     slot = Enum.find(1..8, &match?({:ok, _}, Registry.register(__MODULE__, &1, nil)))
 
     if slot do
       try do
-        serve(conn, ns, hash, size)
+        fun.(conn)
       after
         Registry.unregister(__MODULE__, slot)
       end

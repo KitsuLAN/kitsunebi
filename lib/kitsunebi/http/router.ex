@@ -163,6 +163,18 @@ defmodule Kitsunebi.HTTP.Router do
     tracked_torrent(conn, ns, hex)
   end
 
+  get "/v1/features/pairs" do
+    conn |> secure_headers() |> send_resp(200, "KNP1")
+  end
+
+  post "/v1/ns/:ns/blob/:hex/pairs" do
+    tree(conn, ns, hex, :pairs)
+  end
+
+  post "/v1/public/:hex/pairs" do
+    tree_public(conn, hex, :pairs)
+  end
+
   get "/v1/features/ranges" do
     conn |> secure_headers() |> send_resp(200, "KNR1")
   end
@@ -1008,6 +1020,10 @@ defmodule Kitsunebi.HTTP.Router do
   defp cache_control(_conn), do: "private, max-age=31536000, immutable"
 
   # Дерево есть и без копии на узле: по нему проверяются куски из роя.
+  defp tree_reply(conn, :pairs, _ns_key, hash, _info) do
+    Kitsunebi.HTTP.Ranges.with_slot(conn, fn c -> Kitsunebi.HTTP.Pairs.handle(c, hash) end)
+  end
+
   defp tree_reply(conn, :outboard, _ns_key, hash, _info) do
     case Store.outboard(hash) do
       {:ok, 0} -> send_resp(conn, 200, "")

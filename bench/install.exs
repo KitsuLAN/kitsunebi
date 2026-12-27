@@ -82,6 +82,31 @@ up =
 {:ok, u} = Store.feed(up, :binary.copy(<<0>>, 731))
 {:ok, %{hash: large}} = Store.finish(u)
 {:ok, _} = Store.ref(ns, large)
+# Deterministic sparse startup profile with synthetic positions and bytes.
+route =
+  for id <- 0..15 do
+    groups = if id < 6, do: 65377, else: 65376
+    tail = if id == 15, do: 8936, else: 8935
+    n = groups * 16384
+    start = Store.upload(ns, n + tail)
+
+    up =
+      Enum.reduce(1..div(n, byte_size(chunk)), start, fn _, u ->
+        {:ok, next} = Store.feed(u, chunk)
+        next
+      end)
+
+    {:ok, u} =
+      Store.feed(
+        up,
+        :binary.copy(<<0>>, rem(n, byte_size(chunk))) <> :binary.copy(<<id + 1>>, tail)
+      )
+
+    {:ok, %{hash: hash}} = Store.finish(u)
+    {:ok, _} = Store.ref(ns, hash)
+    hex.(hash)
+  end
+
 IO.puts("fixtures ready")
 now = System.system_time(:second)
 
@@ -148,6 +173,7 @@ end
 publish.(1, hd(roots))
 
 env = [
+  {"KN_ROUTE", Enum.join(route, ",")},
   {"KN_ROOTS", Enum.join(containers, ",")},
   {"KN_SMALL", Enum.join(hashes, ",")},
   {"KN_BIG", hex.(large)},
@@ -167,6 +193,7 @@ run = fn mode, base ->
     "#{mode} #{String.trim(out)} requests=#{:ets.lookup_element(:install_bench, :requests, 2)} pread=#{reads} storage=#{bytes}"
   )
 
+  if mode == "probe48", do: 49 = :ets.lookup_element(:install_bench, :requests, 2)
   0 = Registry.count(Kitsunebi.HTTP.Ranges)
 end
 
@@ -185,7 +212,7 @@ for delay <- [0, 20] do
   end
 
   for mode <-
-        ~w(diagnose resume big dense big-read big-batch verified batch private cancel containers objects queue urgent series-read series-batch),
+        ~w(route-auto route-full split probe48 diagnose resume big big-auto dense dense-auto big-read big-batch verified batch private cancel containers objects queue urgent series-read series-batch),
       do: run.(mode, base)
 
   Supervisor.stop(pid)

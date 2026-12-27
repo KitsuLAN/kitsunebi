@@ -266,4 +266,39 @@ defmodule Kitsunebi.VerifiedTest do
     assert post.(input, token).status in [401, 403]
     assert Registry.count(Kitsunebi.HTTP.Ranges) == 0
   end
+
+  test "KNP1 returns only sorted requested pairs with fresh authorization", ctx do
+    data = :binary.copy(<<42>>, 128 * @group + 731)
+    hex = upload(ctx, ctx.ns, data)
+    root = Base.decode16!(hex, case: :lower)
+    token = ctx.sign.(ctx.ns, %{"action" => "cas:download", "resource" => "*"})
+    url = "/v1/ns/#{ctx.ns}/blob/#{hex}/pairs"
+
+    post = fn ids ->
+      body = for i <- ids, into: <<"KNP1", length(ids)::16>>, do: <<i::32>>
+
+      call(
+        :post,
+        url,
+        [{"authorization", "Bearer " <> token}, {"content-type", "application/octet-stream"}],
+        body
+      )
+    end
+
+    assert call(:get, "/v1/features/pairs", []).resp_body == "KNP1"
+    all = Store.outboard_stream(root, 0, 8191) |> Enum.join()
+    r = post.([0, 5, 127])
+    assert r.status == 200
+    assert get_resp_header(r, "cache-control") == ["private, no-store"]
+    assert <<"KNP1", ^root::binary-size(32), 3::16, bytes::binary>> = r.resp_body
+    assert bytes == Enum.map_join([0, 5, 127], &binary_part(all, &1 * 64, 64))
+    assert post.([]).status == 400
+    assert post.([1, 1]).status == 400
+    assert post.([1, 0]).status == 400
+    assert post.([128]).status == 416
+    assert post.(Enum.to_list(0..4096)).status == 413
+    Application.put_env(:kitsunebi, :trusted_issuers, [])
+    assert post.([0]).status in [401, 403]
+    assert Registry.count(Kitsunebi.HTTP.Ranges) == 0
+  end
 end

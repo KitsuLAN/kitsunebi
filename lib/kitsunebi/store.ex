@@ -575,6 +575,10 @@ defmodule Kitsunebi.Store do
 
   @doc "Байты дерева содержимого `hash` с `first` по `last` включительно — потоком кусков."
   def outboard_stream(hash, first, last) do
+    span(outboard_rows(hash), first, last)
+  end
+
+  defp outboard_rows(hash) do
     Index.query(
       """
       SELECT c.hash, c.shard, c.offset, c.size FROM outboard_chunks m
@@ -588,7 +592,49 @@ defmodule Kitsunebi.Store do
       {[chunk, shard, offset, size, start], start + size}
     end)
     |> elem(0)
-    |> span(first, last)
+  end
+
+  # Sorted byte offsets. A pair may straddle a chunk. Read each touched chunk once,
+  # verify it through span/3 and copy only the selected bytes out of its binary.
+  def outboard_pairs(hash, offsets, deadline) do
+    {_, selected} =
+      Enum.reduce_while(outboard_rows(hash), {offsets, []}, fn
+        _, {[], _} = acc ->
+          {:halt, acc}
+
+        [_, _, _, size, start] = row, {[first | _] = todo, acc} ->
+          stop = start + size
+
+          cond do
+            System.monotonic_time(:millisecond) >= deadline ->
+              {:halt, {todo, acc}}
+
+            first >= stop ->
+              {:cont, {todo, acc}}
+
+            true ->
+              {here, rest} = Enum.split_while(todo, &(&1 < stop))
+
+              next = List.last(here)
+              rest = if next + 64 > stop, do: [next | rest], else: rest
+              {:cont, {rest, [{row, here} | acc]}}
+          end
+      end)
+
+    # Keep adjacent requests together in Shards.runs/1 instead of opening
+    # a shard separately for every chunk of a widely spread selection.
+    {rows, selections} = Enum.unzip(Enum.reverse(selected))
+
+    rows
+    |> span(0, List.last(offsets) + 63)
+    |> Stream.zip(Enum.zip(rows, selections))
+    |> Stream.take_while(fn _ -> System.monotonic_time(:millisecond) < deadline end)
+    |> Enum.map(fn {data, {[_, _, _, size, start], here}} ->
+      for at <- here do
+        a = max(start, at)
+        :binary.copy(binary_part(data, a - start, min(at + 64, start + size) - a))
+      end
+    end)
   end
 
   @doc """
