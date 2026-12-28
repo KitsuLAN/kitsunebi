@@ -199,9 +199,24 @@ defmodule Kitsunebi.Updates do
     path = Path.join(dir, "knd1")
     n = File.stat!(path).size
 
-    if n < len and n * 100 <= len * (100 - option(:min_saving, 15)),
-      do: save(ns, a, b, [{kind, path, n}]),
-      else: :not_useful
+    if n < len and n * 100 <= len * (100 - option(:min_saving, 15)) do
+      entries = [{kind, path, n}]
+      index = Path.join(dir, "kbi1")
+
+      if mode == :bootstrap and File.regular?(index) do
+        size = File.stat!(index).size
+        true = size == 92 + 8 * div(len + 1_048_575, 1_048_576)
+
+        case save(ns, a, b, [{"bootstrap-index", index, size} | entries]) do
+          {:error, :budget} -> save(ns, a, b, entries)
+          other -> other
+        end
+      else
+        save(ns, a, b, entries)
+      end
+    else
+      :not_useful
+    end
   end
 
   defp generate({ns, a, b, mode}, dir) do
@@ -349,8 +364,13 @@ defmodule Kitsunebi.Updates do
     cap = option(:cache_bytes, 1024 * 1024 * 1024)
     [[used]] = Index.query("SELECT coalesce(sum(size),0) FROM update_artifacts")
 
+    # A legacy worker or a tight budget may replace only the patch.
+    # Retire its old index in the same transaction, even if the digest changed.
+    remove_index = match?([{"bootstrap", _, _}], entries)
+    replacements = if remove_index, do: [{"bootstrap-index", nil, 0} | entries], else: entries
+
     credit =
-      Enum.sum_by(entries, fn {kind, _, _} ->
+      Enum.sum_by(replacements, fn {kind, _, _} ->
         case Index.query(
                "SELECT size FROM update_artifacts WHERE ns=?1 AND a=?2 AND b=?3 AND kind=?4",
                [ns, blob(a), blob(b), kind]
@@ -388,6 +408,16 @@ defmodule Kitsunebi.Updates do
         expires = now() + option(:ttl, 7 * 86400)
 
         Index.transaction(fn q ->
+          if remove_index do
+            args = [ns, blob(a), blob(b)]
+            where = "ns=?1 AND a=?2 AND b=?3 AND kind='bootstrap-index'"
+
+            for [prev] <- q.("SELECT hash FROM update_artifacts WHERE " <> where, args),
+                do: Store.unref_in(q, internal, prev)
+
+            q.("DELETE FROM update_artifacts WHERE " <> where, args)
+          end
+
           for {kind, hash, size} <- artifacts do
             {:ok, %{on_node: true}} = Store.stat(internal, hash, q)
             args = [ns, blob(a), blob(b), kind]
@@ -452,7 +482,17 @@ defmodule Kitsunebi.Updates do
       end
 
     {extra, params} =
-      if is_nil(kind), do: {"u.kind IN ('knm1','knd1')", []}, else: {"u.kind=?", [kind]}
+      case kind do
+        nil ->
+          {"u.kind IN ('knm1','knd1')", []}
+
+        "bootstrap-index" ->
+          {"u.kind IN ('bootstrap','bootstrap-index') AND EXISTS (SELECT 1 FROM update_artifacts i WHERE i.ns=u.ns AND i.a=u.a AND i.b=u.b AND i.expires>?3 AND i.kind='bootstrap-index')",
+           []}
+
+        _ ->
+          {"u.kind=?", [kind]}
+      end
 
     rows =
       Index.query(
@@ -477,7 +517,7 @@ defmodule Kitsunebi.Updates do
               into: %{},
               do: {kind, %{blake3: hex(hash), size: size}}
 
-        if map_size(artifacts) > 0 do
+        if map_size(artifacts) > 0 and (kind != "bootstrap-index" or map_size(artifacts) == 2) do
           {:ok, ns,
            %{
              format: "kitsunebi-update/1",

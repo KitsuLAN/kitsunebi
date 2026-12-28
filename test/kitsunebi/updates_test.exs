@@ -193,12 +193,31 @@ defmodule Kitsunebi.UpdatesTest do
       path = base <> hex(a) <> "/range-16384-731"
       boot = base <> hex(b) <> "/bootstrap"
       assert get(path).status == 200
+      index = boot <> "-index"
+      reply = get(index)
+      assert reply.status == 200
+      artifact = Jason.decode!(reply.resp_body)["artifacts"]["bootstrap-index"]
+      assert artifact["size"] == 100
+      url = index <> "/" <> artifact["blake3"] <> "/verified"
+      assert get(url).status == 200
       assert get(boot).status == 200
       Store.unref(c.ns, a)
       assert get(path).status == 404
       assert get(boot).status == 200
+      [[used]] = Index.query("SELECT sum(size) FROM update_artifacts")
+      enable(cache_bytes: used - 1)
+      :ok = Updates.bootstrap(c.ns, b)
+      assert :ok == wait(600)
+      assert get(boot).status == 200
+      assert get(index).status == 404
+      enable()
+      :ok = Updates.bootstrap(c.ns, b)
+      assert :ok == wait(600)
+      assert get(index).status == 200
       Store.unref(c.ns, b)
       assert get(boot).status == 404
+      assert get(index).status == 404
+      assert get(url).status == 404
       :ok = Updates.bootstrap(c.ns, c.a)
       assert :not_useful == wait(600)
     end

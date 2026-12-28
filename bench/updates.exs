@@ -54,7 +54,16 @@ end
 compressed = :binary.copy("kn-boot-", 262_144)
 boot = save.(compressed)
 
+blocks =
+  for i <- 0..5,
+      into: <<>>,
+      do: binary_part(a, i * 262_144, 262_144) <> :binary.copy(<<i>>, 786_432)
+
+large = blocks <> :binary.copy("z", 731)
+indexed = save.(large)
+
 for {kind, from, to, enqueue} <- [
+      {"bootstrap", indexed, indexed, fn -> Updates.bootstrap(ns, indexed) end},
       {"bootstrap", boot, boot, fn -> Updates.bootstrap(ns, boot) end},
       {"range-16384-524288", old, new, fn -> Updates.range(ns, old, new, 16384, 524_288) end}
     ] do
@@ -84,10 +93,24 @@ end
 {_, 0} =
   System.cmd(
     Path.join(dir, "client"),
-    ["http://127.0.0.1:#{port}", hex.(old), hex.(new), to_string(byte_size(b)), dir, hex.(boot)],
+    [
+      "http://127.0.0.1:#{port}",
+      hex.(old),
+      hex.(new),
+      to_string(byte_size(b)),
+      dir,
+      hex.(boot),
+      hex.(indexed),
+      to_string(byte_size(large))
+    ],
     into: IO.stream()
   )
 
+^large = File.read!(Path.join(dir, "completed"))
+^large = File.read!(Path.join(dir, "planned"))
+^large = File.read!(Path.join(dir, "whole"))
+^b = File.read!(Path.join(dir, "upgraded"))
+^b = File.read!(Path.join(dir, "mapped"))
 ^compressed = File.read!(Path.join(dir, "installed"))
 ^b = File.read!(Path.join(dir, "out"))
 IO.puts("verified update OK")
