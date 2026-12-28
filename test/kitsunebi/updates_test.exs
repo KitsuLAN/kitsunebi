@@ -19,7 +19,7 @@ defmodule Kitsunebi.UpdatesTest do
     hash
   end
 
-  setup do
+  setup %{test: test} do
     old = Application.get_env(:kitsunebi, :updates, [])
     issuers = Application.get_env(:kitsunebi, :trusted_issuers, [])
 
@@ -33,7 +33,8 @@ defmodule Kitsunebi.UpdatesTest do
     Application.put_env(:kitsunebi, :trusted_issuers, [issuer])
     name = "update:#{System.unique_integer([:positive])}"
     ns = Index.ns_key(issuer, name)
-    a = for i <- 1..32768, into: <<>>, do: :crypto.hash(:sha256, <<i::32>>)
+    seed = Atom.to_string(test)
+    a = for i <- 1..32768, into: <<>>, do: :crypto.hash(:sha256, [seed, <<i::32>>])
     <<first, rest::binary>> = a
     b = rest <> <<first>>
     %{ns: ns, name: name, issuer: issuer, key: key, a: save(ns, a), b: save(ns, b)}
@@ -43,6 +44,40 @@ defmodule Kitsunebi.UpdatesTest do
     Application.put_env(:kitsunebi, :updates, [])
     assert get("/v1/features/updates").status == 404
     assert {:error, :disabled} = Updates.enqueue(c.ns, c.a, c.b)
+  end
+
+  defp manifest(ns, files, children) do
+    save(
+      ns,
+      Jason.encode!(%{
+        format: "kitsunebi-release/1",
+        name: "demo",
+        version: "1",
+        files:
+          Enum.map(files, fn {path, hash} ->
+            %{path: path, size: 1_048_576, blake3: Base.encode16(hash, case: :lower)}
+          end),
+        includes: Enum.map(children, &Base.encode16(&1, case: :lower))
+      })
+    )
+  end
+
+  test "pinned graphs deduplicate shared and renamed files and reject ambiguous paths", c do
+    leaf = manifest(c.ns, [{"original", c.a}], [])
+    old = manifest(c.ns, [], [leaf])
+    changed = manifest(c.ns, [{"original", c.b}, {"second", c.b}, {"moved", c.a}], [])
+    new = manifest(c.ns, [], [manifest(c.ns, [], [changed]), changed])
+
+    assert {:ok,
+            %{paths: 3, unique: 2, full_bytes: 2_097_152, data_bytes: 1_048_576, entries: entries}} =
+             Kitsunebi.UpdatePlan.compare(c.ns, old, new)
+
+    assert %{source: {previous, _}} = Enum.find(entries, &(&1.route == :full))
+    assert previous == c.a
+    bad = manifest(c.ns, [], [leaf, changed])
+    assert {:error, :conflicting_path} = Kitsunebi.UpdatePlan.compare(c.ns, old, bad)
+    missing = manifest(c.ns, [], [:crypto.strong_rand_bytes(32)])
+    assert {:error, :missing_object} = Kitsunebi.UpdatePlan.compare(c.ns, old, missing)
   end
 
   if worker = System.get_env("KN_TEST_WORKER") do
@@ -94,6 +129,98 @@ defmodule Kitsunebi.UpdatesTest do
         )
 
       assert {:ok, ^seq} = Release.put(token)
+    end
+
+    test "nested releases and mirror replication with verified patch or full fallback", c do
+      enable(mirror: true)
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      old = manifest(c.ns, [], [manifest(c.ns, [{"file", c.a}], [])])
+      new = manifest(c.ns, [], [manifest(c.ns, [{"file", c.b}], [])])
+      Updates.published(c.ns, old, new)
+      assert :ok == wait(600)
+
+      assert {:ok, %{entries: [%{route: :delta}], data_bytes: bytes}} =
+               Kitsunebi.UpdatePlan.compare(c.ns, old, new)
+
+      assert bytes < 1_048_576
+      wrong = "not a patch"
+
+      assert :skip =
+               Updates.restore(
+                 c.ns,
+                 {c.a, 1_048_576},
+                 {c.b, 1_048_576},
+                 {Kitsunebi.Native.blake3_hash(wrong), wrong}
+               )
+
+      path = "/v1/public/" <> hex(c.b)
+
+      for mode <- [:valid, :corrupt, :legacy] do
+        name = c.name <> Atom.to_string(mode)
+        ns = Index.ns_key(c.issuer, name)
+        caller = self()
+
+        plug = fn conn, _ ->
+          send(caller, {mode, conn.request_path})
+          if String.ends_with?(conn.request_path, "/verified"), do: send(caller, {mode, :proof})
+
+          cond do
+            mode == :legacy and conn.request_path == "/v1/features/updates" ->
+              send_resp(conn, 404, "")
+
+            mode == :corrupt and String.ends_with?(conn.request_path, "/verified") ->
+              reply = get(conn.request_path)
+              <<head::binary-size(8), b, rest::binary>> = reply.resp_body
+              send_resp(conn, 200, head <> <<Bitwise.bxor(b, 1)>> <> rest)
+
+            true ->
+              Router.call(conn, Router.init([]))
+          end
+        end
+
+        {:ok, pid} =
+          Bandit.start_link(plug: plug, ip: {127, 0, 0, 1}, port: 0, startup_log: false)
+
+        {:ok, {_, port}} = ThousandIsland.listener_info(pid)
+
+        for {root, seq} <- [{old, 1}, {new, 2}] do
+          token =
+            Passport.sign(
+              %{
+                "iss" => c.issuer,
+                "namespace" => name,
+                "name" => "demo",
+                "seq" => seq,
+                "manifest" => hex(root),
+                "withdrawn" => false,
+                "iat" => System.system_time(:second)
+              },
+              c.key,
+              "kitsunebi-release"
+            )
+
+          {:ok, pointer} = Release.verify(token)
+
+          assert :ok =
+                   Kitsunebi.Mirror.replicate(pointer, token, ["http://127.0.0.1:#{port}"], nil)
+        end
+
+        assert_receive {^mode, "/v1/features/updates"}
+
+        if mode == :legacy,
+          do: refute_received({^mode, :proof}),
+          else: assert_received({^mode, :proof})
+
+        if mode == :valid do
+          refute_received {^mode, ^path}
+        else
+          assert_received {^mode, ^path}
+        end
+
+        assert {:ok, %{size: 1_048_576, on_node: true}} = Store.stat(ns, c.b)
+        assert :ok == wait(600)
+        Supervisor.stop(pid)
+      end
     end
 
     test "signed releases generate isolated artifacts, verify and expire", c do

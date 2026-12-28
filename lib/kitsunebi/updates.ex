@@ -6,7 +6,7 @@ defmodule Kitsunebi.Updates do
   per artifact. Source objects retain their normal independent lifetime.
   """
   use GenServer
-  alias Kitsunebi.{Index, Native, Store}
+  alias Kitsunebi.{Index, Store}
 
   def schema do
     [
@@ -153,22 +153,14 @@ defmodule Kitsunebi.Updates do
   def handle_info(_, s), do: {:noreply, s}
 
   defp generate({ns, a, b, :release}, _) do
-    old = files(ns, a)
+    with {:ok, plan} <- Kitsunebi.UpdatePlan.compare(ns, a, b) do
+      jobs =
+        for %{source: {prev, _}, target: {hash, size}, route: :full} <- plan.entries,
+            size > 84,
+            do: {ns, prev, hash, :delta}
 
-    jobs =
-      files(ns, b)
-      |> Enum.sort()
-      |> Enum.flat_map(fn {path, hash} ->
-        case old[path] do
-          nil -> []
-          ^hash -> []
-          prev -> [{ns, prev, hash, :delta}]
-        end
-      end)
-      |> Enum.uniq()
-      |> Enum.take(option(:queue, 64))
-
-    {:jobs, jobs}
+      {:jobs, Enum.take(jobs, option(:queue, 64))}
+    end
   end
 
   defp generate({ns, a, b, mode}, dir) do
@@ -198,17 +190,6 @@ defmodule Kitsunebi.Updates do
           do: {kind, path, stat.size}
 
     save(ns, a, b, entries)
-  end
-
-  defp files(ns, hash) do
-    {:ok, %{size: n, on_node: true}} = Store.stat(ns, hash)
-    true = n > 0 and n <= 8 * 1024 * 1024
-    raw = Store.stream(ns, hash, 0, n - 1) |> Enum.to_list() |> IO.iodata_to_binary()
-    {:ok, _, _} = Native.manifest_graph(hash, raw)
-
-    Map.new(Jason.decode!(raw)["files"], fn f ->
-      {f["path"], Base.decode16!(f["blake3"], case: :mixed)}
-    end)
   end
 
   defp index(dir, name, ns, hash, size) do
@@ -242,6 +223,39 @@ defmodule Kitsunebi.Updates do
     page(f, ns, hash, size, i, pos)
   end
 
+  @doc false
+  def restore(ns, {a, x}, {b, y}, {hash, patch}) do
+    size = byte_size(patch)
+    dir = Path.join(root(), "job-#{System.unique_integer([:positive])}")
+
+    with true <- x + y + size <= option(:work_bytes, 8 * 1024 * 1024 * 1024),
+         {:ok, %{size: ^x, on_node: true}} <- Store.stat(ns, a),
+         :ok <- File.mkdir(dir) do
+      try do
+        copy(dir, "a", ns, a, x)
+        File.write!(Path.join(dir, "knd1"), patch)
+
+        run(dir, ["apply", hex(a), to_string(x), hex(b), to_string(y), hex(hash), to_string(size)])
+
+        up =
+          File.stream!(Path.join(dir, "b"), 262_144, [])
+          |> Enum.reduce(Store.upload(ns, y), fn block, acc ->
+            {:ok, next} = Store.feed(acc, block)
+            next
+          end)
+
+        {:ok, %{size: ^y}} = Store.finish(up, expect: b)
+        :ok
+      after
+        File.rm_rf(dir)
+      end
+    else
+      _ -> :skip
+    end
+  rescue
+    _ -> :skip
+  end
+
   defp copy(dir, name, ns, hash, size) do
     File.open!(Path.join(dir, name), [:write, :binary, :raw], fn out ->
       for pos <- 0..(size - 1)//8_388_608 do
@@ -262,14 +276,19 @@ defmodule Kitsunebi.Updates do
         {:args, args}
       ])
 
-    wait(port)
+    deadline = System.monotonic_time(:millisecond) + option(:timeout_ms, 600_000)
+    wait(port, deadline)
   end
 
-  defp wait(port) do
+  defp wait(port, deadline) do
     receive do
-      {^port, {:data, _}} -> wait(port)
+      {^port, {:data, _}} -> wait(port, deadline)
       {^port, {:exit_status, 0}} -> :ok
       {^port, {:exit_status, _}} -> raise "update worker failed"
+    after
+      max(0, deadline - System.monotonic_time(:millisecond)) ->
+        Port.close(port)
+        raise "worker timeout"
     end
   end
 

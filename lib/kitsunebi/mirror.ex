@@ -150,6 +150,7 @@ defmodule Kitsunebi.Mirror do
   defp take(ns, pointer, token, sources) do
     with {:ok, objects} <-
            Kitsunebi.ManifestGraph.resolve(ns, pointer.manifest, &download(ns, &1, sources, &2)),
+         :ok <- restore_missing(ns, pointer, %{}, sources),
          hashes = Map.keys(objects),
          :ok <- Enum.reduce_while(hashes, :ok, &download_each(ns, &1, sources, &2)),
          {:ok, _} <- commit(ns, pointer, token, objects) do
@@ -174,6 +175,7 @@ defmodule Kitsunebi.Mirror do
       with {:ok, objects, manifests} <-
              Kitsunebi.ManifestGraph.plan(pointer.manifest, &manifest(sources, &1, &2)),
            {:ok, missing} <- missing(ns, objects, reclaim),
+           :ok <- restore_missing(ns, pointer, manifests, sources),
            :ok <- fetch_missing(ns, missing, manifests, sources),
            :ok <- Store.set_public(ns, pointer.issuer, pointer.namespace, true),
            {:ok, _} <- commit(ns, pointer, token, objects) do
@@ -301,6 +303,115 @@ defmodule Kitsunebi.Mirror do
           true ->
             {:ok, missing}
         end
+    end
+  end
+
+  # Optional optimisation only. The signed target graph and normal commit
+  # transaction remain authoritative even when a peer lies about its patch.
+  defp restore_missing(ns, pointer, manifests, sources) do
+    opts = Application.get_env(:kitsunebi, :updates, [])
+
+    if opts[:mirror] == true and Kitsunebi.Updates.enabled?() do
+      :global.trans(
+        {__MODULE__.Delta, self()},
+        fn ->
+          restore_candidates(ns, pointer, manifests, sources, opts)
+        end,
+        [node()],
+        0
+      )
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp restore_candidates(ns, pointer, manifests, sources, opts) do
+    with [source | _] <- sources,
+         [[old]] when is_binary(old) and old != pointer.manifest <-
+           Index.query("SELECT manifest FROM releases WHERE ns=?1 AND name=?2", [ns, pointer.name]),
+         {:ok, plan} <- Kitsunebi.UpdatePlan.compare(ns, old, pointer.manifest, manifests) do
+      candidates =
+        plan.entries
+        |> Stream.filter(fn
+          %{source: {a, x}, target: {b, y}} when y > 4096 ->
+            x + y < Keyword.get(opts, :work_bytes, 8 * 1024 * 1024 * 1024) and
+              not match?({:ok, %{on_node: true}}, Store.stat(ns, b)) and
+              match?(
+                {:ok, %{size: ^x, on_node: true, refs: refs}} when refs > 0,
+                Store.stat(ns, a)
+              )
+
+          _ ->
+            false
+        end)
+        |> Enum.take(64)
+
+      if candidates != [] and small_get(source <> "/v1/features/updates", 4) == {:ok, "KNU1"} do
+        deadline = System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout_ms, 600_000)
+
+        Enum.reduce_while(candidates, :ok, fn entry, _ ->
+          if System.monotonic_time(:millisecond) < deadline do
+            try_patch(ns, source, entry, opts)
+            {:cont, :ok}
+          else
+            {:halt, :ok}
+          end
+        end)
+      end
+    end
+  end
+
+  defp try_patch(ns, source, %{source: {a, x} = previous, target: {b, y} = target}, opts) do
+    from = Base.encode16(a, case: :lower)
+    to = Base.encode16(b, case: :lower)
+    base = source <> "/v1/public/" <> to <> "/updates/" <> from
+
+    with {:ok, raw} <- small_get(base, 4096),
+         {:ok,
+          %{
+            "format" => "kitsunebi-update/1",
+            "from" => %{"blake3" => ^from, "size" => ^x},
+            "to" => %{"blake3" => ^to, "size" => ^y},
+            "artifacts" => %{"knd1" => %{"blake3" => hex, "size" => n}}
+          }} <- Jason.decode(raw),
+         true <- is_integer(n) and n in 84..8_388_608 and is_binary(hex),
+         true <- x + y + n <= Keyword.get(opts, :work_bytes, 8 * 1024 * 1024 * 1024),
+         {:ok, <<_::256>> = digest} <- Base.decode16(hex, case: :lower),
+         limit = 8 + n + 64 * div(n - 1, 16_384),
+         true <- (limit + byte_size(raw)) * 100 <= y * (100 - Keyword.get(opts, :min_saving, 15)),
+         {:ok, wire} <- small_get(base <> "/knd1/" <> hex <> "/verified", limit),
+         {:ok, patch} <- Kitsunebi.Native.tree_decode(digest, n, 0, n, wire) do
+      Kitsunebi.Updates.restore(ns, previous, target, {digest, patch})
+    else
+      _ -> :skip
+    end
+  end
+
+  defp small_get(url, limit) do
+    task =
+      Task.Supervisor.async_nolink(Kitsunebi.Updates.Tasks, fn -> bounded_get(url, limit) end)
+
+    case Task.yield(task, 5000) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      _ -> {:error, :timeout}
+    end
+  end
+
+  defp bounded_get(url, limit) do
+    with {:ok, {_, parts}} <-
+           stream(
+             url,
+             {limit, []},
+             fn data, {left, parts} ->
+               if byte_size(data) <= left,
+                 do: {:ok, {left - byte_size(data), [data | parts]}},
+                 else: {:error, :too_large}
+             end,
+             5000
+           ) do
+      {:ok, IO.iodata_to_binary(Enum.reverse(parts))}
     end
   end
 
