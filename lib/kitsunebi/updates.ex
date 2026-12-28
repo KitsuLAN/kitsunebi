@@ -43,6 +43,9 @@ defmodule Kitsunebi.Updates do
     GenServer.call(__MODULE__, {:add, {ns, a, b, mode}})
   end
 
+  def rolling(ns, <<_::256>> = b),
+    do: GenServer.call(__MODULE__, {:add, {ns, b, b, :rolling}})
+
   def bootstrap(ns, <<_::256>> = b),
     do: GenServer.call(__MODULE__, {:add, {ns, b, b, :bootstrap}})
 
@@ -97,7 +100,7 @@ defmodule Kitsunebi.Updates do
 
   defp add(s, {_, a, b, _} = job) do
     cond do
-      a == b and elem(job, 3) != :bootstrap -> {:unchanged, s}
+      a == b and elem(job, 3) not in [:bootstrap, :rolling] -> {:unchanged, s}
       not enabled?() -> {{:error, :disabled}, s}
       job in s.queue or match?(%{job: ^job}, s.active) -> {:duplicate, s}
       length(s.queue) >= option(:queue, 64) -> {{:error, :busy}, s}
@@ -170,6 +173,23 @@ defmodule Kitsunebi.Updates do
             do: {ns, prev, hash, :delta}
 
       {:jobs, Enum.take(jobs, option(:queue, 64))}
+    end
+  end
+
+  defp generate({ns, b, b, :rolling}, dir) do
+    {:ok, %{size: n, on_node: true}} = Store.stat(ns, b)
+    groups = div(n + 16383, 16384)
+    bytes = 44 + 16 * groups
+
+    if groups in 1..1_048_576 and n + bytes <= option(:work_bytes, 8 * 1024 * 1024 * 1024) do
+      File.mkdir!(dir)
+      copy(dir, "b", ns, b, n)
+      run(dir, ["rolling", hex(b), to_string(n), hex(b), to_string(n)])
+      path = Path.join(dir, "krs1")
+      ^bytes = File.stat!(path).size
+      save(ns, b, b, [{"rolling", path, bytes}])
+    else
+      {:error, :budget}
     end
   end
 

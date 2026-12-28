@@ -176,6 +176,25 @@ defmodule Kitsunebi.UpdatesTest do
       assert generic > 118
     end
 
+    test "rolling signatures cover short tails independently of the A/B catalog", c do
+      enable()
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      b = save(c.ns, :binary.copy("r", 16_384 + 731))
+      :ok = Updates.rolling(c.ns, b)
+      assert :ok == wait(600)
+      url = "/v1/public/#{hex(b)}/updates/#{hex(b)}/rolling"
+      assert :not_found = Updates.lookup(c.ns, b, b)
+      reply = get(url)
+      assert reply.status == 200
+      artifact = Jason.decode!(reply.resp_body)["artifacts"]["rolling"]
+      assert artifact["size"] == 76
+      path = url <> "/" <> artifact["blake3"] <> "/verified"
+      assert get(path).status == 200
+      assert get(url <> "/" <> hex(c.a) <> "/verified").status == 404
+      Store.unref(c.ns, b)
+      assert get(path).status == 404
+    end
+
     test "bootstrap and short tail are scoped, independent of the legacy catalog", c do
       enable()
       :ok = Store.set_public(c.ns, c.issuer, c.name, true)
@@ -375,6 +394,21 @@ defmodule Kitsunebi.UpdatesTest do
       enable()
       :ok = Updates.range(c.ns, c.a, c.b, 0, 1_048_576)
       assert :ok == wait(600)
+      :ok = Updates.rolling(c.ns, c.b)
+      assert :ok == wait(600)
+      rolling = "/v1/ns/#{c.name}/blob/#{hex(c.b)}/updates/#{hex(c.b)}/rolling"
+      assert get(rolling).status == 401
+      assert get(rolling, token.("blake3:" <> hex(c.a), now + 300)).status == 403
+      doc = get(rolling, token.("blake3:" <> hex(c.b), now + 300))
+      assert doc.status == 200
+      digest = Jason.decode!(doc.resp_body)["artifacts"]["rolling"]["blake3"]
+      proof = rolling <> "/" <> digest <> "/verified"
+      assert get(proof, token.("*", now - 100)).status == 401
+
+      assert get_resp_header(get(proof, token.("*", now + 300)), "cache-control") == [
+               "private, no-store"
+             ]
+
       range_url = url <> "/range-0-1048576"
       assert get(range_url, token.("blake3:" <> hex(c.b), now + 300)).status == 403
       assert get(range_url, token.("*", now + 300)).status == 200

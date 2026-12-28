@@ -61,8 +61,17 @@ blocks =
 
 large = blocks <> :binary.copy("z", 731)
 indexed = save.(large)
+shift_target = a <> :binary.copy("t", 731)
+shifted = save.(shift_target)
+<<left::binary-size(1_048_576), right::binary>> = shift_target
+
+File.write!(
+  Path.join(dir, "source"),
+  :binary.copy("p", 37) <> left <> :binary.copy("x", 123) <> right
+)
 
 for {kind, from, to, enqueue} <- [
+      {"rolling", shifted, shifted, fn -> Updates.rolling(ns, shifted) end},
       {"bootstrap", indexed, indexed, fn -> Updates.bootstrap(ns, indexed) end},
       {"bootstrap", boot, boot, fn -> Updates.bootstrap(ns, boot) end},
       {"range-16384-524288", old, new, fn -> Updates.range(ns, old, new, 16384, 524_288) end}
@@ -101,11 +110,14 @@ end
       dir,
       hex.(boot),
       hex.(indexed),
-      to_string(byte_size(large))
+      to_string(byte_size(large)),
+      hex.(shifted)
     ],
     into: IO.stream()
   )
 
+^shift_target = File.read!(Path.join(dir, "shifted"))
+^shift_target = File.read!(Path.join(dir, "clean"))
 ^large = File.read!(Path.join(dir, "completed"))
 ^large = File.read!(Path.join(dir, "planned"))
 ^large = File.read!(Path.join(dir, "whole"))
