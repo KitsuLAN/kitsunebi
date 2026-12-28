@@ -163,6 +163,28 @@ defmodule Kitsunebi.HTTP.Router do
     tracked_torrent(conn, ns, hex)
   end
 
+  get "/v1/features/updates" do
+    if Kitsunebi.Updates.enabled?(),
+      do: conn |> secure_headers() |> send_resp(200, "KNU1"),
+      else: send_resp(conn, 404, "")
+  end
+
+  get "/v1/public/:target/updates/:old" do
+    updates(conn, :public, old, target, nil)
+  end
+
+  get "/v1/public/:target/updates/:old/:kind/:digest/verified" do
+    updates(conn, :public, old, target, {kind, digest})
+  end
+
+  get "/v1/ns/:ns/blob/:target/updates/:old" do
+    updates(conn, ns, old, target, nil)
+  end
+
+  get "/v1/ns/:ns/blob/:target/updates/:old/:kind/:digest/verified" do
+    updates(conn, ns, old, target, {kind, digest})
+  end
+
   get "/v1/features/pairs" do
     conn |> secure_headers() |> send_resp(200, "KNP1")
   end
@@ -959,6 +981,52 @@ defmodule Kitsunebi.HTTP.Router do
   end
 
   # --- Проверяемая отдача (Р301) ---
+
+  defp update_scope(conn, :public, _a, b),
+    do: {:ok, :public, Traffic.attach(conn, Traffic.public(b))}
+
+  defp update_scope(conn, ns, a, b) do
+    with {:ok, claims} <- authorize(conn, "cas:download", ns, b),
+         {:ok, other} <- authorize(conn, "cas:download", ns, a),
+         true <- claims["iss"] == other["iss"] do
+      {:ok, Quota.bind(claims["iss"], ns), private_cache(conn, claims)}
+    else
+      false -> {:error, :forbidden}
+      error -> error
+    end
+  end
+
+  defp updates(conn, scope, old, target, part) do
+    conn = conn |> secure_headers() |> put_resp_header("cache-control", "private, no-store")
+
+    with true <- Kitsunebi.Updates.enabled?(),
+         {:ok, a} <- parse_hash(old),
+         {:ok, b} <- parse_hash(target),
+         {:ok, key, conn} <- update_scope(conn, scope, a, b),
+         {:ok, ns, doc} <- Kitsunebi.Updates.lookup(key, a, b) do
+      case part do
+        nil ->
+          json(conn, 200, doc)
+
+        {kind, digest} ->
+          case doc.artifacts[kind] do
+            %{blake3: ^digest} ->
+              tree_object(
+                assign(conn, :sensitive, true),
+                Kitsunebi.Updates.storage(ns),
+                Base.decode16!(digest, case: :lower),
+                :verified
+              )
+
+            _ ->
+              error(conn, 404, "not_found")
+          end
+      end
+    else
+      {:error, reason} -> deny(conn, reason)
+      _ -> error(conn, 404, "not_found")
+    end
+  end
 
   defp tree(conn, ns, hex, kind) do
     with {:ok, hash} <- parse_hash(hex),

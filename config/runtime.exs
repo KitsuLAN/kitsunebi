@@ -120,3 +120,22 @@ if epoch = set.("KITSUNEBI_RETENTION_EPOCH") do
   unless count in 1..50_000 and percent in 1..100, do: raise("invalid retention limits")
   config :kitsunebi, :retention_apply, {epoch, count, percent}
 end
+
+if worker = System.get_env("KITSUNEBI_UPDATE_WORKER") do
+  settings = [
+    worker: worker,
+    cache_bytes: String.to_integer(System.get_env("KITSUNEBI_UPDATE_CACHE_BYTES", "1073741824")),
+    work_bytes: String.to_integer(System.get_env("KITSUNEBI_UPDATE_WORK_BYTES", "8589934592")),
+    timeout_ms: String.to_integer(System.get_env("KITSUNEBI_UPDATE_TIMEOUT_MS", "600000")),
+    ttl: String.to_integer(System.get_env("KITSUNEBI_UPDATE_TTL", "604800")),
+    min_saving: String.to_integer(System.get_env("KITSUNEBI_UPDATE_SAVING", "15")),
+    queue: String.to_integer(System.get_env("KITSUNEBI_UPDATE_QUEUE", "64"))
+  ]
+
+  unless settings[:cache_bytes] >= 0 and settings[:work_bytes] >= 96 * 1024 * 1024 and
+           settings[:timeout_ms] in 1..86_400_000 and settings[:ttl] in 1..31_536_000 and
+           settings[:min_saving] in 0..100 and settings[:queue] in 1..4096,
+         do: raise("invalid update worker limits")
+
+  config :kitsunebi, :updates, settings
+end

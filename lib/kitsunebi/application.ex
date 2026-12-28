@@ -19,6 +19,8 @@ defmodule Kitsunebi.Application do
         Kitsunebi.Shards.Cache,
         Kitsunebi.Shards,
         {Kitsunebi.ReadPool, Path.join(data_dir, "index.sqlite3")},
+        {Task.Supervisor, name: Kitsunebi.Updates.Tasks},
+        Kitsunebi.Updates,
         Kitsunebi.Collector,
         # Доверенные прокси (край KitsuLAN, Ш7б): их имена перерешиваются.
         Kitsunebi.HTTP.ClientAddress.Proxies,

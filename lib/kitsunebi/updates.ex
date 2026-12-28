@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+defmodule Kitsunebi.Updates do
+  @moduledoc """
+  Bounded, optional queue. Only local operators and accepted releases enqueue work.
+  Reads never trigger generation. The durable catalogue owns one Store reference
+  per artifact. Source objects retain their normal independent lifetime.
+  """
+  use GenServer
+  alias Kitsunebi.{Index, Native, Store}
+
+  def schema do
+    [
+      "CREATE TABLE IF NOT EXISTS update_artifacts (
+       ns INTEGER NOT NULL, a BLOB NOT NULL, b BLOB NOT NULL, kind TEXT NOT NULL,
+       hash BLOB NOT NULL, size INTEGER NOT NULL, expires INTEGER NOT NULL,
+       PRIMARY KEY(ns,a,b,kind)) WITHOUT ROWID",
+      "CREATE INDEX IF NOT EXISTS updates_by_target ON update_artifacts(b,a)"
+    ]
+  end
+
+  def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+
+  defp option(key, default),
+    do: Application.get_env(:kitsunebi, :updates, []) |> Keyword.get(key, default)
+
+  def enabled? do
+    case option(:worker, nil) do
+      path when is_binary(path) -> System.find_executable(Path.expand(path)) != nil
+      _ -> false
+    end
+  end
+
+  defp root, do: Path.join(Application.fetch_env!(:kitsunebi, :data_dir), "update-work")
+  defp now, do: System.system_time(:second)
+  defp blob(hash), do: {:blob, hash}
+  defp hex(hash), do: Base.encode16(hash, case: :lower)
+  # This issuer cannot be a passport issuer. No ordinary public or namespace
+  # endpoint can use the internal reference as an access grant.
+  def storage(ns), do: Index.ns_key("internal:updates", Integer.to_string(ns))
+
+  def enqueue(ns, <<_::256>> = a, <<_::256>> = b, mode \\ :delta)
+      when is_integer(ns) and mode in [:map, :delta] do
+    GenServer.call(__MODULE__, {:add, {ns, a, b, mode}})
+  end
+
+  def cancel(ns, a, b), do: GenServer.call(__MODULE__, {:cancel, {ns, a, b}})
+  def status, do: GenServer.call(__MODULE__, :status)
+
+  def published(ns, old, new) do
+    if enabled?() and is_binary(old) and is_binary(new) and old != new do
+      GenServer.cast(__MODULE__, {:release, ns, old, new})
+    end
+
+    :ok
+  end
+
+  @impl true
+  def init(_) do
+    File.mkdir_p!(root())
+    File.chmod!(root(), 0o700)
+    for path <- Path.wildcard(Path.join(root(), "job-*")), do: File.rm_rf!(path)
+    Process.send_after(self(), :expire, 60_000)
+    {:ok, %{queue: [], active: nil, last: nil}}
+  end
+
+  @impl true
+  def handle_call(:status, _, s),
+    do: {:reply, %{running: s.active != nil, queued: length(s.queue), last: s.last}, s}
+
+  def handle_call({:add, job}, _, s) do
+    {result, s} = add(s, job)
+    {:reply, result, s}
+  end
+
+  def handle_call({:cancel, key}, _, s) do
+    matches = fn {ns, a, b, _} -> {ns, a, b} == key end
+    s = %{s | queue: Enum.reject(s.queue, matches)}
+    s = if s.active && matches.(s.active.job), do: stop(s, :cancelled), else: s
+    {:reply, :ok, s}
+  end
+
+  @impl true
+  def handle_cast({:release, ns, old, new}, s) do
+    {_, s} = add(s, {ns, old, new, :release})
+    {:noreply, s}
+  end
+
+  defp add(s, {_, a, b, _} = job) do
+    cond do
+      a == b -> {:unchanged, s}
+      not enabled?() -> {{:error, :disabled}, s}
+      job in s.queue or match?(%{job: ^job}, s.active) -> {:duplicate, s}
+      length(s.queue) >= option(:queue, 64) -> {{:error, :busy}, s}
+      true -> {:ok, start(%{s | queue: s.queue ++ [job]})}
+    end
+  end
+
+  defp start(%{active: nil, queue: [job | tail]} = s) do
+    dir = Path.join(root(), "job-#{System.unique_integer([:positive])}")
+
+    task =
+      Task.Supervisor.async_nolink(Kitsunebi.Updates.Tasks, fn ->
+        try do
+          generate(job, dir)
+        rescue
+          _ -> {:error, :generation}
+        end
+      end)
+
+    timer = Process.send_after(self(), {:timeout, task.ref}, option(:timeout_ms, 600_000))
+    %{s | queue: tail, active: %{task: task, timer: timer, job: job, dir: dir}}
+  end
+
+  defp start(s), do: s
+
+  defp finish(s, result) do
+    Process.cancel_timer(s.active.timer)
+    File.rm_rf(s.active.dir)
+    start(%{s | active: nil, last: result})
+  end
+
+  defp stop(s, reason) do
+    Task.shutdown(s.active.task, :brutal_kill)
+    finish(s, {:error, reason})
+  end
+
+  @impl true
+  def handle_info(:expire, s) do
+    prune()
+    Process.send_after(self(), :expire, 60_000)
+    {:noreply, s}
+  end
+
+  def handle_info({:timeout, ref}, %{active: %{task: %{ref: ref}}} = s),
+    do: {:noreply, stop(s, :timeout)}
+
+  def handle_info({ref, result}, %{active: %{task: %{ref: ref}}} = s) do
+    Process.demonitor(ref, [:flush])
+
+    case result do
+      {:jobs, jobs} ->
+        next = Enum.reduce(jobs, finish(s, :ok), fn job, acc -> elem(add(acc, job), 1) end)
+        {:noreply, next}
+
+      _ ->
+        {:noreply, finish(s, result)}
+    end
+  end
+
+  def handle_info({:DOWN, ref, _, _, _}, %{active: %{task: %{ref: ref}}} = s),
+    do: {:noreply, finish(s, {:error, :worker})}
+
+  def handle_info(_, s), do: {:noreply, s}
+
+  defp generate({ns, a, b, :release}, _) do
+    old = files(ns, a)
+
+    jobs =
+      files(ns, b)
+      |> Enum.sort()
+      |> Enum.flat_map(fn {path, hash} ->
+        case old[path] do
+          nil -> []
+          ^hash -> []
+          prev -> [{ns, prev, hash, :delta}]
+        end
+      end)
+      |> Enum.uniq()
+      |> Enum.take(option(:queue, 64))
+
+    {:jobs, jobs}
+  end
+
+  defp generate({ns, a, b, mode}, dir) do
+    {:ok, %{size: x, on_node: true}} = Store.stat(ns, a)
+    {:ok, %{size: y, on_node: true}} = Store.stat(ns, b)
+    # Reserve room for A, B, worst-case patch, and two bounded indexes.
+    limit = option(:work_bytes, 8 * 1024 * 1024 * 1024)
+    mode = if x + 2 * y + 96 * 1024 * 1024 <= limit, do: mode, else: :map
+    if limit < 96 * 1024 * 1024, do: raise("work budget")
+    File.mkdir!(dir)
+    index(dir, "a", ns, a, x)
+    index(dir, "b", ns, b, y)
+
+    if mode == :delta do
+      copy(dir, "a", ns, a, x)
+      copy(dir, "b", ns, b, y)
+    end
+
+    run(dir, [Atom.to_string(mode), hex(a), to_string(x), hex(b), to_string(y)])
+
+    entries =
+      for kind <- ["knm1", "knd1"],
+          path = Path.join(dir, kind),
+          {:ok, stat} <- [File.stat(path)],
+          stat.size < y,
+          kind == "knm1" or stat.size * 100 <= y * (100 - option(:min_saving, 15)),
+          do: {kind, path, stat.size}
+
+    save(ns, a, b, entries)
+  end
+
+  defp files(ns, hash) do
+    {:ok, %{size: n, on_node: true}} = Store.stat(ns, hash)
+    true = n > 0 and n <= 8 * 1024 * 1024
+    raw = Store.stream(ns, hash, 0, n - 1) |> Enum.to_list() |> IO.iodata_to_binary()
+    {:ok, _, _} = Native.manifest_graph(hash, raw)
+
+    Map.new(Jason.decode!(raw)["files"], fn f ->
+      {f["path"], Base.decode16!(f["blake3"], case: :mixed)}
+    end)
+  end
+
+  defp index(dir, name, ns, hash, size) do
+    File.open!(Path.join(dir, name <> ".idx"), [:write, :binary, :raw], fn f ->
+      page(f, ns, hash, size, 0, 0)
+    end)
+  end
+
+  defp page(_, _, _, size, _, size), do: :ok
+
+  defp page(f, ns, hash, size, idx, start) do
+    rows =
+      Index.query(
+        """
+        SELECT m.idx,m.start,c.hash,c.size FROM object_chunks m JOIN chunks c ON c.hash=m.chunk
+        WHERE m.ns=?1 AND m.object=?2 AND m.idx>=?3 ORDER BY m.idx LIMIT 1024
+        """,
+        [ns, blob(hash), idx]
+      )
+
+    true = rows != [] and idx + length(rows) <= 1_048_576
+
+    {data, last} =
+      Enum.map_reduce(rows, {idx, start}, fn [i, pos, key, n], {i, pos} ->
+        true = n > 0 and pos + n <= size
+        {<<key::binary-size(32), n::little-64>>, {i + 1, pos + n}}
+      end)
+
+    :ok = :file.write(f, data)
+    {i, pos} = last
+    page(f, ns, hash, size, i, pos)
+  end
+
+  defp copy(dir, name, ns, hash, size) do
+    File.open!(Path.join(dir, name), [:write, :binary, :raw], fn out ->
+      for pos <- 0..(size - 1)//8_388_608 do
+        Store.stream(ns, hash, pos, min(size, pos + 8_388_608) - 1)
+        |> Enum.each(fn bytes -> :ok = :file.write(out, bytes) end)
+      end
+    end)
+  end
+
+  defp run(dir, args) do
+    port =
+      Port.open({:spawn_executable, Path.expand(option(:worker, nil))}, [
+        :binary,
+        :exit_status,
+        :use_stdio,
+        :stderr_to_stdout,
+        {:cd, dir},
+        {:args, args}
+      ])
+
+    wait(port)
+  end
+
+  defp wait(port) do
+    receive do
+      {^port, {:data, _}} -> wait(port)
+      {^port, {:exit_status, 0}} -> :ok
+      {^port, {:exit_status, _}} -> raise "update worker failed"
+    end
+  end
+
+  defp save(ns, a, b, entries) do
+    prune()
+    cap = option(:cache_bytes, 1024 * 1024 * 1024)
+    [[used]] = Index.query("SELECT coalesce(sum(size),0) FROM update_artifacts")
+
+    replacing =
+      Index.query("SELECT kind,size FROM update_artifacts WHERE ns=?1 AND a=?2 AND b=?3", [
+        ns,
+        blob(a),
+        blob(b)
+      ])
+      |> Map.new(fn [kind, size] -> {kind, size} end)
+
+    credit = Enum.sum(for {kind, _, _} <- entries, do: Map.get(replacing, kind, 0))
+    bytes = Enum.sum(for {_, _, size} <- entries, do: size)
+
+    cond do
+      entries == [] ->
+        :not_useful
+
+      bytes + used - credit > cap ->
+        {:error, :budget}
+
+      true ->
+        internal = storage(ns)
+
+        artifacts =
+          for {kind, path, size} <- entries do
+            upload =
+              File.stream!(path, 262_144, [])
+              |> Enum.reduce(Store.upload(internal, size), fn block, acc ->
+                {:ok, next} = Store.feed(acc, block)
+                next
+              end)
+
+            {:ok, %{hash: hash, size: ^size}} = Store.finish(upload)
+            {kind, hash, size}
+          end
+
+        expires = now() + option(:ttl, 7 * 86400)
+
+        Index.transaction(fn q ->
+          for {kind, hash, size} <- artifacts do
+            {:ok, %{on_node: true}} = Store.stat(internal, hash, q)
+            args = [ns, blob(a), blob(b), kind]
+
+            for [prev] <-
+                  q.(
+                    "SELECT hash FROM update_artifacts WHERE ns=?1 AND a=?2 AND b=?3 AND kind=?4",
+                    args
+                  ),
+                do: Store.unref_in(q, internal, prev)
+
+            Store.ref_in(q, internal, hash)
+
+            q.(
+              "INSERT OR REPLACE INTO update_artifacts(ns,a,b,kind,hash,size,expires) VALUES(?,?,?,?,?,?,?)",
+              args ++ [blob(hash), size, expires]
+            )
+          end
+
+          :ok
+        end)
+    end
+  end
+
+  def prune(time \\ now()) do
+    Index.transaction(fn q ->
+      rows =
+        q.(
+          """
+          SELECT row.ns,row.a,row.b,row.kind,row.hash FROM update_artifacts row
+          WHERE expires<=?1 OR NOT EXISTS (SELECT 1 FROM objects o WHERE o.ns=row.ns AND o.hash=row.a)
+             OR NOT EXISTS (SELECT 1 FROM objects o WHERE o.ns=row.ns AND o.hash=row.b)
+          LIMIT 256
+          """,
+          [time]
+        )
+
+      for [ns, a, b, kind, hash] <- rows do
+        Store.unref_in(q, storage(ns), hash)
+
+        q.("DELETE FROM update_artifacts WHERE ns=?1 AND a=?2 AND b=?3 AND kind=?4", [
+          ns,
+          blob(a),
+          blob(b),
+          kind
+        ])
+      end
+
+      length(rows)
+    end)
+  end
+
+  def lookup(scope, a, b) do
+    {filter, args} =
+      case scope do
+        :public ->
+          {"a.refs>0 AND b.refs>0 AND EXISTS (SELECT 1 FROM public_namespaces p WHERE p.ns=u.ns)",
+           []}
+
+        ns when is_integer(ns) ->
+          {"u.ns=?4", [ns]}
+      end
+
+    rows =
+      Index.query(
+        """
+        SELECT u.ns,a.size,b.size,u.kind,u.hash,u.size FROM update_artifacts u
+        JOIN objects a ON a.ns=u.ns AND a.hash=u.a
+        JOIN objects b ON b.ns=u.ns AND b.hash=u.b
+        WHERE u.a=?1 AND u.b=?2 AND u.expires>?3 AND #{filter}
+        ORDER BY u.ns LIMIT 2
+        """,
+        [blob(a), blob(b), now()] ++ args
+      )
+
+    case rows do
+      [] ->
+        :not_found
+
+      [[ns, x, y | _] | _] ->
+        artifacts =
+          for [^ns, _, _, kind, hash, size] <- rows,
+              match?({:ok, %{on_node: true}}, Store.stat(storage(ns), hash)),
+              into: %{},
+              do: {kind, %{blake3: hex(hash), size: size}}
+
+        if map_size(artifacts) > 0 do
+          {:ok, ns,
+           %{
+             format: "kitsunebi-update/1",
+             from: %{blake3: hex(a), size: x},
+             to: %{blake3: hex(b), size: y},
+             artifacts: artifacts
+           }}
+        else
+          :not_found
+        end
+    end
+  end
+end

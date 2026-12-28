@@ -222,6 +222,9 @@ defmodule Kitsunebi.Release do
           {:error, :stale}
 
         _ ->
+          old =
+            query.("SELECT manifest FROM releases WHERE ns=?1 AND name=?2", [ns, pointer.name])
+
           query.(
             """
             INSERT INTO releases (ns, name, seq, manifest, token, updated_at)
@@ -240,8 +243,19 @@ defmodule Kitsunebi.Release do
           )
 
           :ok = on_accept.(query)
-          {:ok, pointer.seq}
+          {:accepted, old}
       end
     end)
+    |> case do
+      {:accepted, [[previous]]} ->
+        Kitsunebi.Updates.published(ns, previous, pointer.manifest)
+        {:ok, pointer.seq}
+
+      {:accepted, []} ->
+        {:ok, pointer.seq}
+
+      result ->
+        result
+    end
   end
 end
