@@ -80,6 +80,18 @@ defmodule Kitsunebi.UpdatesTest do
     assert {:error, :missing_object} = Kitsunebi.UpdatePlan.compare(c.ns, old, missing)
   end
 
+  @tag :tmp_dir
+  test "tar hints follow reordered regular members without extracting them", %{tmp_dir: dir} do
+    a = Path.join(dir, "a.tar")
+    b = Path.join(dir, "b.tar")
+    items = [{~c"one", "a"}, {~c"two", :binary.copy("b", 513)}]
+    :ok = :erl_tar.create(String.to_charlist(a), items, [])
+    :ok = :erl_tar.create(String.to_charlist(b), Enum.reverse(items), [])
+    assert [{1536, 512, 513}, {512, 2048, 1}] == Kitsunebi.UpdateAnalyzer.Tar.spans(a, b)
+    File.write!(a, "truncated")
+    assert :skip == Kitsunebi.UpdateAnalyzer.Tar.spans(a, b)
+  end
+
   if worker = System.get_env("KN_TEST_WORKER") do
     @worker worker
     alias Kitsunebi.Release
@@ -129,6 +141,66 @@ defmodule Kitsunebi.UpdatesTest do
         )
 
       assert {:ok, ^seq} = Release.put(token)
+    end
+
+    defmodule InvalidAnalyzer do
+      @behaviour Kitsunebi.UpdateAnalyzer
+      def spans(_, _), do: [{0, 0, 20}, {0, 10, 20}]
+    end
+
+    defmodule Rotate do
+      @behaviour Kitsunebi.UpdateAnalyzer
+      def spans(a, b) do
+        size = File.stat!(a).size
+        ^size = File.stat!(b).size
+        [{1, 0, size - 1}, {0, size - 1, 1}]
+      end
+    end
+
+    test "format hints are optional and only win when smaller", c do
+      enable()
+      old = Application.get_env(:kitsunebi, :update_analyzers, [])
+      on_exit(fn -> Application.put_env(:kitsunebi, :update_analyzers, old) end)
+
+      build = fn modules ->
+        Application.put_env(:kitsunebi, :update_analyzers, modules)
+        :ok = Updates.enqueue(c.ns, c.a, c.b)
+        assert :ok == wait(600)
+        {:ok, _, doc} = Updates.lookup(c.ns, c.a, c.b)
+        doc.artifacts["knd1"].size
+      end
+
+      generic = build.([])
+      assert generic == build.([InvalidAnalyzer])
+      assert 118 == build.([InvalidAnalyzer, Rotate])
+      assert generic > 118
+    end
+
+    test "bootstrap and short tail are scoped, independent of the legacy catalog", c do
+      enable()
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      a = save(c.ns, :binary.copy("a", 16_384 + 731))
+      b = save(c.ns, :binary.copy("b", 16_384 + 731))
+      :ok = Updates.bootstrap(c.ns, b)
+      assert :ok == wait(600)
+      :ok = Updates.range(c.ns, a, b, 16_384, 731)
+      assert :ok == wait(600)
+      assert {:error, :invalid} = Updates.range(c.ns, a, b, 1, 731)
+      assert {:error, :invalid} = Updates.range(c.ns, a, b, 0, 2_097_153)
+      assert :not_found = Updates.lookup(c.ns, a, b)
+      assert :not_found = Updates.lookup(c.ns, b, b)
+      base = "/v1/public/#{hex(b)}/updates/"
+      path = base <> hex(a) <> "/range-16384-731"
+      boot = base <> hex(b) <> "/bootstrap"
+      assert get(path).status == 200
+      assert get(boot).status == 200
+      Store.unref(c.ns, a)
+      assert get(path).status == 404
+      assert get(boot).status == 200
+      Store.unref(c.ns, b)
+      assert get(boot).status == 404
+      :ok = Updates.bootstrap(c.ns, c.a)
+      assert :not_useful == wait(600)
     end
 
     test "nested releases and mirror replication with verified patch or full fallback", c do
@@ -281,6 +353,13 @@ defmodule Kitsunebi.UpdatesTest do
 
       url = "/v1/ns/#{c.name}/blob/#{hex(c.b)}/updates/#{hex(c.a)}"
       assert get("/v1/public/#{hex(c.b)}/updates/#{hex(c.a)}").status == 404
+      enable()
+      :ok = Updates.range(c.ns, c.a, c.b, 0, 1_048_576)
+      assert :ok == wait(600)
+      range_url = url <> "/range-0-1048576"
+      assert get(range_url, token.("blake3:" <> hex(c.b), now + 300)).status == 403
+      assert get(range_url, token.("*", now + 300)).status == 200
+      assert get(range_url, token.("*", now - 100)).status == 401
       assert get(url).status == 401
       assert get(url, token.("blake3:" <> hex(c.b), now + 300)).status == 403
       doc = get(url, token.("*", now + 300))

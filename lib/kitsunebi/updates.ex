@@ -43,6 +43,16 @@ defmodule Kitsunebi.Updates do
     GenServer.call(__MODULE__, {:add, {ns, a, b, mode}})
   end
 
+  def bootstrap(ns, <<_::256>> = b),
+    do: GenServer.call(__MODULE__, {:add, {ns, b, b, :bootstrap}})
+
+  def range(ns, <<_::256>> = a, <<_::256>> = b, at, n)
+      when is_integer(at) and at >= 0 and rem(at, 16384) == 0 and is_integer(n) and
+             n in 1..2_097_152,
+      do: GenServer.call(__MODULE__, {:add, {ns, a, b, {:range, at, n}}})
+
+  def range(_, _, _, _, _), do: {:error, :invalid}
+
   def cancel(ns, a, b), do: GenServer.call(__MODULE__, {:cancel, {ns, a, b}})
   def status, do: GenServer.call(__MODULE__, :status)
 
@@ -87,7 +97,7 @@ defmodule Kitsunebi.Updates do
 
   defp add(s, {_, a, b, _} = job) do
     cond do
-      a == b -> {:unchanged, s}
+      a == b and elem(job, 3) != :bootstrap -> {:unchanged, s}
       not enabled?() -> {{:error, :disabled}, s}
       job in s.queue or match?(%{job: ^job}, s.active) -> {:duplicate, s}
       length(s.queue) >= option(:queue, 64) -> {{:error, :busy}, s}
@@ -163,6 +173,37 @@ defmodule Kitsunebi.Updates do
     end
   end
 
+  defp generate({ns, a, b, mode}, dir) when mode == :bootstrap or is_tuple(mode) do
+    {:ok, %{size: x, on_node: true}} = Store.stat(ns, a)
+    {:ok, %{size: y, on_node: true}} = Store.stat(ns, b)
+
+    {kind, command, start, len} =
+      case mode do
+        :bootstrap ->
+          {"bootstrap", "bootstrap", 0, y}
+
+        {:range, at, n} ->
+          true = at + n <= min(x, y) and (rem(n, 16384) == 0 or at + n == y)
+          {"range-#{at}-#{n}", "range", at, n}
+      end
+
+    true = len > 0 and len * 3 + 1_048_576 <= option(:work_bytes, 8 * 1024 * 1024 * 1024)
+    File.mkdir!(dir)
+
+    if mode == :bootstrap,
+      do: File.write!(Path.join(dir, "a"), ""),
+      else: copy(dir, "a", ns, a, len, start)
+
+    copy(dir, "b", ns, b, len, start)
+    run(dir, [command, hex(a), to_string(x), hex(b), to_string(y)])
+    path = Path.join(dir, "knd1")
+    n = File.stat!(path).size
+
+    if n < len and n * 100 <= len * (100 - option(:min_saving, 15)),
+      do: save(ns, a, b, [{kind, path, n}]),
+      else: :not_useful
+  end
+
   defp generate({ns, a, b, mode}, dir) do
     {:ok, %{size: x, on_node: true}} = Store.stat(ns, a)
     {:ok, %{size: y, on_node: true}} = Store.stat(ns, b)
@@ -179,7 +220,18 @@ defmodule Kitsunebi.Updates do
       copy(dir, "b", ns, b, y)
     end
 
-    run(dir, [Atom.to_string(mode), hex(a), to_string(x), hex(b), to_string(y)])
+    command =
+      if mode == :delta and x + 3 * y + 100 * 1024 * 1024 <= limit,
+        do:
+          Kitsunebi.UpdateAnalyzer.prepare(
+            dir,
+            x,
+            y,
+            Application.get_env(:kitsunebi, :update_analyzers, [])
+          ),
+        else: Atom.to_string(mode)
+
+    run(dir, [command, hex(a), to_string(x), hex(b), to_string(y)])
 
     entries =
       for kind <- ["knm1", "knd1"],
@@ -256,10 +308,10 @@ defmodule Kitsunebi.Updates do
     _ -> :skip
   end
 
-  defp copy(dir, name, ns, hash, size) do
+  defp copy(dir, name, ns, hash, size, offset \\ 0) do
     File.open!(Path.join(dir, name), [:write, :binary, :raw], fn out ->
       for pos <- 0..(size - 1)//8_388_608 do
-        Store.stream(ns, hash, pos, min(size, pos + 8_388_608) - 1)
+        Store.stream(ns, hash, offset + pos, offset + min(size, pos + 8_388_608) - 1)
         |> Enum.each(fn bytes -> :ok = :file.write(out, bytes) end)
       end
     end)
@@ -297,15 +349,17 @@ defmodule Kitsunebi.Updates do
     cap = option(:cache_bytes, 1024 * 1024 * 1024)
     [[used]] = Index.query("SELECT coalesce(sum(size),0) FROM update_artifacts")
 
-    replacing =
-      Index.query("SELECT kind,size FROM update_artifacts WHERE ns=?1 AND a=?2 AND b=?3", [
-        ns,
-        blob(a),
-        blob(b)
-      ])
-      |> Map.new(fn [kind, size] -> {kind, size} end)
+    credit =
+      Enum.sum_by(entries, fn {kind, _, _} ->
+        case Index.query(
+               "SELECT size FROM update_artifacts WHERE ns=?1 AND a=?2 AND b=?3 AND kind=?4",
+               [ns, blob(a), blob(b), kind]
+             ) do
+          [[size]] -> size
+          [] -> 0
+        end
+      end)
 
-    credit = Enum.sum(for {kind, _, _} <- entries, do: Map.get(replacing, kind, 0))
     bytes = Enum.sum(for {_, _, size} <- entries, do: size)
 
     cond do
@@ -386,7 +440,7 @@ defmodule Kitsunebi.Updates do
     end)
   end
 
-  def lookup(scope, a, b) do
+  def lookup(scope, a, b, kind \\ nil) do
     {filter, args} =
       case scope do
         :public ->
@@ -397,16 +451,19 @@ defmodule Kitsunebi.Updates do
           {"u.ns=?4", [ns]}
       end
 
+    {extra, params} =
+      if is_nil(kind), do: {"u.kind IN ('knm1','knd1')", []}, else: {"u.kind=?", [kind]}
+
     rows =
       Index.query(
         """
         SELECT u.ns,a.size,b.size,u.kind,u.hash,u.size FROM update_artifacts u
         JOIN objects a ON a.ns=u.ns AND a.hash=u.a
         JOIN objects b ON b.ns=u.ns AND b.hash=u.b
-        WHERE u.a=?1 AND u.b=?2 AND u.expires>?3 AND #{filter}
+        WHERE u.a=?1 AND u.b=?2 AND u.expires>?3 AND #{filter} AND #{extra}
         ORDER BY u.ns LIMIT 2
         """,
-        [blob(a), blob(b), now()] ++ args
+        [blob(a), blob(b), now()] ++ args ++ params
       )
 
     case rows do

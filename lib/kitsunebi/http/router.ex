@@ -173,12 +173,20 @@ defmodule Kitsunebi.HTTP.Router do
     updates(conn, :public, old, target, nil)
   end
 
+  get "/v1/public/:target/updates/:old/:kind" do
+    updates(conn, :public, old, target, {kind, nil})
+  end
+
   get "/v1/public/:target/updates/:old/:kind/:digest/verified" do
     updates(conn, :public, old, target, {kind, digest})
   end
 
   get "/v1/ns/:ns/blob/:target/updates/:old" do
     updates(conn, ns, old, target, nil)
+  end
+
+  get "/v1/ns/:ns/blob/:target/updates/:old/:kind" do
+    updates(conn, ns, old, target, {kind, nil})
   end
 
   get "/v1/ns/:ns/blob/:target/updates/:old/:kind/:digest/verified" do
@@ -999,13 +1007,22 @@ defmodule Kitsunebi.HTTP.Router do
   defp updates(conn, scope, old, target, part) do
     conn = conn |> secure_headers() |> put_resp_header("cache-control", "private, no-store")
 
+    variant =
+      case part do
+        {kind, _} when kind not in ["knm1", "knd1"] -> kind
+        _ -> nil
+      end
+
     with true <- Kitsunebi.Updates.enabled?(),
          {:ok, a} <- parse_hash(old),
          {:ok, b} <- parse_hash(target),
          {:ok, key, conn} <- update_scope(conn, scope, a, b),
-         {:ok, ns, doc} <- Kitsunebi.Updates.lookup(key, a, b) do
+         {:ok, ns, doc} <- Kitsunebi.Updates.lookup(key, a, b, variant) do
       case part do
         nil ->
+          json(conn, 200, doc)
+
+        {_, nil} when is_binary(variant) ->
           json(conn, 200, doc)
 
         {kind, digest} ->

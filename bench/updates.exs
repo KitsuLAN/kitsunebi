@@ -20,10 +20,20 @@ new = save.(b)
 File.write!(Path.join(dir, "old"), a)
 hex = fn h -> Base.encode16(h, case: :lower) end
 
-for mode <- [:map, :delta] do
+defmodule RotateFixture do
+  @behaviour Kitsunebi.UpdateAnalyzer
+  def spans(a, _b) do
+    n = File.stat!(a).size
+    [{1, 0, n - 1}, {0, n - 1, 1}]
+  end
+end
+
+for mode <- [:map, :delta, :analyzed] do
+  if mode == :analyzed, do: Application.put_env(:kitsunebi, :update_analyzers, [RotateFixture])
+
   {us, :ok} =
     :timer.tc(fn ->
-      :ok = Updates.enqueue(ns, old, new, mode)
+      :ok = Updates.enqueue(ns, old, new, if(mode == :analyzed, do: :delta, else: mode))
 
       Enum.reduce_while(1..3000, :timeout, fn _, _ ->
         case Updates.status() do
@@ -41,15 +51,43 @@ for mode <- [:map, :delta] do
   IO.inspect({mode, us, Map.new(doc.artifacts, fn {kind, item} -> {kind, item.size} end)})
 end
 
+compressed = :binary.copy("kn-boot-", 262_144)
+boot = save.(compressed)
+
+for {kind, from, to, enqueue} <- [
+      {"bootstrap", boot, boot, fn -> Updates.bootstrap(ns, boot) end},
+      {"range-16384-524288", old, new, fn -> Updates.range(ns, old, new, 16384, 524_288) end}
+    ] do
+  {us, :ok} =
+    :timer.tc(fn ->
+      :ok = enqueue.()
+
+      Enum.reduce_while(1..3000, :timeout, fn _, _ ->
+        case Updates.status() do
+          %{running: false, last: result} ->
+            {:halt, result}
+
+          _ ->
+            Process.sleep(5)
+            {:cont, :timeout}
+        end
+      end)
+    end)
+
+  {:ok, _, doc} = Updates.lookup(:public, from, to, kind)
+  IO.inspect({kind, us, doc.artifacts[kind].size})
+end
+
 {:ok, pid} = Bandit.start_link(plug: Kitsunebi.HTTP.Router, ip: {127, 0, 0, 1}, port: 0)
 {:ok, {_, port}} = ThousandIsland.listener_info(pid)
 
 {_, 0} =
   System.cmd(
     Path.join(dir, "client"),
-    ["http://127.0.0.1:#{port}", hex.(old), hex.(new), to_string(byte_size(b)), dir],
+    ["http://127.0.0.1:#{port}", hex.(old), hex.(new), to_string(byte_size(b)), dir, hex.(boot)],
     into: IO.stream()
   )
 
+^compressed = File.read!(Path.join(dir, "installed"))
 ^b = File.read!(Path.join(dir, "out"))
 IO.puts("verified update OK")
