@@ -241,6 +241,22 @@ defmodule Kitsunebi.UpdatesTest do
       assert :not_useful == wait(600)
     end
 
+    test "bundled worker waits for opt-in, disabling keeps existing patches", c do
+      enable(automatic: false)
+      on_exit(fn -> Index.query("DELETE FROM settings WHERE name='automatic_knd1'") end)
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      old = manifest(c.ns, [{"file", c.a}], [])
+      new = manifest(c.ns, [{"file", c.b}], [])
+      Updates.published(c.ns, old, new)
+      assert %{running: false, queued: 0} = Updates.status()
+      assert :not_found = Updates.lookup(c.ns, c.a, c.b)
+      assert {:ok, %{automatic: true}} = Updates.set_automatic(true)
+      Updates.published(c.ns, old, new)
+      assert :ok == wait(600)
+      assert {:ok, %{automatic: false}} = Updates.set_automatic(false)
+      assert {:ok, _, %{artifacts: %{"knd1" => _}}} = Updates.lookup(c.ns, c.a, c.b)
+    end
+
     test "public release skips automatic artifacts after base unref", c do
       enable()
       :ok = Store.set_public(c.ns, c.issuer, c.name, true)

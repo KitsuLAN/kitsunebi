@@ -2,8 +2,9 @@
 defmodule Kitsunebi.Settings do
   @moduledoc """
   Настройки узла, которые меняет администратор KitsuLAN из панели (Р299), — в индексе (`settings`):
-  переживают перезапуск, источник один. Сейчас одна:
+  переживают перезапуск, источник один. Поддерживаются:
 
+  - `automatic_knd1` — генерация при публикации новой версии релиза.
   - `max_bytes` — бюджет узла в байтах (Ш6г, Р228); нет — 90 % диска с данными
     (`Kitsunebi.Retention.budget/0`).
 
@@ -40,6 +41,23 @@ defmodule Kitsunebi.Settings do
     )
 
     :persistent_term.put({__MODULE__, :max_bytes}, bytes)
+    :ok
+  end
+
+  def automatic_knd1(default) do
+    case read("automatic_knd1") do
+      nil -> default
+      value -> value == true
+    end
+  end
+
+  def put_automatic_knd1(enabled) when is_boolean(enabled) do
+    Index.query(
+      "INSERT INTO settings (name, value) VALUES ('automatic_knd1', ?1) " <>
+        "ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+      [Jason.encode!(enabled)]
+    )
+
     :ok
   end
 

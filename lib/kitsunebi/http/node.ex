@@ -17,7 +17,7 @@ defmodule Kitsunebi.HTTP.Node do
 
   use Plug.Router
 
-  alias Kitsunebi.{Bandwidth, Follow, Passport, Quota, Replication, Settings, Stats}
+  alias Kitsunebi.{Bandwidth, Follow, Passport, Quota, Replication, Settings, Stats, Updates}
 
   plug(:match)
   plug(:dispatch)
@@ -263,6 +263,28 @@ defmodule Kitsunebi.HTTP.Node do
       json(conn, 200, result)
     else
       {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  get "/knd1" do
+    with {:ok, _} <- authorize(conn, "node:settings") do
+      json(conn, 200, Updates.configuration())
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  put "/knd1" do
+    with {:ok, _} <- authorize(conn, "node:settings"),
+         {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 1024),
+         {:ok, %{"automatic" => enabled} = data} when map_size(data) == 1 and is_boolean(enabled) <-
+           Jason.decode(body),
+         {:ok, result} <- Updates.set_automatic(enabled) do
+      json(conn, 200, result)
+    else
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      {:error, :disabled} -> error(conn, 409, "generation_disabled")
       _ -> error(conn, 400, "bad_request")
     end
   end

@@ -10,6 +10,20 @@ ARG OTP_VERSION=29.1.2
 ARG DEBIAN_VERSION=trixie-20261123-slim
 ARG LITESTREAM_VERSION=0.5.18
 
+# BuildKit skips the Rust stage when the host does not opt in.
+ARG KITSUNEBI_KND1=off
+FROM docker.io/debian:${DEBIAN_VERSION} AS worker-off
+RUN mkdir /out
+
+FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS worker-on
+ARG KITSUNEBI_SDK_REVISION=2394de7d9b0f25fd0be09dfa43de52f91299bc5a
+ADD https://github.com/KitsuLAN/kitsunebi-core.git#${KITSUNEBI_SDK_REVISION} /sdk/
+WORKDIR /sdk/http
+RUN cargo build --release --locked -p kitsunebi-delta --bin kn-update-worker \
+  && install -D -m 755 target/release/kn-update-worker /out/kn-update-worker
+
+FROM worker-${KITSUNEBI_KND1} AS worker
+
 FROM docker.io/litestream/litestream:${LITESTREAM_VERSION}-scratch AS litestream
 
 FROM docker.io/hexpm/elixir:${ELIXIR_VERSION}-erlang-${OTP_VERSION}-debian-${DEBIAN_VERSION} AS builder
@@ -52,6 +66,7 @@ WORKDIR /app
 RUN groupadd --system --gid 999 kitsunebi \
   && useradd --system --uid 999 --gid 999 --home /app kitsunebi \
   && mkdir -p /data && chown kitsunebi /data
+COPY --from=worker /out/ /opt/kitsunebi/
 COPY --from=litestream /usr/local/bin/litestream /usr/local/bin/litestream
 COPY docker/litestream.yml /etc/litestream.yml
 COPY --chmod=755 docker/start.sh /app/start.sh

@@ -6,7 +6,7 @@ defmodule Kitsunebi.Updates do
   per artifact. Source objects retain their normal independent lifetime.
   """
   use GenServer
-  alias Kitsunebi.{Index, Store}
+  alias Kitsunebi.{Index, Settings, Store}
 
   def schema do
     [
@@ -61,6 +61,30 @@ defmodule Kitsunebi.Updates do
   def cancel(ns, a, b), do: GenServer.call(__MODULE__, {:cancel, {ns, a, b}})
   def status, do: GenServer.call(__MODULE__, :status)
 
+  # Serialise changes with incoming publications. Accepted jobs finish normally.
+  def configuration, do: GenServer.call(__MODULE__, :configuration)
+
+  def set_automatic(enabled) when is_boolean(enabled),
+    do: GenServer.call(__MODULE__, {:automatic, enabled})
+
+  defp configuration(s) do
+    mode =
+      cond do
+        not enabled?() -> "unavailable"
+        not option(:generate, true) -> "apply-only"
+        true -> "source"
+      end
+
+    %{
+      mode: mode,
+      automatic: mode == "source" and automatic?(),
+      running: s.active != nil,
+      queued: length(s.queue)
+    }
+  end
+
+  defp automatic?, do: Settings.automatic_knd1(option(:automatic, true))
+
   def published(ns, old, new) do
     if generate?() and is_binary(old) and is_binary(new) and old != new do
       GenServer.cast(__MODULE__, {:release, ns, old, new})
@@ -79,6 +103,19 @@ defmodule Kitsunebi.Updates do
   end
 
   @impl true
+  def handle_call(:configuration, _, s), do: {:reply, configuration(s), s}
+
+  def handle_call({:automatic, enabled}, _, s) do
+    case configuration(s) do
+      %{mode: "source", automatic: before} = config ->
+        :ok = Settings.put_automatic_knd1(enabled)
+        {:reply, {:ok, Map.put(%{config | automatic: enabled}, :previous, before)}, s}
+
+      _ ->
+        {:reply, {:error, :disabled}, s}
+    end
+  end
+
   def handle_call(:status, _, s),
     do: {:reply, %{running: s.active != nil, queued: length(s.queue), last: s.last}, s}
 
@@ -96,8 +133,12 @@ defmodule Kitsunebi.Updates do
 
   @impl true
   def handle_cast({:release, ns, old, new}, s) do
-    {_, s} = add(s, {ns, old, new, :release})
-    {:noreply, s}
+    if automatic?() do
+      {_, next} = add(s, {ns, old, new, :release})
+      {:noreply, next}
+    else
+      {:noreply, s}
+    end
   end
 
   defp add(s, {_, a, b, _} = job) do

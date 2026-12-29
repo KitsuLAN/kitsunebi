@@ -14,6 +14,7 @@ defmodule Kitsunebi.NodeTest do
     issuer = Passport.issuer(public)
 
     for key <- [
+          :updates,
           :trusted_issuers,
           :admin_issuers,
           :stats_issuers,
@@ -88,7 +89,35 @@ defmodule Kitsunebi.NodeTest do
     token = node(ctx, "node:settings")
     assert call(:get, "/v1/node/settings", token).status == status
     assert call(:put, "/v1/node/settings", token, ~s({"max_bytes":123})).status == status
+    assert call(:get, "/v1/node/knd1", token).status == status
+    assert call(:put, "/v1/node/knd1", token, ~s({"automatic":true})).status == status
     assert Settings.max_bytes() == nil
+  end
+
+  test "automatic release patches require a worker, source mode and node admin", ctx do
+    path = "/v1/node/knd1"
+    token = node(ctx, "node:settings")
+    put = fn value -> call(:put, path, token, Jason.encode!(%{automatic: value})) end
+    on_exit(fn -> Kitsunebi.Index.query("DELETE FROM settings WHERE name='automatic_knd1'") end)
+    assert body(call(:get, path, token))["mode"] == "unavailable"
+    assert put.(true).status == 409
+    worker = System.find_executable("elixir") || System.find_executable("sh")
+    Application.put_env(:kitsunebi, :updates, worker: worker, generate: false)
+    assert body(call(:get, path, token))["mode"] == "apply-only"
+    assert put.(true).status == 409
+    Application.put_env(:kitsunebi, :updates, worker: worker, automatic: false)
+    assert %{"mode" => "source", "automatic" => false} = body(call(:get, path, token))
+    assert call(:put, path, node(ctx, "node:stats"), ~s({"automatic":true})).status == 403
+    for bad <- [nil, 1, "true"], do: assert(put.(bad).status == 400)
+    assert call(:put, path, token, ~s({"automatic":true,"worker":"foo"})).status == 400
+    assert %{"previous" => false, "automatic" => true} = body(put.(true))
+
+    assert [["true"]] =
+             Kitsunebi.Index.query("SELECT value FROM settings WHERE name='automatic_knd1'")
+
+    assert body(call(:get, path, token))["automatic"]
+    assert %{"previous" => true, "automatic" => false} = body(put.(false))
+    refute body(call(:get, path, token))["automatic"]
   end
 
   test "same namespace, separate usage and settings", ctx do

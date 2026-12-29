@@ -123,13 +123,18 @@ if epoch = set.("KITSUNEBI_RETENTION_EPOCH") do
   config :kitsunebi, :retention_apply, {epoch, count, percent}
 end
 
-if worker = System.get_env("KITSUNEBI_UPDATE_WORKER") do
+external_worker = System.get_env("KITSUNEBI_UPDATE_WORKER")
+bundled_worker = "/opt/kitsunebi/kn-update-worker"
+
+if worker = external_worker || (File.regular?(bundled_worker) && bundled_worker) do
   mirror = System.get_env("KITSUNEBI_UPDATE_MIRROR")
 
   settings = [
     worker: worker,
     mirror: mirror in ["1", "apply-only"],
     generate: mirror != "apply-only",
+    # Existing installations explicitly configured a worker for automatic updates.
+    automatic: not is_nil(external_worker),
     cache_bytes: String.to_integer(System.get_env("KITSUNEBI_UPDATE_CACHE_BYTES", "1073741824")),
     work_bytes: String.to_integer(System.get_env("KITSUNEBI_UPDATE_WORK_BYTES", "8589934592")),
     timeout_ms: String.to_integer(System.get_env("KITSUNEBI_UPDATE_TIMEOUT_MS", "600000")),
