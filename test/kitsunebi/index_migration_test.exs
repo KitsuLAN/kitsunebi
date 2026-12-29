@@ -81,7 +81,8 @@ defmodule Kitsunebi.IndexMigrationTest do
              ["swarm_keys"],
              ["swarm_passes"],
              ["swarm_state"],
-             ["update_artifacts"]
+             ["update_artifacts"],
+             ["update_candidates"]
            ] ==
              query(path, "SELECT name FROM pragma_table_list WHERE wr=1 ORDER BY name")
 

@@ -94,6 +94,20 @@ defmodule Kitsunebi.NodeTest do
     assert Settings.max_bytes() == nil
   end
 
+  test "release queue administration requires settings grant and rejects unknown actions", ctx do
+    url = "/v1/node/knd1/releases"
+    token = node(ctx, "node:settings")
+    assert call(:get, url, nil).status == 401
+    assert call(:get, url, node(ctx, "node:stats")).status == 403
+    assert %{"releases" => rows} = body(call(:get, url <> "?after=0", token))
+    assert is_list(rows)
+    assert call(:get, url <> "?after=-1", token).status == 400
+    assert call(:post, url <> "/1/unknown", token).status == 400
+    assert call(:post, url <> "/0/generate", token).status == 400
+    assert call(:post, url <> "/1/retry", node(ctx, "node:stats")).status == 403
+    assert call(:post, url <> "/1/generate", token).status == 409
+  end
+
   test "automatic release patches require a worker, source mode and node admin", ctx do
     path = "/v1/node/knd1"
     token = node(ctx, "node:settings")

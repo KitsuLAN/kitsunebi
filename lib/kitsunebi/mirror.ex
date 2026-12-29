@@ -259,6 +259,7 @@ defmodule Kitsunebi.Mirror do
             ])
 
             q.("DELETE FROM mirror_graphs WHERE ns=?1 AND name=?2", [ns, name])
+            Kitsunebi.Updates.Queue.forget(q, ns, name)
             q.("DELETE FROM releases WHERE ns=?1 AND name=?2", [ns, name])
             :ok
           else

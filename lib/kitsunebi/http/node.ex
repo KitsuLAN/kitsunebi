@@ -267,6 +267,34 @@ defmodule Kitsunebi.HTTP.Node do
     end
   end
 
+  get "/knd1/releases" do
+    with {:ok, _} <- authorize(conn, "node:settings"),
+         cursor = fetch_query_params(conn).query_params["after"] || "0",
+         true <- is_binary(cursor) and byte_size(cursor) <= 19,
+         {id, ""} when id in 0..9_223_372_036_854_775_807 <- Integer.parse(cursor) do
+      json(conn, 200, %{releases: Updates.Queue.releases(id)})
+    else
+      {:error, reason} -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
+  post "/knd1/releases/:id/:action" do
+    with {:ok, _} <- authorize(conn, "node:settings"),
+         true <- action in ["generate", "retry", "cancel"] and byte_size(id) <= 19,
+         {key, ""} when key in 1..9_223_372_036_854_775_807 <- Integer.parse(id),
+         :ok <- Updates.command(key, action) do
+      json(conn, if(action == "cancel", do: 200, else: 202), %{id: key, action: action})
+    else
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      {:error, :disabled} -> error(conn, 409, "generation_disabled")
+      {:error, :busy} -> error(conn, 409, "already_pending")
+      {:error, :stale} -> error(conn, 409, "stale_release")
+      {:error, _} -> error(conn, 503, "unavailable")
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
   get "/knd1" do
     with {:ok, _} <- authorize(conn, "node:settings") do
       json(conn, 200, Updates.configuration())

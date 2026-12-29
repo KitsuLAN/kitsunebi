@@ -243,15 +243,29 @@ defmodule Kitsunebi.Release do
           )
 
           :ok = on_accept.(query)
-          {:accepted, old}
+
+          previous =
+            case old do
+              [[hash]] -> hash
+              [] -> nil
+            end
+
+          :ok =
+            Kitsunebi.Updates.published_in(
+              query,
+              ns,
+              pointer.name,
+              pointer.seq,
+              previous,
+              pointer.manifest
+            )
+
+          :accepted
       end
     end)
     |> case do
-      {:accepted, [[previous]]} ->
-        Kitsunebi.Updates.published(ns, previous, pointer.manifest)
-        {:ok, pointer.seq}
-
-      {:accepted, []} ->
+      :accepted ->
+        Kitsunebi.Updates.wake()
         {:ok, pointer.seq}
 
       result ->

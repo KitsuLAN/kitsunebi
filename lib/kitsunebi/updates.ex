@@ -7,15 +7,17 @@ defmodule Kitsunebi.Updates do
   """
   use GenServer
   alias Kitsunebi.{Index, Settings, Store}
+  alias Kitsunebi.Updates.Queue
 
   def schema do
-    [
-      "CREATE TABLE IF NOT EXISTS update_artifacts (
+    Queue.schema() ++
+      [
+        "CREATE TABLE IF NOT EXISTS update_artifacts (
        ns INTEGER NOT NULL, a BLOB NOT NULL, b BLOB NOT NULL, kind TEXT NOT NULL,
        hash BLOB NOT NULL, size INTEGER NOT NULL, expires INTEGER NOT NULL,
        PRIMARY KEY(ns,a,b,kind)) WITHOUT ROWID",
-      "CREATE INDEX IF NOT EXISTS updates_by_target ON update_artifacts(b,a)"
-    ]
+        "CREATE INDEX IF NOT EXISTS updates_by_target ON update_artifacts(b,a)"
+      ]
   end
 
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -52,7 +54,7 @@ defmodule Kitsunebi.Updates do
     do: GenServer.call(__MODULE__, {:add, {ns, b, b, :bootstrap}})
 
   def range(ns, <<_::256>> = a, <<_::256>> = b, at, n)
-      when is_integer(at) and at >= 0 and rem(at, 16384) == 0 and is_integer(n) and
+      when at in 0..9_223_372_036_854_775_807 and rem(at, 16384) == 0 and is_integer(n) and
              n in 1..2_097_152,
       do: GenServer.call(__MODULE__, {:add, {ns, a, b, {:range, at, n}}})
 
@@ -79,28 +81,51 @@ defmodule Kitsunebi.Updates do
       mode: mode,
       automatic: mode == "source" and automatic?(),
       running: s.active != nil,
-      queued: length(s.queue)
+      queued: queued(s),
+      statistics: Queue.stats(),
+      cache_limit: option(:cache_bytes, 1_073_741_824)
     }
   end
 
+  defp queued(s), do: max(0, Queue.count() - if(s.active, do: 1, else: 0))
   defp automatic?, do: Settings.automatic_knd1(option(:automatic, true))
 
-  def published(ns, old, new) do
-    if generate?() and is_binary(old) and is_binary(new) and old != new do
-      GenServer.cast(__MODULE__, {:release, ns, old, new})
-    end
-
-    :ok
+  # Runs inside Release.store's existing SQLite transaction. Never call the
+  # queue process or open a second connection while holding the writer.
+  def published_in(q, ns, name, seq, old, new) do
+    automatic = generate?() and Settings.automatic_knd1(option(:automatic, true), q)
+    Queue.publication(q, ns, name, seq, old, new, automatic)
   end
+
+  def wake, do: GenServer.cast(__MODULE__, :wake)
+
+  def published(ns, old, new) do
+    if generate?() and is_binary(old) and is_binary(new) and old != new and automatic?() do
+      case GenServer.call(__MODULE__, {:add, {ns, old, new, :release}}) do
+        :duplicate -> :ok
+        result -> result
+      end
+    else
+      :ok
+    end
+  end
+
+  def command(id, action) when id > 0 and action in ["generate", "retry", "cancel"],
+    do: GenServer.call(__MODULE__, {:command, id, action}, :infinity)
 
   @impl true
   def init(_) do
+    Process.flag(:trap_exit, true)
     File.mkdir_p!(root())
     File.chmod!(root(), 0o700)
     for path <- Path.wildcard(Path.join(root(), "job-*")), do: File.rm_rf!(path)
     Process.send_after(self(), :expire, 60_000)
-    {:ok, %{queue: [], active: nil, last: nil}}
+    {:ok, start(%{active: nil, last: nil})}
   end
+
+  @impl true
+  def terminate(_, %{active: %{task: task}}), do: Task.shutdown(task, :brutal_kill)
+  def terminate(_, _), do: :ok
 
   @impl true
   def handle_call(:configuration, _, s), do: {:reply, configuration(s), s}
@@ -117,90 +142,124 @@ defmodule Kitsunebi.Updates do
   end
 
   def handle_call(:status, _, s),
-    do: {:reply, %{running: s.active != nil, queued: length(s.queue), last: s.last}, s}
+    do: {:reply, %{running: s.active != nil, queued: queued(s), last: s.last}, s}
 
-  def handle_call({:add, job}, _, s) do
-    {result, s} = add(s, job)
-    {:reply, result, s}
+  def handle_call({:add, {_, a, b, mode} = job}, _, s) do
+    result =
+      cond do
+        a == b and mode not in [:bootstrap, :rolling] -> :unchanged
+        not generate?() -> {:error, :disabled}
+        true -> Queue.add(job, option(:queue, 64), if(s.active, do: s.active.id, else: 0))
+      end
+
+    {:reply, result, start(s)}
+  end
+
+  def handle_call({:command, id, action}, _, s) do
+    result =
+      if generate?() or action == "cancel",
+        do: Queue.command(id, action),
+        else: {:error, :disabled}
+
+    s =
+      if result == :ok and action == "cancel" and match?(%{id: ^id}, s.active),
+        do: abandon(s),
+        else: s
+
+    {:reply, result, start(s)}
   end
 
   def handle_call({:cancel, key}, _, s) do
-    matches = fn {ns, a, b, _} -> {ns, a, b} == key end
-    s = %{s | queue: Enum.reject(s.queue, matches)}
-    s = if s.active && matches.(s.active.job), do: stop(s, :cancelled), else: s
-    {:reply, :ok, s}
+    :ok = Queue.cancel(key)
+
+    s =
+      case s.active do
+        %{job: {ns, a, b, _}, id: id} ->
+          if {ns, a, b} == key or not Queue.pending?(id), do: abandon(s), else: s
+
+        _ ->
+          s
+      end
+
+    {:reply, :ok, start(s)}
   end
 
   @impl true
-  def handle_cast({:release, ns, old, new}, s) do
-    if automatic?() do
-      {_, next} = add(s, {ns, old, new, :release})
-      {:noreply, next}
+  def handle_cast(:wake, s), do: {:noreply, start(s)}
+
+  defp start(%{active: nil} = s) do
+    with true <- generate?(), {id, job} <- Queue.next() do
+      dir = Path.join(root(), "job-#{System.unique_integer([:positive])}")
+
+      task =
+        Task.Supervisor.async(Kitsunebi.Updates.Tasks, fn ->
+          try do
+            perform(id, job, dir)
+          rescue
+            _ -> {:error, :generation}
+          end
+        end)
+
+      timer = Process.send_after(self(), {:timeout, task.ref}, option(:timeout_ms, 600_000))
+
+      %{
+        s
+        | active: %{
+            id: id,
+            task: task,
+            timer: timer,
+            job: job,
+            dir: dir,
+            since: System.monotonic_time(:millisecond)
+          }
+      }
     else
-      {:noreply, s}
+      _ -> s
     end
-  end
-
-  defp add(s, {_, a, b, _} = job) do
-    cond do
-      a == b and elem(job, 3) not in [:bootstrap, :rolling] -> {:unchanged, s}
-      not generate?() -> {{:error, :disabled}, s}
-      job in s.queue or match?(%{job: ^job}, s.active) -> {:duplicate, s}
-      length(s.queue) >= option(:queue, 64) -> {{:error, :busy}, s}
-      true -> {:ok, start(%{s | queue: s.queue ++ [job]})}
-    end
-  end
-
-  defp start(%{active: nil, queue: [job | tail]} = s) do
-    dir = Path.join(root(), "job-#{System.unique_integer([:positive])}")
-
-    task =
-      Task.Supervisor.async_nolink(Kitsunebi.Updates.Tasks, fn ->
-        try do
-          generate(job, dir)
-        rescue
-          _ -> {:error, :generation}
-        end
-      end)
-
-    timer = Process.send_after(self(), {:timeout, task.ref}, option(:timeout_ms, 600_000))
-    %{s | queue: tail, active: %{task: task, timer: timer, job: job, dir: dir}}
   end
 
   defp start(s), do: s
 
-  defp finish(s, result) do
+  defp clear(s, result) do
     Process.cancel_timer(s.active.timer)
     File.rm_rf(s.active.dir)
-    start(%{s | active: nil, last: result})
+    %{s | active: nil, last: result}
   end
 
-  defp stop(s, reason) do
+  defp abandon(s) do
     Task.shutdown(s.active.task, :brutal_kill)
-    finish(s, {:error, reason})
+    clear(s, {:error, :cancelled})
+  end
+
+  defp finish(%{active: active} = s, result) do
+    result = if result == {:error, :unreferenced}, do: :unreferenced, else: result
+
+    :ok =
+      Queue.finish(
+        active.id,
+        active.job,
+        result,
+        System.monotonic_time(:millisecond) - active.since
+      )
+
+    start(clear(s, if(result == :planned, do: :ok, else: result)))
   end
 
   @impl true
   def handle_info(:expire, s) do
     prune()
     Process.send_after(self(), :expire, 60_000)
-    {:noreply, s}
+    {:noreply, start(s)}
   end
 
-  def handle_info({:timeout, ref}, %{active: %{task: %{ref: ref}}} = s),
-    do: {:noreply, stop(s, :timeout)}
+  def handle_info({:timeout, ref}, %{active: %{task: %{ref: ref}}} = s) do
+    Task.shutdown(s.active.task, :brutal_kill)
+    {:noreply, finish(s, {:error, :timeout})}
+  end
 
   def handle_info({ref, result}, %{active: %{task: %{ref: ref}}} = s) do
     Process.demonitor(ref, [:flush])
-
-    case result do
-      {:jobs, jobs} ->
-        next = Enum.reduce(jobs, finish(s, :ok), fn job, acc -> elem(add(acc, job), 1) end)
-        {:noreply, next}
-
-      _ ->
-        {:noreply, finish(s, result)}
-    end
+    {:noreply, finish(s, result)}
   end
 
   def handle_info({:DOWN, ref, _, _, _}, %{active: %{task: %{ref: ref}}} = s),
@@ -208,29 +267,25 @@ defmodule Kitsunebi.Updates do
 
   def handle_info(_, s), do: {:noreply, s}
 
-  # A public catalogue requires live references to both objects.
-  # Private namespaces use their existing passport-based policy.
-  defp referenced?(ns, hash), do: match?({:ok, %{refs: n}} when n > 0, Store.stat(ns, hash))
-
-  defp generate({ns, a, b, :release}, _) do
-    with {:ok, plan} <- Kitsunebi.UpdatePlan.compare(ns, a, b) do
-      jobs =
-        for %{source: {prev, _}, target: {hash, size}, route: :full} <- plan.entries,
-            size > 84,
-            do: {ns, prev, hash, :auto_delta}
-
-      {:jobs, Enum.take(jobs, option(:queue, 64))}
-    end
-  end
-
-  # Check after queueing, before copying either blob or starting the worker.
-  defp generate({ns, a, b, :auto_delta}, dir) do
-    if Store.public?(ns) and not (referenced?(ns, a) and referenced?(ns, b)) do
-      :unreferenced
+  defp perform(id, {ns, a, b, :release}, _) do
+    with true <- Queue.live?(&Index.query/2, id),
+         {:ok, plan} <- Kitsunebi.UpdatePlan.compare(ns, a, b) do
+      Queue.stage(id, ns, plan.entries)
     else
-      generate({ns, a, b, :delta}, dir)
+      false -> :unreferenced
+      _ -> {:error, :plan}
     end
   end
+
+  defp perform(id, {ns, a, b, :auto_delta}, dir) do
+    cond do
+      not Queue.allowed?(&Index.query/2, id, ns, a, b) -> :unreferenced
+      match?({:ok, _, %{artifacts: %{"knd1" => _}}}, lookup(ns, a, b)) -> :cached
+      true -> delta(ns, a, b, :delta, dir, id)
+    end
+  end
+
+  defp perform(_, job, dir), do: generate(job, dir)
 
   defp generate({ns, b, b, :rolling}, dir) do
     {:ok, %{size: n, on_node: true}} = Store.stat(ns, b)
@@ -295,7 +350,9 @@ defmodule Kitsunebi.Updates do
     end
   end
 
-  defp generate({ns, a, b, mode}, dir) do
+  defp generate({ns, a, b, mode}, dir), do: delta(ns, a, b, mode, dir, nil)
+
+  defp delta(ns, a, b, mode, dir, id) do
     {:ok, %{size: x, on_node: true}} = Store.stat(ns, a)
     {:ok, %{size: y, on_node: true}} = Store.stat(ns, b)
     # Reserve room for A, B, worst-case patch, and two bounded indexes.
@@ -332,7 +389,7 @@ defmodule Kitsunebi.Updates do
           kind == "knm1" or stat.size * 100 <= y * (100 - option(:min_saving, 15)),
           do: {kind, path, stat.size}
 
-    save(ns, a, b, entries)
+    save(ns, a, b, entries, id)
   end
 
   defp index(dir, name, ns, hash, size) do
@@ -435,7 +492,7 @@ defmodule Kitsunebi.Updates do
     end
   end
 
-  defp save(ns, a, b, entries) do
+  defp save(ns, a, b, entries, id \\ nil) do
     prune()
     cap = option(:cache_bytes, 1024 * 1024 * 1024)
     [[used]] = Index.query("SELECT coalesce(sum(size),0) FROM update_artifacts")
@@ -484,6 +541,8 @@ defmodule Kitsunebi.Updates do
         expires = now() + option(:ttl, 7 * 86400)
 
         Index.transaction(fn q ->
+          if id && !Queue.allowed?(q, id, ns, a, b), do: throw({:rollback, :unreferenced})
+
           if remove_index do
             args = [ns, blob(a), blob(b)]
             where = "ns=?1 AND a=?2 AND b=?3 AND kind='bootstrap-index'"

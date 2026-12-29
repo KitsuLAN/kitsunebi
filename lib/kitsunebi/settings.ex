@@ -44,8 +44,8 @@ defmodule Kitsunebi.Settings do
     :ok
   end
 
-  def automatic_knd1(default) do
-    case read("automatic_knd1") do
+  def automatic_knd1(default, q \\ &Index.query/2) do
+    case read("automatic_knd1", q) do
       nil -> default
       value -> value == true
     end
@@ -61,8 +61,8 @@ defmodule Kitsunebi.Settings do
     :ok
   end
 
-  defp read(name) do
-    case Index.query("SELECT value FROM settings WHERE name = ?1", [name]) do
+  defp read(name, q \\ &Index.query/2) do
+    case q.("SELECT value FROM settings WHERE name = ?1", [name]) do
       [[value]] -> Jason.decode!(value)
       [] -> nil
     end

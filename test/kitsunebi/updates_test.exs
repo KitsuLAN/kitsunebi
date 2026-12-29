@@ -46,7 +46,7 @@ defmodule Kitsunebi.UpdatesTest do
     assert {:error, :disabled} = Updates.enqueue(c.ns, c.a, c.b)
   end
 
-  defp manifest(ns, files, children) do
+  defp manifest(ns, files, children, size \\ 1_048_576) do
     save(
       ns,
       Jason.encode!(%{
@@ -55,7 +55,7 @@ defmodule Kitsunebi.UpdatesTest do
         version: "1",
         files:
           Enum.map(files, fn {path, hash} ->
-            %{path: path, size: 1_048_576, blake3: Base.encode16(hash, case: :lower)}
+            %{path: path, size: size, blake3: Base.encode16(hash, case: :lower)}
           end),
         includes: Enum.map(children, &Base.encode16(&1, case: :lower))
       })
@@ -123,8 +123,10 @@ defmodule Kitsunebi.UpdatesTest do
           files: [%{path: "file", size: 1_048_576, blake3: hex(hash)}]
         })
 
-      manifest = save(c.ns, data)
+      publish_manifest(c, save(c.ns, data), seq)
+    end
 
+    defp publish_manifest(c, manifest, seq) do
       token =
         Passport.sign(
           %{
@@ -132,8 +134,8 @@ defmodule Kitsunebi.UpdatesTest do
             "namespace" => c.name,
             "name" => "demo",
             "seq" => seq,
-            "manifest" => hex(manifest),
-            "withdrawn" => false,
+            "manifest" => manifest && hex(manifest),
+            "withdrawn" => is_nil(manifest),
             "iat" => System.system_time(:second)
           },
           c.key,
@@ -239,6 +241,169 @@ defmodule Kitsunebi.UpdatesTest do
       assert get(url).status == 404
       :ok = Updates.bootstrap(c.ns, c.a)
       assert :not_useful == wait(600)
+    end
+
+    defp transition(c) do
+      Enum.find(Updates.Queue.releases(0), &(&1.namespace == c.name))
+    end
+
+    defp command(c, id, action, scope \\ "node:settings") do
+      now = System.system_time(:second)
+
+      token =
+        Passport.sign(
+          %{"iss" => c.issuer, "action" => scope, "iat" => now, "exp" => now + 60},
+          c.key
+        )
+
+      conn(:post, "/v1/node/knd1/releases/#{id}/#{action}")
+      |> put_req_header("authorization", "Bearer " <> token)
+      |> Router.call(Router.init([]))
+    end
+
+    test "admin backfill, retry, cancellation and superseded IDs", c do
+      original = Application.get_env(:kitsunebi, :admin_issuers, [])
+      Application.put_env(:kitsunebi, :admin_issuers, [c.issuer])
+      on_exit(fn -> Application.put_env(:kitsunebi, :admin_issuers, original) end)
+      enable(automatic: false, cache_bytes: 0)
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      publish(c, c.a, 1)
+      publish(c, c.b, 2)
+      assert %{id: id, state: "available"} = transition(c)
+      assert command(c, id, "generate", "node:stats").status == 403
+      assert command(c, id, "generate").status == 202
+      assert {:error, :budget} = wait(600)
+      assert %{state: "failed", failed: 1} = transition(c)
+      enable(automatic: false, generate: false)
+      assert command(c, id, "retry").status == 409
+      enable(automatic: false)
+      assert command(c, id, "retry").status == 202
+      assert :ok = wait(600)
+      assert %{state: "done", completed: 1, failed: 0} = transition(c)
+      assert command(c, id, "retry").status == 409
+      assert {:ok, _, %{artifacts: %{"knd1" => _}}} = Updates.lookup(c.ns, c.a, c.b)
+
+      assert %{
+               statistics: %{
+                 patches: n,
+                 potential_bytes: saved,
+                 results: %{"budget" => %{count: failures}}
+               }
+             } = Updates.configuration()
+
+      assert n > 0 and saved > 0 and failures > 0
+      publish(c, c.a, 3)
+      assert command(c, id, "generate").status == 409
+      id = transition(c).id
+      # Stop dispatch while testing queue transitions independently of worker speed.
+      :ok = Supervisor.terminate_child(Kitsunebi.Supervisor, Updates)
+
+      try do
+        assert :ok = Updates.Queue.command(id, "generate")
+        assert {:error, :busy} = Updates.Queue.command(id, "generate")
+        assert :ok = Updates.Queue.command(id, "cancel")
+      after
+        {:ok, _} = Supervisor.restart_child(Kitsunebi.Supervisor, Updates)
+      end
+
+      assert %{state: "cancelled"} = transition(c)
+      publish_manifest(c, nil, 4)
+      assert is_nil(transition(c))
+      assert command(c, id, "generate").status == 409
+      assert %{running: false, queued: 0} = Updates.status()
+    end
+
+    test "priority, partial failure and retry preserve successful progress", c do
+      enable(automatic: false)
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      publish(c, c.a, 1)
+      publish(c, c.b, 2)
+      %{id: id} = transition(c)
+      alias Kitsunebi.Updates.Queue
+      :ok = Supervisor.terminate_child(Kitsunebi.Supervisor, Updates)
+
+      try do
+        assert :ok = Queue.command(id, "generate")
+        smaller = save(c.ns, :binary.copy("s", 512))
+        small = save(c.ns, :binary.copy("x", 512))
+        {^id, job} = Queue.next()
+
+        assert :planned =
+                 Queue.stage(id, c.ns, [
+                   %{source: {small, 512}, target: {smaller, 512}, route: :full},
+                   %{source: {c.a, 1_048_576}, target: {c.b, 1_048_576}, route: :full}
+                 ])
+
+        :ok = Queue.finish(id, job, :planned, 1)
+        {^id, first} = Queue.next()
+        assert first == {c.ns, c.a, c.b, :auto_delta}
+        :ok = Queue.finish(id, first, :ok, 2)
+        {^id, other} = Queue.next()
+        :ok = Queue.finish(id, other, {:error, :worker}, 3)
+        assert %{state: "failed", completed: 1, failed: 1} = transition(c)
+        :ok = Queue.command(id, "retry")
+        assert {^id, ^other} = Queue.next()
+        assert %{remaining: 1, completed: 1} = transition(c)
+        :ok = Queue.command(id, "cancel")
+      after
+        {:ok, _} = Supervisor.restart_child(Kitsunebi.Supervisor, Updates)
+      end
+    end
+
+    @tag timeout: 120_000
+    test "400 distinct targets survive restart, no truncation at queue size two", c do
+      enable(queue: 2)
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      base = for i <- 1..256, into: <<>>, do: :crypto.hash(:sha256, <<"fixture", i::32>>)
+      old = save(c.ns, base)
+
+      files =
+        for i <- 1..400 do
+          <<_::16, rest::binary>> = base
+          {Integer.to_string(i), save(c.ns, <<i::16, rest::binary>>)}
+        end
+
+      a = manifest(c.ns, Enum.map(files, fn {path, _} -> {path, old} end), [], byte_size(base))
+      b = manifest(c.ns, files, [], byte_size(base))
+      started = System.monotonic_time(:millisecond)
+      publish_manifest(c, a, 1)
+      publish_manifest(c, b, 2)
+      assert wait_for_progress(c.ns, 500)
+      :ok = Supervisor.terminate_child(Kitsunebi.Supervisor, Updates)
+      enable(generate: false)
+      {:ok, _} = Supervisor.restart_child(Kitsunebi.Supervisor, Updates)
+      assert %{running: false, queued: n} = Updates.status()
+      assert n > 0 and n < 400
+      enable(automatic: false, queue: 2)
+      :ok = Supervisor.terminate_child(Kitsunebi.Supervisor, Updates)
+      {:ok, _} = Supervisor.restart_child(Kitsunebi.Supervisor, Updates)
+      assert wait(5000) in [:ok, :cached]
+
+      [[count, bytes]] =
+        Index.query(
+          "SELECT count(*),sum(size) FROM update_artifacts WHERE ns=? AND kind='knd1'",
+          [c.ns]
+        )
+
+      assert count == 400
+      assert %{state: "done", completed: 400, remaining: 0, failed: 0} = transition(c)
+
+      IO.puts(
+        "KND1 targets=#{count} remaining_at_restart=#{n} bytes=#{bytes} elapsed_ms=#{System.monotonic_time(:millisecond) - started}"
+      )
+    end
+
+    defp wait_for_progress(_, 0), do: false
+
+    defp wait_for_progress(ns, n) do
+      case Index.query("SELECT completed FROM update_jobs WHERE ns=? AND planned=1", [ns]) do
+        [[count]] when count >= 5 ->
+          true
+
+        _ ->
+          Process.sleep(5)
+          wait_for_progress(ns, n - 1)
+      end
     end
 
     test "bundled worker waits for opt-in, disabling keeps existing patches", c do
