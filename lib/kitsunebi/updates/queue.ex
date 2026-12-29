@@ -2,6 +2,7 @@
 defmodule Kitsunebi.Updates.Queue do
   @moduledoc false
   alias Kitsunebi.Index
+  alias Kitsunebi.Updates.Policy
 
   # Only the current signed transition per release is retained. The id is
   # never reused, so a delayed admin command cannot act on a newer release.
@@ -31,6 +32,11 @@ defmodule Kitsunebi.Updates.Queue do
   defp blob(hash), do: {:blob, hash}
 
   def forget(q, ns, name) do
+    Policy.clear(q, ns, name)
+    drop_job(q, ns, name)
+  end
+
+  defp drop_job(q, ns, name) do
     q.(
       "DELETE FROM update_candidates WHERE job IN (SELECT id FROM update_jobs WHERE ns=? AND name=?)",
       [ns, name]
@@ -42,9 +48,12 @@ defmodule Kitsunebi.Updates.Queue do
   end
 
   def publication(q, ns, name, seq, old, new, automatic) do
-    forget(q, ns, name)
+    drop_job(q, ns, name)
+    if is_nil(new) or is_nil(old), do: Policy.clear(q, ns, name)
 
     if is_binary(old) and is_binary(new) and old != new do
+      Policy.remember(q, ns, name, seq, old, new)
+
       q.(
         "INSERT INTO update_jobs(ns,a,b,kind,name,seq,state) VALUES(?,?,?,'release',?,?,?)",
         [ns, blob(old), blob(new), name, seq, if(automatic, do: "pending", else: "available")]
@@ -153,20 +162,24 @@ defmodule Kitsunebi.Updates.Queue do
 
   # The head stays unplanned until all pages are durable. A crash during
   # staging simply rebuilds the incomplete pages from the two pinned graphs.
-  @insert "INSERT INTO update_candidates(job,a,b,priority) VALUES(?,?,?,?)"
+  @insert "INSERT OR IGNORE INTO update_candidates(job,a,b,priority) VALUES(?,?,?,?)"
   # Compare a bounded sample of existing FastCDC metadata. Shared chunks
   # are a hint, never a proof or a reason to discard a candidate.
   @sample """
   WITH base AS (SELECT chunk FROM object_chunks WHERE ns=?1 AND object=?2 ORDER BY idx LIMIT 16),
        target AS (SELECT chunk FROM object_chunks WHERE ns=?1 AND object=?3 ORDER BY idx LIMIT 16)
-  SELECT count(*),coalesce(sum(chunk IN (SELECT chunk FROM base)),0) FROM target
+  SELECT count(*),coalesce(sum(chunk IN (SELECT chunk FROM base)),0),
+    CASE WHEN ?4>1 THEN min(32,1+coalesce((SELECT max(hits) FROM update_usage WHERE ns=?1 AND a=?2),0)) ELSE 1 END
+    FROM target
   """
   defp priorities(ns, page) do
+    bases = Policy.limit()
+
     Index.readonly_snapshot(
       fn read ->
         for %{source: {a, x}, target: {b, y}} <- page do
-          [[n, shared]] = read.(@sample, [ns, blob(a), blob(b)])
-          {a, b, div(min(x, y) * (1 + shared), 1 + n)}
+          [[n, shared, demand]] = read.(@sample, [ns, blob(a), blob(b), bases])
+          {a, b, min(9_223_372_036_854_775_807, demand * div(min(x, y) * (1 + shared), 1 + n))}
         end
       end,
       [@sample]
@@ -346,7 +359,13 @@ defmodule Kitsunebi.Updates.Queue do
         {k, %{count: n, elapsed_ms: ms}}
       end)
 
-    %{cache_bytes: used, patches: patches, potential_bytes: saved, results: results}
+    %{
+      usage: Policy.stats(),
+      cache_bytes: used,
+      patches: patches,
+      potential_bytes: saved,
+      results: results
+    }
   end
 
   def releases(after_id) do

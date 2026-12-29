@@ -1064,12 +1064,22 @@ defmodule Kitsunebi.HTTP.Router do
         {kind, digest} ->
           case doc.artifacts[kind] do
             %{blake3: ^digest} ->
-              tree_object(
-                assign(conn, :sensitive, true),
-                Kitsunebi.Updates.storage(ns),
-                Base.decode16!(digest, case: :lower),
-                :verified
-              )
+              hash = Base.decode16!(digest, case: :lower)
+
+              reply =
+                tree_object(
+                  assign(conn, :sensitive, true),
+                  Kitsunebi.Updates.storage(ns),
+                  hash,
+                  :verified
+                )
+
+              if kind == "knd1" and conn.method == "GET" and get_req_header(conn, "range") == [] and
+                   reply.status == 200 and !reply.assigns[:stream_closed] do
+                Kitsunebi.Updates.Policy.served(ns, a, b, hash)
+              end
+
+              reply
 
             _ ->
               error(conn, 404, "not_found")
@@ -1222,7 +1232,7 @@ defmodule Kitsunebi.HTTP.Router do
     Enum.reduce_while(body, conn, fn data, conn ->
       case Traffic.chunk(conn, data) do
         {:ok, conn} -> {:cont, conn}
-        {:error, _closed} -> {:halt, conn}
+        {:error, _closed} -> {:halt, assign(conn, :stream_closed, true)}
       end
     end)
   end

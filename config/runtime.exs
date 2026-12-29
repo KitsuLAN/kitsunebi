@@ -135,6 +135,9 @@ if worker = external_worker || (File.regular?(bundled_worker) && bundled_worker)
     generate: mirror != "apply-only",
     # Existing installations explicitly configured a worker for automatic updates.
     automatic: not is_nil(external_worker),
+    bases: String.to_integer(System.get_env("KITSUNEBI_UPDATE_BASES", "1")),
+    evict: System.get_env("KITSUNEBI_UPDATE_EVICT") == "1",
+    bytes_per_ms: String.to_integer(System.get_env("KITSUNEBI_UPDATE_BYTES_PER_MS", "0")),
     cache_bytes: String.to_integer(System.get_env("KITSUNEBI_UPDATE_CACHE_BYTES", "1073741824")),
     work_bytes: String.to_integer(System.get_env("KITSUNEBI_UPDATE_WORK_BYTES", "8589934592")),
     timeout_ms: String.to_integer(System.get_env("KITSUNEBI_UPDATE_TIMEOUT_MS", "600000")),

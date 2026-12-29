@@ -532,6 +532,92 @@ defmodule Kitsunebi.UpdatesTest do
       end
     end
 
+    defp changed(c, n) do
+      data = Store.stream(c.ns, c.b, 0, 1_048_575) |> Enum.join()
+      save(c.ns, :binary.copy(<<0>>, n) <> binary_part(data, n, 1_048_576 - n))
+    end
+
+    test "direct patch across two skipped releases restores the pinned target and withdrawal clears bases",
+         c do
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      enable(bases: 3, automatic: false)
+      third = changed(c, 10)
+      fourth = changed(c, 20)
+      publish(c, c.a, 1)
+      publish(c, c.b, 2)
+      publish(c, third, 3)
+      enable(bases: 3)
+      publish(c, fourth, 4)
+      assert :ok == wait(600)
+      assert %{completed: 3, failed: 0} = transition(c)
+      assert {:ok, _, %{artifacts: %{"knd1" => patch}}} = Updates.lookup(c.ns, c.a, fourth)
+      hash = Base.decode16!(patch.blake3, case: :lower)
+      bytes = Store.stream(Updates.storage(c.ns), hash, 0, patch.size - 1) |> Enum.join()
+      assert :ok = Updates.restore(c.ns, {c.a, 1_048_576}, {fourth, 1_048_576}, {hash, bytes})
+      publish_manifest(c, nil, 5)
+      assert [] == Index.query("SELECT root FROM update_bases WHERE ns=?", [c.ns])
+    end
+
+    test "history is bounded and repeated file pairs are scheduled once", c do
+      enable(bases: 2, automatic: false)
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      first = changed(c, 100)
+      publish(c, first, 1)
+      publish(c, c.a, 2)
+      publish(c, c.a, 3)
+      enable(bases: 2)
+      publish(c, c.b, 4)
+      assert :ok == wait(600)
+      assert %{completed: 1, failed: 0} = transition(c)
+      assert :not_found == Updates.lookup(c.ns, first, c.b)
+      assert [[2]] == Index.query("SELECT count(*) FROM update_bases WHERE ns=?", [c.ns])
+    end
+
+    test "generation price can skip a release before running the worker", c do
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      enable(bytes_per_ms: 2_000_000)
+      publish(c, c.a, 1)
+      publish(c, c.b, 2)
+      assert :not_useful == wait(600)
+      assert :not_found == Updates.lookup(c.ns, c.a, c.b)
+    end
+
+    test "managed cache replaces a less efficient patch and preserves its map", c do
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      enable()
+      data = Store.stream(c.ns, c.b, 0, 1_048_575) |> Enum.join()
+      noise = for i <- 1..2048, into: <<>>, do: :crypto.hash(:sha256, <<i::32>>)
+      second = save(c.ns, noise <> binary_part(data, 65536, 1_048_576 - 65536))
+
+      third =
+        save(
+          c.ns,
+          <<1, 2>> <> binary_part(noise, 2, 65534) <> binary_part(data, 65536, 1_048_576 - 65536)
+        )
+
+      publish(c, c.a, 1)
+      publish(c, second, 2)
+      assert :ok == wait(600)
+      assert {:ok, _, %{artifacts: %{"knd1" => old}}} = Updates.lookup(c.ns, c.a, second)
+      used = Updates.configuration().statistics.cache_bytes
+      enable(evict: true, cache_bytes: used - old.size + 80)
+      publish(c, third, 3)
+      assert {:error, :budget} == wait(600)
+      assert {:ok, _, %{artifacts: %{"knd1" => ^old}}} = Updates.lookup(c.ns, c.a, second)
+      assert Updates.configuration().statistics.cache_bytes == used
+      enable(evict: true, cache_bytes: used)
+      assert :ok == Updates.command(transition(c).id, "retry")
+      assert :ok == wait(600)
+      assert {:ok, _, %{artifacts: %{"knd1" => new}}} = Updates.lookup(c.ns, second, third)
+      assert new.size < old.size
+      assert {:ok, _, %{artifacts: left}} = Updates.lookup(c.ns, c.a, second)
+      assert Map.keys(left) == ["knm1"]
+      assert Updates.configuration().statistics.cache_bytes <= used
+
+      assert {:ok, %{refs: 0}} =
+               Store.stat(Updates.storage(c.ns), Base.decode16!(old.blake3, case: :lower))
+    end
+
     test "signed releases generate isolated artifacts, verify and expire", c do
       enable()
       assert get("/v1/features/updates").resp_body == "KNU1"
@@ -540,6 +626,7 @@ defmodule Kitsunebi.UpdatesTest do
       publish(c, c.b, 2)
       assert :ok == wait(600)
       path = "/v1/public/#{hex(c.b)}/updates/#{hex(c.a)}"
+      before_usage = Updates.configuration().statistics.usage
       response = get(path)
       assert response.status == 200
       %{"artifacts" => %{"knm1" => map, "knd1" => patch}} = Jason.decode!(response.resp_body)
@@ -555,10 +642,27 @@ defmodule Kitsunebi.UpdatesTest do
         assert size == artifact["size"]
       end
 
+      url = path <> "/knd1/#{patch["blake3"]}/verified"
+
+      assert 200 ==
+               (conn(:get, url)
+                |> put_req_header("range", "bytes=0-1")
+                |> Router.call(Router.init([]))).status
+
+      usage = Updates.configuration().statistics.usage
+      assert usage.downloads == before_usage.downloads + 1
+      assert Updates.Policy.demand(c.ns, c.a) == 2
+
+      assert usage.saved_payload_bytes ==
+               before_usage.saved_payload_bytes + 1_048_576 - patch["size"]
+
       Store.unref(c.ns, c.a)
       assert get(path).status == 404
       assert get(path <> "/knd1/#{patch["blake3"]}/verified").status == 404
-      assert Updates.prune(System.system_time(:second) + 8 * 86400) >= 2
+      future = System.system_time(:second) + 8 * 86400
+      assert Updates.prune(future) >= 2
+      # Earlier cases can leave more than one batch of artifacts.
+      Stream.repeatedly(fn -> Updates.prune(future) end) |> Enum.take_while(&(&1 == 256))
 
       assert {:ok, %{refs: 0}} =
                Store.stat(Updates.storage(c.ns), Base.decode16!(patch["blake3"], case: :lower))

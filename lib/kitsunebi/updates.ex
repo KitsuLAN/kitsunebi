@@ -7,7 +7,7 @@ defmodule Kitsunebi.Updates do
   """
   use GenServer
   alias Kitsunebi.{Index, Settings, Store}
-  alias Kitsunebi.Updates.Queue
+  alias Kitsunebi.Updates.{Policy, Queue}
 
   def schema do
     Queue.schema() ++
@@ -17,7 +17,7 @@ defmodule Kitsunebi.Updates do
        hash BLOB NOT NULL, size INTEGER NOT NULL, expires INTEGER NOT NULL,
        PRIMARY KEY(ns,a,b,kind)) WITHOUT ROWID",
         "CREATE INDEX IF NOT EXISTS updates_by_target ON update_artifacts(b,a)"
-      ]
+      ] ++ Policy.schema()
   end
 
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -83,6 +83,9 @@ defmodule Kitsunebi.Updates do
       running: s.active != nil,
       queued: queued(s),
       statistics: Queue.stats(),
+      bases: Policy.limit(),
+      evict: Policy.eviction?(),
+      bytes_per_ms: Policy.price(),
       cache_limit: option(:cache_bytes, 1_073_741_824)
     }
   end
@@ -270,7 +273,15 @@ defmodule Kitsunebi.Updates do
   defp perform(id, {ns, a, b, :release}, _) do
     with true <- Queue.live?(&Index.query/2, id),
          {:ok, plan} <- Kitsunebi.UpdatePlan.compare(ns, a, b) do
-      Queue.stage(id, ns, plan.entries)
+      older =
+        Stream.flat_map(Policy.older(id), fn [base] ->
+          case Kitsunebi.UpdatePlan.compare(ns, base, b) do
+            {:ok, extra} -> extra.entries
+            _ -> []
+          end
+        end)
+
+      Queue.stage(id, ns, Stream.concat(plan.entries, older))
     else
       false -> :unreferenced
       _ -> {:error, :plan}
@@ -281,6 +292,7 @@ defmodule Kitsunebi.Updates do
     cond do
       not Queue.allowed?(&Index.query/2, id, ns, a, b) -> :unreferenced
       match?({:ok, _, %{artifacts: %{"knd1" => _}}}, lookup(ns, a, b)) -> :cached
+      Policy.uneconomic?(ns, a, b) -> :not_useful
       true -> delta(ns, a, b, :delta, dir, id)
     end
   end
@@ -353,6 +365,7 @@ defmodule Kitsunebi.Updates do
   defp generate({ns, a, b, mode}, dir), do: delta(ns, a, b, mode, dir, nil)
 
   defp delta(ns, a, b, mode, dir, id) do
+    started = System.monotonic_time(:millisecond)
     {:ok, %{size: x, on_node: true}} = Store.stat(ns, a)
     {:ok, %{size: y, on_node: true}} = Store.stat(ns, b)
     # Reserve room for A, B, worst-case patch, and two bounded indexes.
@@ -389,7 +402,21 @@ defmodule Kitsunebi.Updates do
           kind == "knm1" or stat.size * 100 <= y * (100 - option(:min_saving, 15)),
           do: {kind, path, stat.size}
 
-    save(ns, a, b, entries, id)
+    ms = max(1, System.monotonic_time(:millisecond) - started)
+    patch = List.keyfind(entries, "knd1", 0)
+    managed = id != nil and patch != nil
+
+    score =
+      if managed do
+        size = elem(patch, 2)
+        ((y - size) * Policy.demand(ns, a) - ms * Policy.price()) / size
+      end
+
+    if managed and score <= 0 do
+      :not_useful
+    else
+      save(ns, a, b, entries, {id, ms, score})
+    end
   end
 
   defp index(dir, name, ns, hash, size) do
@@ -492,7 +519,9 @@ defmodule Kitsunebi.Updates do
     end
   end
 
-  defp save(ns, a, b, entries, id \\ nil) do
+  defp save(ns, a, b, entries, policy \\ {nil, 0, nil}) do
+    {id, ms, score} = policy
+    evict = is_number(score) and Policy.eviction?()
     prune()
     cap = option(:cache_bytes, 1024 * 1024 * 1024)
     [[used]] = Index.query("SELECT coalesce(sum(size),0) FROM update_artifacts")
@@ -519,7 +548,7 @@ defmodule Kitsunebi.Updates do
       entries == [] ->
         :not_useful
 
-      bytes + used - credit > cap ->
+      bytes > cap or (bytes + used - credit > cap and not evict) ->
         {:error, :budget}
 
       true ->
@@ -542,6 +571,10 @@ defmodule Kitsunebi.Updates do
 
         Index.transaction(fn q ->
           if id && !Queue.allowed?(q, id, ns, a, b), do: throw({:rollback, :unreferenced})
+
+          if bytes + used - credit > cap do
+            Policy.make_room(q, internal, ns, a, b, bytes + used - credit - cap, score)
+          end
 
           if remove_index do
             args = [ns, blob(a), blob(b)]
@@ -570,6 +603,8 @@ defmodule Kitsunebi.Updates do
               "INSERT OR REPLACE INTO update_artifacts(ns,a,b,kind,hash,size,expires) VALUES(?,?,?,?,?,?,?)",
               args ++ [blob(hash), size, expires]
             )
+
+            if kind == "knd1", do: Policy.record(q, ns, a, b, ms, id != nil)
           end
 
           :ok
