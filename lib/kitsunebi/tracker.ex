@@ -210,6 +210,22 @@ defmodule Kitsunebi.Tracker do
   # анонсов. Сетевые пробы остаются за пределами процесса и транзакции.
   def retention_transaction(fun), do: GenServer.call(__MODULE__, {:retention, fun}, :infinity)
 
+  # Read-only discovery for a downloader with no listening port. Never
+  # publish a placeholder address or include peers of another namespace.
+  def seeds({ns, swarm}) do
+    now = System.monotonic_time(:second)
+
+    spec = [
+      {{{{ns, swarm}, :_}, :"$1", :"$2", 0, :"$3", :_, :_, :_}, [{:>, :"$3", now}],
+       [{{:"$1", :"$2"}}]}
+    ]
+
+    case :ets.select(@table, spec, 32) do
+      :"$end_of_table" -> []
+      {rows, _} -> Enum.uniq(rows)
+    end
+  end
+
   # Упорядочиваем публикацию адреса и отзыв. Проверяем поколение ещё раз
   # внутри процесса, чтобы запоздавший анонс не вернул отозванный адрес.
   def register(swarm, peer, c), do: GenServer.call(__MODULE__, {:register, swarm, peer, c})

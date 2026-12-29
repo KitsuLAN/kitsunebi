@@ -21,7 +21,7 @@ defmodule Kitsunebi.TorrentTest do
       |> Passport.sign(private)
     end
 
-    %{ns: ns, sign: sign}
+    %{ns: ns, sign: sign, issuer: issuer}
   end
 
   defp call(method, path, headers \\ [], body \\ "") do
@@ -176,6 +176,7 @@ defmodule Kitsunebi.TorrentTest do
       info_bytes = Bencode.encode(info)
 
       %{
+        hex: hex,
         swarm: grant(ctx, hex),
         v1: :crypto.hash(:sha, info_bytes),
         v2: binary_part(:crypto.hash(:sha256, info_bytes), 0, 20)
@@ -190,6 +191,32 @@ defmodule Kitsunebi.TorrentTest do
       conn = call(:get, "/v1/ns/#{ctx.ns}/swarm/#{passport}/announce?" <> query)
       {:ok, reply} = Bencode.decode(conn.resp_body)
       reply
+    end
+
+    test "read-only SDK discovery requires a public reference and fresh scoped grant", ctx do
+      key = Kitsunebi.Quota.bind(ctx.issuer, ctx.ns)
+      hash = Base.decode16!(ctx.hex, case: :lower)
+      url = "/v1/ns/#{ctx.ns}/blob/#{ctx.hex}/peers/#{Base.encode16(ctx.v1, case: :lower)}"
+      query = fn token -> call(:get, url, [{"authorization", "Bearer " <> token}]) end
+      assert query.(ctx.swarm).status == 404
+      :ok = Kitsunebi.Store.set_public(key, ctx.issuer, ctx.ns, true)
+      assert query.(ctx.swarm).status == 404
+      {:ok, _} = Kitsunebi.Store.ref(key, hash)
+      assert query.(grant(ctx, String.duplicate("a", 64))).status == 403
+      assert %{"peers" => ""} = announce(ctx, ctx.swarm, ctx.v1, String.duplicate("a", 20), 6881)
+      conn = query.(ctx.swarm)
+      assert get_resp_header(conn, "cache-control") == ["private, no-store"]
+
+      assert %{"peers" => [%{"ip" => "127.0.0.1", "port" => 6881}], "piece_length" => 262_144} =
+               Jason.decode!(conn.resp_body)
+
+      assert [_] = Kitsunebi.Tracker.peers([ctx.v1])
+      revoke = ctx.sign.(%{"action" => "cas:revoke_swarm", "epoch" => 1})
+
+      assert call(:post, "/v1/ns/#{ctx.ns}/swarm/revoke", [{"kitsunebi-passport", revoke}]).status ==
+               200
+
+      assert query.(ctx.swarm).status == 403
     end
 
     test "peers of a hybrid torrent meet whichever hash they announce", ctx do

@@ -155,6 +155,38 @@ defmodule Kitsunebi.HTTP.Router do
 
   forward("/v1/uploads", to: Resumable)
 
+  get "/v1/ns/:ns/blob/:hex/peers/:btih" do
+    conn = conn |> secure_headers() |> put_resp_header("cache-control", "private, no-store")
+    token = header_passport(conn)
+
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, <<info::binary-size(20)>>} <- Base.decode16(btih, case: :lower),
+         true <- is_binary(token),
+         {:ok, c} <- SwarmGrant.file(token, ns, hex, :file),
+         key = Quota.bind(c["iss"], ns),
+         true <- Store.public?(key),
+         {:ok, %{refs: refs, size: size}} when refs > 0 <- Store.stat(key, hash),
+         true <- {hash, info} in Torrent.by_info_hash(info),
+         peers = Tracker.seeds({key, info}),
+         {:ok, _} <- SwarmGrant.file(token, ns, hex, :file) do
+      addresses = for {ip, port} <- peers, do: %{ip: to_string(:inet.ntoa(ip)), port: port}
+
+      conn
+      |> Traffic.attach(c["iss"])
+      |> json(200, %{
+        format: "kn-peers/1",
+        root: hex,
+        size: size,
+        info_hash: btih,
+        piece_length: Torrent.piece_length(size),
+        peers: addresses
+      })
+    else
+      {:error, reason} -> deny(conn, reason)
+      _ -> error(conn, 404, "not_found")
+    end
+  end
+
   get "/v1/ns/:ns/blob/:hex/torrent" do
     torrent_file(conn, ns, hex)
   end
