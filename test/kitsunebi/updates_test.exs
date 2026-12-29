@@ -241,6 +241,17 @@ defmodule Kitsunebi.UpdatesTest do
       assert :not_useful == wait(600)
     end
 
+    test "public release skips automatic artifacts after base unref", c do
+      enable()
+      :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+      old = manifest(c.ns, [{"file", c.a}], [])
+      new = manifest(c.ns, [{"file", c.b}], [])
+      Store.unref(c.ns, c.a)
+      Updates.published(c.ns, old, new)
+      assert :unreferenced == wait(600)
+      assert :not_found = Updates.lookup(c.ns, c.a, c.b)
+    end
+
     test "nested releases and mirror replication with verified patch or full fallback", c do
       enable(mirror: true)
       :ok = Store.set_public(c.ns, c.issuer, c.name, true)
@@ -264,6 +275,12 @@ defmodule Kitsunebi.UpdatesTest do
                )
 
       path = "/v1/public/" <> hex(c.b)
+
+      enable(mirror: true, generate: false)
+      assert {:error, :disabled} = Updates.enqueue(c.ns, c.a, c.b)
+      assert {:error, :disabled} = Updates.bootstrap(c.ns, c.b)
+      assert {:error, :disabled} = Updates.rolling(c.ns, c.b)
+      assert {:error, :disabled} = Updates.range(c.ns, c.a, c.b, 0, 16384)
 
       for mode <- [:valid, :corrupt, :legacy] do
         name = c.name <> Atom.to_string(mode)
@@ -329,6 +346,7 @@ defmodule Kitsunebi.UpdatesTest do
 
         assert {:ok, %{size: 1_048_576, on_node: true}} = Store.stat(ns, c.b)
         assert :ok == wait(600)
+        assert :not_found = Updates.lookup(ns, c.a, c.b)
         Supervisor.stop(pid)
       end
     end

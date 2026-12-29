@@ -124,9 +124,12 @@ if epoch = set.("KITSUNEBI_RETENTION_EPOCH") do
 end
 
 if worker = System.get_env("KITSUNEBI_UPDATE_WORKER") do
+  mirror = System.get_env("KITSUNEBI_UPDATE_MIRROR")
+
   settings = [
     worker: worker,
-    mirror: System.get_env("KITSUNEBI_UPDATE_MIRROR") == "1",
+    mirror: mirror in ["1", "apply-only"],
+    generate: mirror != "apply-only",
     cache_bytes: String.to_integer(System.get_env("KITSUNEBI_UPDATE_CACHE_BYTES", "1073741824")),
     work_bytes: String.to_integer(System.get_env("KITSUNEBI_UPDATE_WORK_BYTES", "8589934592")),
     timeout_ms: String.to_integer(System.get_env("KITSUNEBI_UPDATE_TIMEOUT_MS", "600000")),

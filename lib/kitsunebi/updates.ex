@@ -30,6 +30,8 @@ defmodule Kitsunebi.Updates do
     end
   end
 
+  defp generate?, do: option(:generate, true) and enabled?()
+
   defp root, do: Path.join(Application.fetch_env!(:kitsunebi, :data_dir), "update-work")
   defp now, do: System.system_time(:second)
   defp blob(hash), do: {:blob, hash}
@@ -60,7 +62,7 @@ defmodule Kitsunebi.Updates do
   def status, do: GenServer.call(__MODULE__, :status)
 
   def published(ns, old, new) do
-    if enabled?() and is_binary(old) and is_binary(new) and old != new do
+    if generate?() and is_binary(old) and is_binary(new) and old != new do
       GenServer.cast(__MODULE__, {:release, ns, old, new})
     end
 
@@ -101,7 +103,7 @@ defmodule Kitsunebi.Updates do
   defp add(s, {_, a, b, _} = job) do
     cond do
       a == b and elem(job, 3) not in [:bootstrap, :rolling] -> {:unchanged, s}
-      not enabled?() -> {{:error, :disabled}, s}
+      not generate?() -> {{:error, :disabled}, s}
       job in s.queue or match?(%{job: ^job}, s.active) -> {:duplicate, s}
       length(s.queue) >= option(:queue, 64) -> {{:error, :busy}, s}
       true -> {:ok, start(%{s | queue: s.queue ++ [job]})}
@@ -165,14 +167,27 @@ defmodule Kitsunebi.Updates do
 
   def handle_info(_, s), do: {:noreply, s}
 
+  # A public catalogue requires live references to both objects.
+  # Private namespaces use their existing passport-based policy.
+  defp referenced?(ns, hash), do: match?({:ok, %{refs: n}} when n > 0, Store.stat(ns, hash))
+
   defp generate({ns, a, b, :release}, _) do
     with {:ok, plan} <- Kitsunebi.UpdatePlan.compare(ns, a, b) do
       jobs =
         for %{source: {prev, _}, target: {hash, size}, route: :full} <- plan.entries,
             size > 84,
-            do: {ns, prev, hash, :delta}
+            do: {ns, prev, hash, :auto_delta}
 
       {:jobs, Enum.take(jobs, option(:queue, 64))}
+    end
+  end
+
+  # Check after queueing, before copying either blob or starting the worker.
+  defp generate({ns, a, b, :auto_delta}, dir) do
+    if Store.public?(ns) and not (referenced?(ns, a) and referenced?(ns, b)) do
+      :unreferenced
+    else
+      generate({ns, a, b, :delta}, dir)
     end
   end
 
