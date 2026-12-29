@@ -1,5 +1,7 @@
 # Kitsunebi
 
+[KNW1 · публичные диапазоны по WebSocket](docs/wss.md)
+
 [Автоматическое создание и проверка архивов через Restic](docs/restic-service.md)
 
 [План развития и аудит зависимостей от KitsuLAN](ROADMAP.md)

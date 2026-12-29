@@ -205,6 +205,10 @@ defmodule Kitsunebi.HTTP.Router do
     tree_public(conn, hex, :pairs)
   end
 
+  get "/v1/public/ws" do
+    Kitsunebi.HTTP.WSS.upgrade(conn)
+  end
+
   get "/v1/features/ranges" do
     conn |> secure_headers() |> send_resp(200, "KNR1")
   end

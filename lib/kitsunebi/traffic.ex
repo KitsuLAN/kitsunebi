@@ -117,6 +117,17 @@ defmodule Kitsunebi.Traffic do
 
   def respond(conn, status, data), do: Plug.Conn.send_resp(conn, status, data)
 
+  # Reserve a complete bounded WebSocket message before enqueueing it.
+  def reserve_frame(issuer, size) do
+    case Bandwidth.take(issuer, "out", size) do
+      :unavailable -> :unavailable
+      ^size -> :ok
+      n -> reserve_frame(issuer, size - n)
+    end
+  end
+
+  def record_frame(issuer, size), do: record(%{assigns: %{traffic_issuer: issuer}}, 0, size)
+
   defp record(_, 0, 0), do: :ok
 
   defp record(%{assigns: %{traffic_issuer: issuer}}, up, down) do
