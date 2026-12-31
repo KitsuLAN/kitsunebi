@@ -204,6 +204,15 @@ defmodule Kitsunebi.Index do
   @doc "Строки запроса: список списков значений."
   def query(sql, params \\ []), do: dispatch(sql, params)
 
+  # The read-only WAL connections do not own the writer's temporary table.
+  @doc false
+  def live_bytes do
+    [[bytes]] =
+      GenServer.call(__MODULE__, {:query, "SELECT total FROM temp.kn_chunk_bytes", []}, :infinity)
+
+    bytes
+  end
+
   @doc """
   Функция получает запросы одной транзакции. SQL из prepared компилируется
   один раз на транзакцию. Все параметры задаются заново при каждом вызове.
@@ -259,6 +268,23 @@ defmodule Kitsunebi.Index do
             end
           )
         end)
+
+      # Only the writer mutates chunks. TEMP objects belong to this connection,
+      # roll back with the write, and are rebuilt from committed rows on restart.
+      :ok =
+        Sqlite3.execute(conn, """
+        CREATE TEMP TABLE kn_chunk_bytes (total INTEGER NOT NULL);
+        INSERT INTO kn_chunk_bytes SELECT COALESCE(SUM(size),0) FROM main.chunks;
+        CREATE TEMP TRIGGER kn_chunk_insert AFTER INSERT ON main.chunks BEGIN
+          UPDATE kn_chunk_bytes SET total = total + NEW.size;
+        END;
+        CREATE TEMP TRIGGER kn_chunk_delete AFTER DELETE ON main.chunks BEGIN
+          UPDATE kn_chunk_bytes SET total = total - OLD.size;
+        END;
+        CREATE TEMP TRIGGER kn_chunk_resize AFTER UPDATE OF size ON main.chunks BEGIN
+          UPDATE kn_chunk_bytes SET total = total - OLD.size + NEW.size;
+        END;
+        """)
 
       {:ok, conn}
     catch

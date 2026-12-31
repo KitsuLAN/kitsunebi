@@ -91,3 +91,7 @@ ASCII `KNB1` и число записей u16 от 1 до 128. Затем сле
 
 [Проверки контракта](../../test/kitsunebi/batch_test.exs) и
 [замер на 100 000 файлах](../batch-bench.md) работают через HTTP.
+
+[Очередь SDK, измерения HTTP, проверки и записи](../upload-queue-bench.md)
+
+[KNH1 для проверки наличия и прямые URL файлов KNF1](pack.md)

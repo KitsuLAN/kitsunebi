@@ -1832,4 +1832,115 @@ defmodule Kitsunebi.SnapshotsTest do
       decode_body: false
     )
   end
+
+  defp knf(name, data) do
+    size = byte_size(name)
+    off = 62 + size
+
+    <<"KNF1", 1::32, 16::32, off::32, size::16, name::binary, off::64, byte_size(data)::32,
+      Kitsunebi.Native.blake3_hash(data)::binary, data::binary>>
+  end
+
+  defp unpack(c, body, limit, root \\ nil) do
+    root = root || Base.encode16(Kitsunebi.Native.blake3_hash(body), case: :lower)
+    token = sign(c, "cas:upload", %{"max_bytes" => limit})
+
+    Req.put!(c.base <> "/packs/" <> root <> "/unpack",
+      body: body,
+      headers: [
+        {"authorization", "Bearer " <> token},
+        {"content-type", "application/octet-stream"}
+      ],
+      retry: false,
+      decode_body: false
+    )
+  end
+
+  test "unpack verifies before storage and publication switches a whole directory", c do
+    data = <<255, 0, 13, 10, 9>>
+    pack = knf("dir/мой.txt", data)
+    key = Index.ns_key(c.issuer, c.ns)
+    path = "/mounts/main/dir/" <> URI.encode("мой.txt")
+    assert unpack(c, pack, byte_size(pack) - 1).status == 413
+    assert unpack(c, pack, byte_size(pack)).status == 413
+    assert unpack(c, pack, 1000, String.duplicate("0", 64)).status == 422
+    assert unpack(c, knf("../x", data), 1000).status == 422
+    assert unpack(c, binary_part(pack, 0, byte_size(pack) - 1) <> "x", 1000).status == 422
+    assert Store.stat(key, Kitsunebi.Native.blake3_hash(data)) == :not_found
+    res = unpack(c, pack, 1000)
+    assert res.status == 201
+    root = json(res)["manifest"]
+    assert Store.stat(key, Kitsunebi.Native.blake3_hash(pack)) == :not_found
+    assert call(c, path, read(c)).status == 404
+    assert post(c, "main", root, 0, "create").status == 201
+    assert call(c, path, nil).status in [401, 403]
+    assert call(c, path, read(c, "other")).status in [401, 403]
+    assert call(c, path, read(c)).body == data
+    assert call(c, path, read(c), :head).headers["content-length"] == ["5"]
+
+    range =
+      Req.get!(c.base <> path,
+        headers: [{"authorization", "Bearer " <> read(c)}, {"range", "bytes=1-2"}],
+        decode_body: false
+      )
+
+    assert {range.status, range.body} == {206, <<0, 13>>}
+    next = json(unpack(c, knf("dir/мой.txt", "new"), 1000))["manifest"]
+    assert post(c, "main", next, 0, "stale").status == 409
+    assert post(c, "main", next, 1, "switch").status == 201
+    assert call(c, path, read(c)).body == "new"
+    assert call(c, path <> "?revision=1", read(c)).body == data
+    assert post(c, "main", 1, 2, "restore").status == 201
+    assert call(c, path, read(c)).body == data
+  end
+
+  test "public mounted KNF follows a signed live pointer", c do
+    pack = knf("dir/file", "original")
+    h = upload(c, pack)
+
+    root =
+      upload(
+        c,
+        Jason.encode!(%{
+          format: "kitsunebi-release/1",
+          name: "knf-mount",
+          version: h,
+          files: [%{path: "mount.knf", size: byte_size(pack), blake3: h}]
+        })
+      )
+
+    ns = Index.ns_key(c.issuer, c.ns)
+    Store.set_public(ns, c.issuer, c.ns, true)
+    for hex <- [root, h], do: Store.ref(ns, Base.decode16!(hex, case: :lower))
+
+    point = fn seq, target ->
+      Passport.sign(
+        %{
+          "iss" => c.issuer,
+          "namespace" => c.ns,
+          "name" => "assets",
+          "seq" => seq,
+          "manifest" => target,
+          "withdrawn" => is_nil(target),
+          "iat" => System.system_time(:second)
+        },
+        c.key,
+        "kitsunebi-release"
+      )
+      |> Kitsunebi.Release.put()
+    end
+
+    url =
+      String.replace_suffix(
+        c.base,
+        "/ns/" <> c.ns,
+        "/public/mounts/" <> c.issuer <> "/" <> c.ns <> "/assets/dir/file"
+      )
+
+    assert Req.get!(url).status == 404
+    point.(1, root)
+    assert Req.get!(url).body == "original"
+    point.(2, nil)
+    assert Req.get!(url).status == 404
+  end
 end

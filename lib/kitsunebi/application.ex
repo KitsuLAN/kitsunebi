@@ -40,6 +40,7 @@ defmodule Kitsunebi.Application do
         Kitsunebi.Mirror,
         {Kitsunebi.Traffic, Application.get_env(:kitsunebi, :traffic_dir, data_dir)},
         {Kitsunebi.Bandwidth, Application.get_env(:kitsunebi, :traffic_dir, data_dir)},
+        Kitsunebi.HTTP.Mount,
         {Registry, keys: :unique, name: Kitsunebi.HTTP.Ranges},
         {Registry, keys: :duplicate, name: Kitsunebi.SnapshotEvents}
       ] ++

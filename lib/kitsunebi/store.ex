@@ -835,10 +835,7 @@ defmodule Kitsunebi.Store do
   end
 
   @doc "Сколько байтов кусков лежит на узле — то, что останется после компакции."
-  def live_bytes do
-    [[bytes]] = Index.query("SELECT COALESCE(SUM(size), 0) FROM chunks")
-    bytes
-  end
+  defdelegate live_bytes(), to: Index
 
   defdelegate releasable(now), to: Replication
   defdelegate without_torrent(now), to: Replication

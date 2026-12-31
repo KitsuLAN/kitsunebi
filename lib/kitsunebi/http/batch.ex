@@ -41,6 +41,83 @@ defmodule Kitsunebi.HTTP.Batch do
     end
   end
 
+  @presence_limit 4096
+  def present(conn, claims) do
+    conn = Traffic.attach(conn, claims["iss"])
+
+    if get_req_header(conn, "content-type") == [@type_name] do
+      limit = 6 + 32 * @presence_limit
+
+      case read_batch(conn, limit + 1, []) do
+        {:ok, <<"KNH1", n::16, raw::binary>> = request, conn}
+        when n in 1..@presence_limit and byte_size(raw) == 32 * n ->
+          hashes = for <<hash::binary-size(32) <- raw>>, do: hash
+
+          if Enum.all?(
+               hashes,
+               &match?({:ok, _}, Passport.download_object(claims, claims["namespace"], &1))
+             ) do
+            ns = Kitsunebi.Index.ns_key(claims["iss"], claims["namespace"])
+
+            found =
+              hashes
+              |> Enum.uniq()
+              |> Enum.chunk_every(256)
+              |> Enum.flat_map(&present_in_index(ns, &1))
+              |> MapSet.new()
+
+            bits =
+              for h <- hashes,
+                  into: <<>>,
+                  do: if(MapSet.member?(found, h), do: <<1::1>>, else: <<0::1>>)
+
+            padding = rem(8 - rem(n, 8), 8)
+
+            conn
+            |> put_resp_content_type(@type_name, nil)
+            |> Traffic.respond(
+              200,
+              <<"KNH1", n::16, Native.blake3_hash(request)::binary, bits::bitstring,
+                0::size(padding)>>
+            )
+          else
+            error(conn, 403, "passport_forbidden")
+          end
+
+        {:more, _, conn} ->
+          error(conn, 413, "batch_limit")
+
+        {:ok, body, conn} when byte_size(body) > limit ->
+          error(conn, 413, "batch_limit")
+
+        {:error, :bandwidth_unavailable} ->
+          Traffic.unavailable(conn)
+
+        _ ->
+          error(conn, 400, "batch_format")
+      end
+    else
+      error(conn, 415, "unsupported_media_type")
+    end
+  end
+
+  defp present_in_index(ns, hashes) do
+    params = Enum.map_join(hashes, ",", fn _ -> "?" end)
+
+    sql = """
+    SELECT o.hash FROM objects AS o
+    WHERE o.ns=? AND o.on_node=1 AND o.hash IN (#{params})
+      AND (o.size=0 OR EXISTS (SELECT 1 FROM object_chunks m
+        WHERE m.ns=o.ns AND m.object=o.hash AND m.idx=0))
+      AND NOT EXISTS (SELECT 1 FROM object_chunks m
+        LEFT JOIN chunks c ON c.hash=m.chunk
+        LEFT JOIN damaged d ON d.chunk=m.chunk
+        WHERE m.ns=o.ns AND m.object=o.hash AND (d.chunk IS NOT NULL OR c.hash IS NULL))
+    """
+
+    for [hash] <- Kitsunebi.Index.query(sql, [ns | Enum.map(hashes, &{:blob, &1})]), do: hash
+  end
+
   defp read_batch(conn, left, acc) do
     case Traffic.read_body(conn, length: left, read_length: left) do
       {:more, part, next} when byte_size(part) < left and byte_size(part) > 0 ->

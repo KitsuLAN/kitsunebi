@@ -26,6 +26,8 @@ defmodule Kitsunebi.BatchTest do
 
     %{
       ns: Index.ns_key(issuer, ns),
+      issuer: issuer,
+      name: ns,
       base: "http://127.0.0.1:#{port}/v1/ns/#{ns}",
       sign: sign,
       up: sign.(%{"action" => "cas:upload", "max_bytes" => 2_097_152}),
@@ -60,6 +62,162 @@ defmodule Kitsunebi.BatchTest do
     assert response.status == 200
     assert response.headers["cache-control"] == ["private, no-store"]
     response.body
+  end
+
+  defp single_pack(name, data) do
+    size = byte_size(name)
+    off = 16 + 46 + size
+
+    <<"KNF1", 1::32, 16::32, off::32, size::16, name::binary, off::64, byte_size(data)::32,
+      hash(data)::binary, data::binary>>
+  end
+
+  test "KNF1 file URLs inherit access and range semantics from the container", c do
+    data = "hello, world!"
+    packed = single_pack("dir/мой файл", data)
+    root = hex(packed)
+    batch(c, "upload", c.up, [put(packed)])
+    path = "/blob/" <> root <> "/files/dir/" <> URI.encode("мой файл")
+    scoped = c.sign.(%{"action" => "cas:download", "resource" => "blake3:" <> root})
+    other = c.sign.(%{"action" => "cas:download", "resource" => "blake3:" <> hex(data)})
+    url = c.base <> path
+
+    get = fn method, headers ->
+      Req.request!(
+        url: url,
+        method: method,
+        headers: [{"authorization", "Bearer " <> scoped} | headers],
+        decode_body: false,
+        retry: false,
+        redirect: false
+      )
+    end
+
+    assert request(c, path, nil, "", :get).status == 401
+    assert request(c, path, other, "", :get).status == 403
+    assert request(c, path <> "/bad", other, "", :get).status == 403
+    assert request(c, path <> "x", scoped, "", :get).status == 404
+    assert request(c, "/blob/" <> root <> "/files/%2E%2E/test", scoped, "", :get).status == 404
+    resp = get.(:get, [])
+    assert resp.status == 200 and resp.body == data
+    assert resp.headers["content-length"] == ["13"]
+    [etag] = resp.headers["etag"]
+    assert etag == "\"" <> hex(data) <> "\""
+    assert get.(:get, [{"if-none-match", etag}]).status == 304
+    head = get.(:head, [])
+    assert head.status == 200 and head.body == "" and head.headers["content-length"] == ["13"]
+    partial = get.(:get, [{"range", "bytes=7-11"}])
+    assert partial.status == 206 and partial.body == "world"
+    assert partial.headers["content-range"] == ["bytes 7-11/13"]
+    assert get.(:get, [{"range", "bytes=-3"}]).body == "ld!"
+    assert get.(:get, [{"range", "bytes=13-"}]).status == 416
+    public = String.replace(url, "/v1/ns/" <> c.name <> "/blob/", "/v1/public/")
+    read = fn -> Req.get!(public, decode_body: false, retry: false) end
+    assert read.().status == 404
+    :ok = Store.set_public(c.ns, c.issuer, c.name, true)
+    assert read.().status == 404
+    Store.ref(c.ns, hash(packed))
+    assert read.().body == data
+    Store.unref(c.ns, hash(packed))
+    assert read.().status == 404
+  end
+
+  test "KNF1 rejects malformed references and mismatched payloads before serving", c do
+    empty = single_pack("x", "")
+    good = single_pack("x", "ok")
+    malformed = <<"KNF1", 1::32, 16::32, 99_999_999::32>>
+
+    aliased =
+      <<"KNF1", 1::32, 16::32, 63::32, 1::16, "x", 0::64, 4::32, hash("KNF1")::binary, "data">>
+
+    corrupt = binary_part(good, 0, byte_size(good) - 2) <> "no"
+
+    for {packed, code} <- [{empty, 200}, {malformed, 404}, {aliased, 404}, {corrupt, 503}] do
+      batch(c, "upload", c.up, [put(packed)])
+      result = request(c, "/blob/" <> hex(packed) <> "/files/x", c.read, "", :get)
+      assert result.status == code
+      assert result.body == ""
+    end
+  end
+
+  test "KNH1 checks both grants and every hash, excludes damage and preserves positions", c do
+    file = :crypto.strong_rand_bytes(256)
+    hashes = [hash(file), hash("absent"), hash(file), hash("")]
+    body = IO.iodata_to_binary(["KNH1", <<4::16>>, hashes])
+    prefix = <<"KNH1", 4::16, hash(body)::binary>>
+
+    post = fn read, upload, data ->
+      Req.post!(c.base <> "/batch/present",
+        headers: [
+          {"authorization", "Bearer " <> read},
+          {"kitsunebi-passport", upload},
+          {"content-type", "application/octet-stream"}
+        ],
+        body: data,
+        retry: false,
+        redirect: false,
+        decode_body: false
+      )
+    end
+
+    assert request(c, "/batch/present", c.up, body).status == 401
+    {pub, key} = :crypto.generate_key(:eddsa, :ed25519)
+    issuer = Passport.issuer(pub)
+    Application.put_env(:kitsunebi, :trusted_issuers, [issuer, c.issuer])
+    now = System.system_time(:second)
+
+    foreign =
+      Passport.sign(
+        %{
+          "iss" => issuer,
+          "namespace" => c.name,
+          "action" => "cas:upload",
+          "max_bytes" => 1,
+          "iat" => now,
+          "exp" => now + 120
+        },
+        key
+      )
+
+    assert post.(c.read, foreign, body).status == 403
+    assert post.(c.up, c.up, body).status == 403
+    assert post.(c.read, c.read, body).status == 403
+    scoped = c.sign.(%{"action" => "cas:download", "resource" => "blake3:" <> hex(file)})
+    assert post.(scoped, c.up, body).status == 403
+    assert post.(c.read, c.up, body).body == prefix <> <<0>>
+    batch(c, "upload", c.up, [put(file), put("")])
+    response = post.(c.read, c.up, body)
+    assert response.headers["cache-control"] == ["private, no-store"]
+    assert response.body == prefix <> <<0xB0>>
+    assert post.(scoped, c.up, body).status == 403
+
+    for bad <- [<<"KNH1", 0::16>>, body <> <<0>>, <<"KNH1", 5::16>>] do
+      assert post.(c.read, c.up, bad).status == 400
+    end
+
+    full = <<"KNH1", 4096::16, :binary.copy(hash(file), 4096)::binary>>
+
+    assert post.(c.read, c.up, full).body ==
+             <<"KNH1", 4096::16, hash(full)::binary, :binary.copy(<<255>>, 512)::binary>>
+
+    assert post.(c.read, c.up, full <> hash(file)).status == 413
+
+    Index.query(
+      "INSERT INTO damaged(chunk,found_at) SELECT chunk,1 FROM object_chunks WHERE ns=? AND object=?",
+      [c.ns, {:blob, hash(file)}]
+    )
+
+    try do
+      assert post.(c.read, c.up, body).body == prefix <> <<0x10>>
+    after
+      Index.query(
+        "DELETE FROM damaged WHERE chunk IN (SELECT chunk FROM object_chunks WHERE ns=? AND object=?)",
+        [c.ns, {:blob, hash(file)}]
+      )
+    end
+
+    Index.query("UPDATE objects SET on_node=0 WHERE ns=? AND hash=?", [c.ns, {:blob, hash(file)}])
+    assert post.(c.read, c.up, body).body == prefix <> <<0x10>>
   end
 
   test "mixed upload, selective retry, duplicate keys and single object interchange", c do

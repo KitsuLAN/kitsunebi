@@ -109,6 +109,69 @@ defmodule Kitsunebi.HTTP.Router do
     send_resp(conn, 200, "ok")
   end
 
+  match "/v1/ns/:ns/mounts/:branch/*parts", via: [:get, :head] do
+    conn =
+      conn
+      |> secure_headers()
+      |> put_resp_header("cache-control", "private, no-store")
+      |> fetch_query_params()
+
+    with {:ok, claims} <- Passport.snapshot(header_passport(conn), "snapshot:read", ns, branch) do
+      key = Index.ns_key(claims["iss"], ns)
+
+      case Map.get(conn.query_params, "revision", "0") do
+        rev when is_binary(rev) and byte_size(rev) <= 19 ->
+          serve_mount(
+            private_cache(conn, claims),
+            Kitsunebi.HTTP.Mount.private(key, branch, rev, parts)
+          )
+
+        _ ->
+          send_resp(conn, 400, "")
+      end
+    else
+      {:error, why} -> deny(conn, why)
+    end
+  end
+
+  match "/v1/public/mounts/:issuer/:ns/:name/*parts", via: [:get, :head] do
+    conn
+    |> secure_headers()
+    |> put_resp_header("cache-control", "no-store")
+    |> Traffic.attach(issuer)
+    |> assign(:sensitive, true)
+    |> serve_mount(Kitsunebi.HTTP.Mount.public(issuer, ns, name, parts))
+  end
+
+  put "/v1/ns/:ns/packs/:hex/unpack" do
+    with {:ok, root} <- parse_hash(hex),
+         {:ok, %{"max_bytes" => max} = claims} when is_integer(max) and max > 0 <-
+           Passport.verify(header_passport(conn), "cas:upload", ns, nil) do
+      Kitsunebi.HTTP.PackImport.handle(secure_headers(conn), root, claims)
+    else
+      :bad_hash -> send_resp(conn, 400, "")
+      {:error, reason} -> deny(conn, reason)
+      _ -> deny(conn, :forbidden)
+    end
+  end
+
+  post "/v1/ns/:ns/batch/present" do
+    conn = conn |> secure_headers() |> put_resp_header("cache-control", "private, no-store")
+
+    with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
+         [upload] <- get_req_header(conn, "kitsunebi-passport"),
+         {:ok, %{"action" => "cas:download", "iss" => issuer} = read} <-
+           Passport.download_grant(token, ns),
+         {:ok, %{"iss" => ^issuer, "max_bytes" => max}} when is_integer(max) and max > 0 <-
+           Passport.verify(upload, "cas:upload", ns, nil) do
+      Kitsunebi.HTTP.Batch.present(conn, read)
+    else
+      {:error, reason} -> deny(conn, reason)
+      {:ok, _} -> deny(conn, :forbidden)
+      _ -> deny(conn, :invalid)
+    end
+  end
+
   post "/v1/ns/:ns/batch/upload" do
     batch(conn, ns, :upload)
   end
@@ -135,6 +198,28 @@ defmodule Kitsunebi.HTTP.Router do
     else
       :no_limit -> error(conn, 403, "passport_forbidden")
       {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  match "/v1/ns/:ns/blob/:hex/files/*parts", via: [:get, :head] do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, claims} <- authorize(conn, "cas:download", ns, hash) do
+      serve_entry(private_cache(conn, claims), Quota.bind(claims["iss"], ns), hash, parts)
+    else
+      :bad_hash -> send_resp(conn, 404, "")
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  match "/v1/public/:hex/files/*parts", via: [:get, :head] do
+    with {:ok, hash} <- parse_hash(hex),
+         {:ok, ns} <- Store.public_ns(hash) do
+      conn
+      |> Traffic.attach(Traffic.public(hash))
+      |> assign(:public, true)
+      |> serve_entry(ns, hash, parts)
+    else
+      _ -> conn |> secure_headers() |> send_resp(404, "")
     end
   end
 
@@ -841,6 +926,52 @@ defmodule Kitsunebi.HTTP.Router do
       {conn, _left} = Process.delete(:kitsunebi_swarm)
       conn
     end
+  end
+
+  defp serve_entry(conn, ns, hash, parts) do
+    with {:ok, %{on_node: true} = info} <- Store.stat(ns, hash),
+         {:ok, data, digest} <- Kitsunebi.HTTP.Pack.fetch(ns, hash, info.size, parts) do
+      keep_downloaded(hash, info)
+      send_member(conn, data, digest)
+    else
+      :not_found ->
+        conn |> secure_headers() |> send_resp(404, "")
+
+      _ ->
+        conn
+        |> secure_headers()
+        |> put_resp_header("cache-control", "no-store")
+        |> send_resp(503, "")
+    end
+  end
+
+  defp serve_mount(conn, {:ok, h, info, data, digest, revision}) do
+    keep_downloaded(h, info)
+
+    conn
+    |> put_resp_header("kitsunebi-revision", Integer.to_string(revision))
+    |> send_member(data, digest)
+  end
+
+  defp serve_mount(conn, :not_found), do: send_resp(conn, 404, "")
+  defp serve_mount(conn, :unavailable), do: send_resp(conn, 503, "")
+
+  defp send_member(conn, data, digest) do
+    etag = ~s("#{Base.encode16(digest, case: :lower)}")
+    member = %{size: byte_size(data), mime: Mime.sniff(data)}
+
+    selection =
+      if etag in get_req_header(conn, "if-none-match"),
+        do: :cached,
+        else: range(get_req_header(conn, "range"), member.size)
+
+    body =
+      case selection do
+        {first, last} -> [binary_part(data, first, last - first + 1)]
+        _ -> [data]
+      end
+
+    send_file_range(conn, member, etag, selection, body)
   end
 
   defp send_file_range(conn, info, etag, selection, body) do
@@ -1582,7 +1713,7 @@ defmodule Kitsunebi.HTTP.Router do
     |> Traffic.respond(status, Jason.encode!(body))
   end
 
-  @exposed_headers "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit, kitsunebi-blob-size, kitsunebi-verified-range, retry-after"
+  @exposed_headers "content-length, content-range, kitsunebi-error, etag, location, upload-offset, upload-complete, upload-length, upload-limit, kitsunebi-blob-size, kitsunebi-revision, kitsunebi-verified-range, retry-after"
 
   # Публичное (Р307) читает любая страница: только чтение и без учётных данных.
   defp cors(%{path_info: ["v1", "public" | _]} = conn, _opts) do
