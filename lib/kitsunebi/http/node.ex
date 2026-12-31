@@ -317,6 +317,38 @@ defmodule Kitsunebi.HTTP.Node do
     end
   end
 
+  get "/resources" do
+    with {:ok, _} <- authorize(conn, "node:settings") do
+      json(conn, 200, Kitsunebi.Resources.report())
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  post "/resources/reload" do
+    with {:ok, _} <- authorize(conn, "node:settings") do
+      case Kitsunebi.Resources.reload() do
+        {:ok, report} -> json(conn, 200, report)
+        {:error, msg} -> json(conn, 400, %{error: "bad_config", detail: msg})
+      end
+    else
+      {:error, reason} -> deny(conn, reason)
+    end
+  end
+
+  put "/resources" do
+    with {:ok, _} <- authorize(conn, "node:settings"),
+         {:ok, body, conn} <- Plug.Conn.read_body(conn, length: 4096),
+         {:ok, params} <- Jason.decode(body),
+         {:ok, result} <- Kitsunebi.Resources.configure(params) do
+      json(conn, 200, result)
+    else
+      :file_managed -> error(conn, 409, "file_managed")
+      {:error, reason} when reason in [:invalid, :expired, :forbidden] -> deny(conn, reason)
+      _ -> error(conn, 400, "bad_request")
+    end
+  end
+
   get "/settings" do
     with {:ok, _} <- authorize(conn, "node:settings") do
       json(conn, 200, Stats.settings())

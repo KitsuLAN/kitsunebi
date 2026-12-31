@@ -123,6 +123,54 @@ defmodule Kitsunebi.VerifiedTest do
     end
   end
 
+  test "the grouped stream matches the previous wire bytes and stops at the first run", ctx do
+    size = 2 * 1024 * 1024 + 731
+    data = :crypto.strong_rand_bytes(size)
+    root = upload(ctx, ctx.ns, data) |> Base.decode16!(case: :lower)
+    ns = Index.ns_key(ctx.issuer, ctx.ns)
+
+    [[count]] =
+      Index.query(
+        "SELECT count(*) FROM object_chunks WHERE ns=?1 AND object=?2",
+        [ns, {:blob, root}]
+      )
+
+    for {first, last} <- [{0, size - 1}, {16377, 1_356_777}, {size - 731, size - 1}] do
+      {:ok, reply} = Kitsunebi.Verified.encode(ns, root, size, first, last)
+      Process.put(:verified_reference, true)
+
+      {:ok, old} =
+        try do
+          Kitsunebi.Verified.encode(ns, root, size, first, last)
+        after
+          Process.delete(:verified_reference)
+        end
+
+      parts = Enum.to_list(reply.body)
+      assert Enum.all?(parts, &(IO.iodata_length(&1) > 0))
+      assert IO.iodata_length(parts) == reply.length
+      assert IO.iodata_to_binary(parts) == IO.iodata_to_binary(Enum.to_list(old.body))
+
+      if first == 0 do
+        assert length(parts) == count + 1
+        :ets.new(:install_bench, [:named_table])
+        :ets.insert(:install_bench, {:reads, 0, 0})
+        Process.put(:install_bench, true)
+
+        try do
+          assert [<<^size::little-64>>] = Enum.take(reply.body, 1)
+          assert [{:reads, 0, 0}] = :ets.lookup(:install_bench, :reads)
+          assert [_, _] = Enum.take(reply.body, 2)
+          assert [{:reads, 1, n}] = :ets.lookup(:install_bench, :reads)
+          assert n > 0 and n < size
+        after
+          Process.delete(:install_bench)
+          :ets.delete(:install_bench)
+        end
+      end
+    end
+  end
+
   test "the size proof proves the true size by the address alone", ctx do
     for size <- [0, 1, 1025, @group, @group + 1, 300_000] do
       data = :crypto.strong_rand_bytes(size)

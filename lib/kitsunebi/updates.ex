@@ -467,6 +467,7 @@ defmodule Kitsunebi.Updates do
         up =
           File.stream!(Path.join(dir, "b"), 262_144, [])
           |> Enum.reduce(Store.upload(ns, y), fn block, acc ->
+            Kitsunebi.Resources.take("write_bps", byte_size(block))
             {:ok, next} = Store.feed(acc, block)
             next
           end)

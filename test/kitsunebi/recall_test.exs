@@ -51,6 +51,15 @@ defmodule Kitsunebi.FakePeer do
   defp reply_status(conn, status), do: json(conn, status)
 
   post "/recall" do
+    Agent.update(
+      :fake_peer,
+      &Map.put(
+        &1,
+        :limits,
+        {conn.body_params["background_down"], conn.body_params["background_up"]}
+      )
+    )
+
     note({:recall, conn.body_params["hash"], conn.body_params["peers"]})
 
     if conn.body_params["swarm"] == Map.get(state(), :rejected) and
@@ -572,5 +581,41 @@ defmodule Kitsunebi.RecallTest do
     assert eventually(fn -> on_node?(ctx, ctx.ns, hash) end)
     assert download(ctx, ctx.ns, hex).resp_body == bytes
     refute Recall.active_swarm?(other)
+  end
+
+  test "background repair uses a paced worker and restores verified data", ctx do
+    alias Kitsunebi.Resources
+    on_exit(fn -> Resources.configure(nil) end)
+    {:ok, _} = Resources.configure(%{"profile" => "cdn", "write_bps" => 524_288})
+    bytes = :crypto.strong_rand_bytes(300_000)
+    {hex, hash, swarm} = released(ctx, ctx.ns, bytes)
+    seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 1)
+    path = Path.join([ctx.recall_dir, hex, "file.bin"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, bytes)
+    assert {:stream, _} = Recall.serve(hash, :repair)
+    assert Agent.get(:fake_peer, & &1.limits) == {2_097_152, 1_048_576}
+    Agent.update(:fake_peer, &%{&1 | done: MapSet.put(&1.done, hex)})
+    assert eventually(fn -> on_node?(ctx, ctx.ns, hash) end)
+    assert Resources.report().granted_bytes["write_bps"] == byte_size(bytes)
+  end
+
+  test "an interactive request promotes a running repair", ctx do
+    alias Kitsunebi.Resources
+    on_exit(fn -> Resources.configure(nil) end)
+    {:ok, _} = Resources.configure(%{"profile" => "cdn"})
+    bytes = :crypto.strong_rand_bytes(300_000)
+    {hex, hash, swarm} = released(ctx, ctx.ns, bytes)
+    seed(Index.ns_key(ctx.issuer, ctx.ns), swarm, 1)
+    path = Path.join([ctx.recall_dir, hex, "file.bin"])
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, bytes)
+    assert {:stream, _} = Recall.serve(hash, :repair)
+    assert Agent.get(:fake_peer, & &1.limits) == {2_097_152, 1_048_576}
+    assert {:stream, _} = Recall.serve(hash)
+    assert Agent.get(:fake_peer, & &1.limits) == {0, 0}
+    Agent.update(:fake_peer, &%{&1 | done: MapSet.put(&1.done, hex)})
+    assert eventually(fn -> on_node?(ctx, ctx.ns, hash) end)
+    assert Resources.report().granted_bytes == %{}
   end
 end

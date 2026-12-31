@@ -14,6 +14,7 @@ defmodule Kitsunebi.Application do
     children =
       [
         {Kitsunebi.Index, path: Path.join(data_dir, "index.sqlite3")},
+        Kitsunebi.Resources,
         # Хранилище S3 (Р345): отдача шардов фоном и кеш прочитанных кусков.
         {Task.Supervisor, name: Kitsunebi.Shards.Tasks},
         Kitsunebi.Shards.Cache,
@@ -29,6 +30,7 @@ defmodule Kitsunebi.Application do
         Kitsunebi.Probe.Scheduler,
         # Возврат отпущенных копий из роя через пира узла (Ш6д).
         Kitsunebi.Recall,
+        {Task.Supervisor, name: Kitsunebi.Recall.Tasks},
         Kitsunebi.Replenish,
         # Фоновая проверка диска (Р301).
         Kitsunebi.Scrub,
@@ -40,7 +42,9 @@ defmodule Kitsunebi.Application do
         {Kitsunebi.Bandwidth, Application.get_env(:kitsunebi, :traffic_dir, data_dir)},
         {Registry, keys: :unique, name: Kitsunebi.HTTP.Ranges},
         {Registry, keys: :duplicate, name: Kitsunebi.SnapshotEvents}
-      ] ++ reports() ++ Kitsunebi.Resumable.child_specs() ++ http()
+      ] ++
+        Kitsunebi.ChunkCache.children() ++
+        reports() ++ Kitsunebi.Resumable.child_specs() ++ http() ++ Kitsunebi.Lan.children()
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: Kitsunebi.Supervisor)
   end

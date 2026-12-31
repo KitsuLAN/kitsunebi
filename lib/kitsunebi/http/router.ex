@@ -94,8 +94,11 @@ defmodule Kitsunebi.HTTP.Router do
   # Настоящий адрес клиента за краем KitsuLAN (Ш7б) — до трекера и всего, что смотрит на адрес.
   plug(Kitsunebi.HTTP.ClientAddress)
   plug(:cors)
+  plug(:observe_resources)
   plug(:match)
   plug(:dispatch)
+
+  defp observe_resources(conn, opts), do: Kitsunebi.Resources.call(conn, opts)
 
   # `Upload-Limit` в ответе OPTIONS — знак, что узел принимает загрузки по частям (draft-16 § 5.2).
   options _ do
@@ -673,7 +676,15 @@ defmodule Kitsunebi.HTTP.Router do
 
             is_tuple(selection) ->
               {first, last} = selection
-              Store.stream(ns, target, first, last, q)
+
+              Store.stream(
+                ns,
+                target,
+                first,
+                last,
+                q,
+                Store.cache_scope(ns, first, last, file.size)
+              )
 
             true ->
               nil
@@ -1101,12 +1112,23 @@ defmodule Kitsunebi.HTTP.Router do
     end
   end
 
+  defp tree_namespace(%{private: %{kitsunebi_lan: true}}, hash) do
+    case Kitsunebi.Lan.Relay.lookup(hash) do
+      {:ok, ns} -> {:ok, ns, :sensitive}
+      :not_found -> tree_namespace(nil, hash)
+    end
+  end
+
+  defp tree_namespace(_, hash) do
+    with {:ok, ns} <- Store.public_ns(hash), do: {:ok, ns, :public}
+  end
+
   defp tree_public(conn, hex, kind) do
     with {:ok, hash} <- parse_hash(hex),
-         {:ok, ns_key} <- Store.public_ns(hash) do
+         {:ok, ns_key, visibility} <- tree_namespace(conn, hash) do
       conn
       |> Traffic.attach(Traffic.public(hash))
-      |> assign(:public, true)
+      |> assign(visibility, true)
       |> tree_object(ns_key, hash, kind)
     else
       _ -> conn |> secure_headers() |> send_resp(404, "")

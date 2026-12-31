@@ -13,3 +13,20 @@ defmodule SwarmFixture do
 
   def aliases(c), do: c
 end
+
+defmodule ChunkCacheFixture do
+  # Only for synchronous tests which require an empty cache of a specific size.
+  def start!(bytes) do
+    alias Kitsunebi.ChunkCache
+
+    if ChunkCache.enabled?() do
+      :ok = Supervisor.terminate_child(Kitsunebi.Supervisor, ChunkCache)
+
+      ExUnit.Callbacks.on_exit(fn ->
+        {:ok, _} = Supervisor.restart_child(Kitsunebi.Supervisor, ChunkCache)
+      end)
+    end
+
+    ExUnit.Callbacks.start_supervised!({ChunkCache, bytes})
+  end
+end

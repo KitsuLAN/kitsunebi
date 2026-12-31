@@ -51,7 +51,7 @@ defmodule Kitsunebi.Replenish do
   def handle_info(:scan, s) do
     Process.cancel_timer(s.timer)
 
-    if Peer.configured?() and not Recall.replenishing?() do
+    if Peer.configured?() and not Recall.replenishing?() and not Kitsunebi.Resources.busy?() do
       {:noreply, scan(s.cursor)}
     else
       {:noreply, schedule(s.cursor, @interval)}

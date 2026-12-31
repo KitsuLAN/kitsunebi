@@ -120,4 +120,36 @@ defmodule Kitsunebi.IntegrityTest do
     assert damaged?(broken)
     assert broken in found
   end
+
+  test "a corrupt miss is never admitted and full reads still detect damage after a hit", ctx do
+    ChunkCacheFixture.start!(2_000_000)
+    data = :crypto.strong_rand_bytes(600_000)
+    hex = upload(ctx, data)
+
+    [[at]] =
+      Index.query(
+        "SELECT start FROM object_chunks WHERE ns=?1 AND object=?2 AND idx=1",
+        [ctx.key, {:blob, Base.decode16!(hex, case: :lower)}]
+      )
+
+    read = fn ->
+      token = ctx.sign.(%{"action" => "cas:download", "resource" => "*"})
+
+      conn(:get, "/v1/ns/#{ctx.ns}/blob/#{hex}?passport=#{token}")
+      |> put_req_header("range", "bytes=#{at + 10}-#{at + 10}")
+      |> Router.call(Router.init([]))
+    end
+
+    chunk = spoil(ctx, hex)
+    assert_raise Plug.Conn.WrapperError, ~r/damaged/, read
+    assert damaged?(chunk)
+    assert %{bytes: 0, entries: 0} = Kitsunebi.ChunkCache.stats()
+    ^hex = upload(ctx, data)
+    assert read.().resp_body == binary_part(data, at + 10, 1)
+    ^chunk = spoil(ctx, hex)
+    assert read.().resp_body == binary_part(data, at + 10, 1)
+    assert_raise Plug.Conn.WrapperError, ~r/damaged/, fn -> download(ctx, hex) end
+    assert damaged?(chunk)
+    ^hex = upload(ctx, data)
+  end
 end

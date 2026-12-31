@@ -155,6 +155,8 @@ defmodule Kitsunebi.Scrub do
   defp check_run([[_, shard, _, _] | _] = run, marked) do
     parts = for [_, _, offset, size] <- run, do: {offset, size}
 
+    Kitsunebi.Resources.take("read_bps", Enum.sum_by(parts, &elem(&1, 1)))
+
     case Shards.read_run(shard, parts, cache: false) do
       {:ok, datas} ->
         verify(run, datas, marked)
@@ -183,6 +185,8 @@ defmodule Kitsunebi.Scrub do
   defp check_each(run, marked) do
     Enum.reduce_while(run, {:ok, 0, []}, fn [hash, shard, offset, size] = row,
                                             {:ok, bytes, damaged} ->
+      Kitsunebi.Resources.take("read_bps", size)
+
       case Shards.read_run(shard, [{offset, size}], cache: false) do
         {:ok, [data]} ->
           {:ok, b, d} = verify([row], [data], marked)
@@ -217,7 +221,7 @@ defmodule Kitsunebi.Scrub do
         Tracker.counts(swarms).seeders > 0 do
       Logger.warning("проверка диска: файл #{hex(hash)} собирается из роя заново")
       :ok = Store.release_copy(hash, :repair)
-      Recall.serve(hash)
+      Recall.serve(hash, :repair)
     end
 
     :ok

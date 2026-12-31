@@ -50,9 +50,9 @@ defmodule Kitsunebi.Recall do
   пир отдаст поток; `:waiting` — раздающих нет, сбор ждёт их; `:unavailable` — пира узла нет или файл
   никто не скачивал торрентом, собирать не у кого.
   """
-  def serve(hash) do
+  def serve(hash, purpose \\ :client) do
     if Peer.configured?(),
-      do: GenServer.call(__MODULE__, {:serve, hash}, 30_000),
+      do: GenServer.call(__MODULE__, {:serve, hash, purpose}, 30_000),
       else: :unavailable
   end
 
@@ -95,11 +95,17 @@ defmodule Kitsunebi.Recall do
   end
 
   @impl true
-  def handle_call({:serve, hash}, _from, state) do
+  def handle_call({:serve, hash, purpose}, _from, state) do
     job =
       case :ets.lookup(@table, {:job, hash}) do
-        [{_, job}] -> {:ok, job}
-        [] -> start(hash)
+        [{_, job}] ->
+          promoted = if purpose == :client, do: %{job | maintenance: false}, else: job
+          updated = refresh(promoted, false)
+          :ets.insert(@table, {{:job, hash}, updated})
+          {:ok, updated}
+
+        [] ->
+          start(hash, purpose != :client)
       end
 
     case job do
@@ -119,8 +125,9 @@ defmodule Kitsunebi.Recall do
   @impl true
   def handle_cast({:replenish, hash}, state) do
     with false <- replenishing?() or :ets.member(@table, {:job, hash}),
+         false <- Kitsunebi.Resources.busy?(),
          true <- Peer.configured?() and Replenish.ready?(hash, :start),
-         {:ok, _} <- start(hash) do
+         {:ok, _} <- start(hash, true) do
       :ets.insert(@table, {:background, hash})
       if state.ticks == 0, do: Process.send_after(self(), :tick, @tick_ms)
       {:noreply, %{state | ticks: max(state.ticks, 1)}}
@@ -156,10 +163,32 @@ defmodule Kitsunebi.Recall do
     {:noreply, state}
   end
 
+  def handle_info({ref, result}, state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    restored(ref, result)
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, state) do
+    restored(ref, {:error, :restore_failed})
+    {:noreply, state}
+  end
+
+  defp restored(ref, result) do
+    case :ets.lookup(@table, :restore_task) do
+      [{_, ^ref, job}] ->
+        :ets.delete(@table, :restore_task)
+        complete(job, result)
+
+      _ ->
+        :ok
+    end
+  end
+
   # --- Сбор ---
 
-  defp start(hash) do
-    case attempt(hash, ranked(hash), MapSet.new()) do
+  defp start(hash, maintenance) do
+    case attempt(hash, ranked(hash), MapSet.new(), maintenance) do
       {:ok, job} ->
         :ets.insert(@table, [{{:job, hash}, job}, {{:swarm, job.swarm}, hash}])
         {:ok, job}
@@ -171,18 +200,23 @@ defmodule Kitsunebi.Recall do
 
   # Если пир отверг метаданные имени, пробуем следующее. Ограничиваем число
   # последовательных HTTP-запросов, чтобы не задерживать другие задания.
-  defp attempt(hash, options, tried), do: try_names(hash, Enum.take(options, 3), tried)
-  defp try_names(_, [], tried), do: {:unavailable, tried}
+  defp attempt(hash, options, tried, maintenance),
+    do: try_names(hash, Enum.take(options, 3), tried, maintenance)
 
-  defp try_names(hash, [{name, swarm, peers, _score} | rest], tried) do
+  defp try_names(_, [], tried, _), do: {:unavailable, tried}
+
+  defp try_names(hash, [{name, swarm, peers, _score} | rest], tried, maintenance) do
     tried = MapSet.put(tried, swarm)
+    rates = limits(maintenance)
 
     with {:ok, torrent} <- Torrent.bare(hash, name),
-         {:ok, status} <- Peer.recall(hex(hash), torrent, peers, swarm),
+         {:ok, status} <- Peer.recall(hex(hash), torrent, peers, swarm, rates),
          true <- status["swarm"] in [nil, hex(swarm)] do
       {:ok,
        %{
          hash: hash,
+         maintenance: maintenance,
+         rates: rates,
          name: name,
          swarm: swarm,
          torrent: torrent,
@@ -196,8 +230,8 @@ defmodule Kitsunebi.Recall do
          best: status["progress"]
        }}
     else
-      :not_found -> try_names(hash, rest, tried)
-      {:error, {:status, 400}} -> try_names(hash, rest, tried)
+      :not_found -> try_names(hash, rest, tried, maintenance)
+      {:error, {:status, 400}} -> try_names(hash, rest, tried, maintenance)
       _ -> {:unavailable, tried}
     end
   end
@@ -226,7 +260,7 @@ defmodule Kitsunebi.Recall do
     {options, tried} =
       if fresh == [], do: {choices, MapSet.new([job.swarm])}, else: {fresh, job.tried}
 
-    case attempt(job.hash, options, tried) do
+    case attempt(job.hash, options, tried, job.maintenance) do
       {:ok, next} ->
         :ets.delete(@table, {:swarm, job.swarm})
         :ets.insert(@table, {{:swarm, next.swarm}, job.hash})
@@ -242,6 +276,24 @@ defmodule Kitsunebi.Recall do
   end
 
   defp online?(job), do: job.seeds > 0 or seeders(job.swarm) != []
+
+  defp limits(true), do: Kitsunebi.Resources.peer_rates()
+  defp limits(false), do: {0, 0}
+
+  defp refresh(job, push?) do
+    rates = limits(job.maintenance)
+
+    if push? or rates != job.rates do
+      case Peer.recall(hex(job.hash), job.torrent, seeders(job.swarm), job.swarm, rates) do
+        {:ok, _} -> %{job | rates: rates}
+        _ -> job
+      end
+    else
+      job
+    end
+  end
+
+  defp check(%{restoring: _}, _), do: :ok
 
   defp check(job, push_peers?) do
     case Peer.status(hex(job.hash)) do
@@ -302,10 +354,7 @@ defmodule Kitsunebi.Recall do
 
         next = if replace, do: switch(job), else: job
 
-        if push_peers? and next.swarm == job.swarm do
-          Peer.recall(hex(job.hash), job.torrent, seeders(job.swarm), job.swarm)
-        end
-
+        next = refresh(next, push_peers? and next.swarm == job.swarm)
         :ets.insert(@table, {{:job, job.hash}, next})
     end
   end
@@ -314,18 +363,36 @@ defmodule Kitsunebi.Recall do
   defp finish(job, slot) do
     path = Path.join([recall_dir(), slot, job.name])
 
-    result =
-      if background?(job.hash) do
-        with {ns, size, _} <- Replication.target(job.hash),
-             true <- Replenish.space?(size, :finish) do
-          Store.restore(job.hash, path, ns)
-        else
-          _ -> :deferred
-        end
-      else
-        Store.restore(job.hash, path)
-      end
+    if job.maintenance and Kitsunebi.Resources.peer_rates() != {0, 0} do
+      # Don't block interactive calls to Recall while waiting for disk credits.
+      if not :ets.member(@table, :restore_task) do
+        task =
+          Task.Supervisor.async_nolink(Kitsunebi.Recall.Tasks, fn -> restore(job, path, true) end)
 
+        :ets.insert(@table, [
+          {:restore_task, task.ref, job},
+          {{:job, job.hash}, Map.put(job, :restoring, true)}
+        ])
+      end
+    else
+      complete(job, restore(job, path, false))
+    end
+  end
+
+  defp restore(job, path, pace) do
+    if background?(job.hash) do
+      with {ns, size, _} <- Replication.target(job.hash),
+           true <- Replenish.space?(size, :finish) do
+        Store.restore(job.hash, path, ns, pace)
+      else
+        _ -> :deferred
+      end
+    else
+      Store.restore(job.hash, path, nil, pace)
+    end
+  end
+
+  defp complete(job, result) do
     case result do
       :deferred ->
         drop(job)

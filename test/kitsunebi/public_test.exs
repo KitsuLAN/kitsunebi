@@ -197,4 +197,31 @@ defmodule Kitsunebi.PublicTest do
     ref(ctx, ctx.public_ns, hex, "unref")
     assert ranges.(one).status == 404
   end
+
+  test "warm data and Bao pairs cannot authorize a withdrawn or private object", ctx do
+    ChunkCacheFixture.start!(2_000_000)
+    data = :crypto.strong_rand_bytes(300_731)
+    hex = upload(ctx, ctx.public_ns, data)
+    assert set_public(ctx, ctx.public_ns, true).status == 200
+    ref(ctx, ctx.public_ns, hex)
+    headers = [{"range", "bytes=300000-300730"}]
+    url = "/v1/public/#{hex}"
+    assert call(:get, url, headers).resp_body == binary_part(data, 300_000, 731)
+    proof = call(:get, url <> "/verified", headers)
+    assert proof.status == 200
+
+    assert proof.resp_body ==
+             passport_get(ctx, ctx.public_ns, hex, "/verified", headers).resp_body
+
+    stats = Kitsunebi.ChunkCache.stats()
+    assert stats.entries >= 2
+    ref(ctx, ctx.public_ns, hex, "unref")
+
+    for suffix <- ["", "/verified"] do
+      assert call(:get, url <> suffix, headers).status == 404
+      assert call(:get, "/v1/ns/#{ctx.public_ns}/blob/#{hex}" <> suffix, headers).status == 401
+    end
+
+    assert Kitsunebi.ChunkCache.stats() == stats
+  end
 end

@@ -393,4 +393,97 @@ defmodule Kitsunebi.MirrorTest do
     assert Jason.decode!(call(:get, path).resp_body)["ready"] == []
     assert call(:get, path <> "missing").status == 404
   end
+
+  test "background accounting covers mirror and scrub while public reads bypass budgets", ctx do
+    alias Kitsunebi.Resources
+    on_exit(fn -> Resources.configure(nil) end)
+    {:ok, _} = Resources.configure(%{"profile" => "archive"})
+    data = :crypto.strong_rand_bytes(100_000)
+    publish(ctx, 1, [{"payload", data}])
+    Mirror.sync_all()
+    before = Resources.report().granted_bytes
+    assert before["mirror_bps"] >= byte_size(data)
+    assert before["write_bps"] >= byte_size(data)
+    assert public(data).resp_body == data
+    assert Resources.report().granted_bytes == before
+    Kitsunebi.Scrub.run(1)
+    assert Resources.report().granted_bytes["read_bps"] > 0
+  end
+
+  if System.get_env("KN_CDN99") == "1" do
+    @tag :cdn99
+    @tag :tmp_dir
+    @tag timeout: 120_000
+    test "CDN under concurrent replication and restoration", ctx do
+      alias Kitsunebi.{Store, Resources}
+      on_exit(fn -> Resources.configure(nil) end)
+
+      for {profile, i} <- Enum.with_index(["off", "cdn", "cdn", "off", "off", "cdn"], 1) do
+        gen = fn seed ->
+          :rand.bytes_s(2_097_152, :rand.seed_s(:exsss, {99, i, seed})) |> elem(0)
+        end
+
+        hot = gen.(1)
+        backup = gen.(2)
+        replica = gen.(3)
+        file = Path.join(ctx.tmp_dir, "copy")
+        File.write!(file, backup)
+        {:ok, _} = Resources.configure(nil)
+        publish(ctx, 2 * i - 1, [{"hot", hot}, {"copy", backup}])
+        Mirror.sync_all()
+        hash = Native.blake3_hash(backup)
+        assert :ok = Store.release_copy(hash, :repair)
+        publish(ctx, 2 * i, [{"hot", hot}, {"another", replica}])
+        {:ok, _} = Resources.configure(%{"profile" => profile})
+        path = "/v1/public/#{hex(hot)}"
+        start = System.monotonic_time(:microsecond)
+
+        tasks = [
+          Task.async(fn -> Mirror.sync_all() end),
+          Task.async(fn -> :ok = Store.restore(hash, file, nil, true) end)
+        ]
+
+        times =
+          1..512
+          |> Task.async_stream(
+            fn n ->
+              a = rem(n, 128) * 16384
+
+              {us, resp} =
+                :timer.tc(fn ->
+                  conn(:get, path)
+                  |> Plug.Conn.put_req_header("range", "bytes=#{a}-#{a + 16383}")
+                  |> Router.call([])
+                end)
+
+              assert resp.status == 206
+              assert resp.resp_body == binary_part(hot, a, 16384)
+              us
+            end,
+            max_concurrency: 8
+          )
+          |> Enum.map(fn {:ok, t} -> t end)
+          |> Enum.sort()
+
+        foreground = System.monotonic_time(:microsecond) - start
+        Enum.each(tasks, &Task.await(&1, 30_000))
+        elapsed = System.monotonic_time(:microsecond) - start
+        assert public(replica).resp_body == replica
+        assert {:ok, %{on_node: true}} = Store.stat(Index.ns_key(ctx.issuer, ctx.ns), hash)
+
+        IO.puts(
+          "CDN99 " <>
+            Jason.encode!(%{
+              profile: profile,
+              run: i,
+              p50_us: Enum.at(times, 255),
+              p95_us: Enum.at(times, 486),
+              reads_us: foreground,
+              all_us: elapsed,
+              bytes: Resources.report().granted_bytes
+            })
+        )
+      end
+    end
+  end
 end

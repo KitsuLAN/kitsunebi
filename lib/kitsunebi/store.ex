@@ -25,7 +25,7 @@ defmodule Kitsunebi.Store do
   по нему же проверяются куски из роя.
   """
 
-  alias Kitsunebi.{Index, Mime, Native, Quota, Replication, Shards}
+  alias Kitsunebi.{ChunkCache, Index, Mime, Native, Quota, Replication, Shards}
 
   require Logger
 
@@ -380,6 +380,16 @@ defmodule Kitsunebi.Store do
   оборвать ответ.
   """
   def stream(ns, hash, first, last, q \\ &Index.query/2) do
+    stream(ns, hash, first, last, q, nil)
+  end
+
+  @doc false
+  def cache_scope(ns, first, last, total) do
+    if last - first < 256 * 1024 and last - first + 1 < total and ChunkCache.enabled?(), do: ns
+  end
+
+  @doc false
+  def stream(ns, hash, first, last, q, scope) when is_nil(scope) or scope == ns do
     # Только куски диапазона, по индексу (Р305): от куска, в котором `first`, до куска с `last`.
     rows =
       q.(
@@ -394,32 +404,45 @@ defmodule Kitsunebi.Store do
         [ns, {:blob, hash}, first, last]
       )
 
-    span(rows, first, last)
+    span(rows, first, last, scope)
   end
 
   # Байты с `first` по `last` из кусков `[хеш, шард, смещение, размер, начало]` по порядку. Соседние
   # куски одного шарда читаются серией (`Shards.read_run/2`): из S3 — одним запросом на серию, а не
   # на каждый кусок (Р345).
-  defp span(rows, first, last) do
+  defp span(rows, first, last, scope \\ nil) do
     rows
     |> Stream.filter(fn [_, _, _, size, start] -> start + size > first and start <= last end)
     |> Shards.runs()
     |> Stream.flat_map(fn [[_, shard, _, _, _] | _] = run ->
-      parts = for [_, _, offset, size, _] <- run, do: {offset, size}
-
-      datas =
-        case read_span(shard, parts, run) do
-          {:ok, datas} -> datas
-          {:error, reason} -> raise "куски шарда #{shard}: #{inspect(reason)}"
+      # Preserve batched S3 reads across adjacent chunks.
+      if is_nil(scope) or (length(run) > 1 and Kitsunebi.S3.configured?()) do
+        for {[chunk, _, _, size, start], data} <- Enum.zip(run, read_run!(shard, run)) do
+          verify_chunk!(chunk, data)
+          slice(data, size, start, first, last)
         end
-
-      for {[chunk, _, _, size, start], data} <- Enum.zip(run, datas) do
-        verify!(chunk, data)
-        from = max(first - start, 0)
-        to = min(last - start, size - 1)
-        binary_part(data, from, to - from + 1)
+      else
+        for [chunk, _, _, size, start] = row <- run do
+          data = ChunkCache.fetch(scope, chunk, size, fn -> hd(read_run!(shard, [row])) end)
+          slice(data, size, start, first, last)
+        end
       end
     end)
+  end
+
+  defp slice(data, size, start, first, last) do
+    from = max(first - start, 0)
+    to = min(last - start, size - 1)
+    binary_part(data, from, to - from + 1)
+  end
+
+  defp read_run!(shard, run) do
+    parts = for [_, _, offset, size, _] <- run, do: {offset, size}
+
+    case read_span(shard, parts, run) do
+      {:ok, datas} -> datas
+      {:error, reason} -> raise "куски шарда #{shard}: #{inspect(reason)}"
+    end
   end
 
   # Компакция могла перенести куски после COMMIT и до открытия файла или GET в S3.
@@ -455,7 +478,8 @@ defmodule Kitsunebi.Store do
     end
   end
 
-  defp verify!(chunk, data) do
+  @doc false
+  def verify_chunk!(chunk, data) do
     if Native.blake3_hash(data) != chunk do
       damaged(chunk)
       raise "кусок #{Base.encode16(chunk, case: :lower)}: #{inspect(:damaged)}"
@@ -574,8 +598,8 @@ defmodule Kitsunebi.Store do
   end
 
   @doc "Байты дерева содержимого `hash` с `first` по `last` включительно — потоком кусков."
-  def outboard_stream(hash, first, last) do
-    span(outboard_rows(hash), first, last)
+  def outboard_stream(hash, first, last, scope \\ nil) do
+    span(outboard_rows(hash), first, last, scope)
   end
 
   defp outboard_rows(hash) do
@@ -766,7 +790,7 @@ defmodule Kitsunebi.Store do
   Содержимое сверяется по BLAKE3: не то — `{:error, :mismatch}`, в индекс ничего не попадает.
   `:ok` — манифесты вернулись в пространства, где позволяет квота; копия и так есть — тоже `:ok`.
   """
-  def restore(hash, path, target \\ nil) do
+  def restore(hash, path, target \\ nil, pace \\ false) do
     case Index.query(
            """
            SELECT o.ns,o.size,(p.max_bytes IS NULL OR o.size<=p.max_bytes-p.used_bytes) AS fits FROM objects o
@@ -790,6 +814,11 @@ defmodule Kitsunebi.Store do
         path
         |> File.stream!(1024 * 1024)
         |> Enum.reduce_while({:ok, upload(ns, size)}, fn data, {:ok, up} ->
+          if pace do
+            Kitsunebi.Resources.take("read_bps", byte_size(data))
+            Kitsunebi.Resources.take("write_bps", byte_size(data))
+          end
+
           case feed(up, data) do
             {:ok, up} -> {:cont, {:ok, up}}
             error -> {:halt, error}

@@ -9,8 +9,23 @@ defmodule Kitsunebi.MixProject do
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),
-      releases: [kitsunebi: [include_executables_for: [:unix]]]
+      releases: [kitsunebi: [include_executables_for: [:unix], steps: [:assemble, &commands/1]]]
     ]
+  end
+
+  # Keep the generated Elixir Release runner and its original command names.
+  defp commands(release) do
+    path = Path.join(release.path, "bin/kitsunebi")
+    [shebang, script] = String.split(File.read!(path), "\n", parts: 2)
+
+    File.write!(path, [
+      shebang,
+      "\n",
+      File.read!(Path.join(__DIR__, "config/commands.sh")),
+      script
+    ])
+
+    release
   end
 
   def application do

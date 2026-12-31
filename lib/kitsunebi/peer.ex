@@ -61,9 +61,11 @@ defmodule Kitsunebi.Peer do
   end
 
   @doc "Собрать файл: `.torrent` без трекера и адреса раздающих. Ход сбора или ошибка."
-  def recall(hex, torrent, peers, swarm \\ nil) do
+  def recall(hex, torrent, peers, swarm \\ nil, rates \\ {0, 0}) do
     call("POST", "/recall", %{
       hash: hex,
+      background_down: elem(rates, 0),
+      background_up: elem(rates, 1),
       swarm: swarm && Base.encode16(swarm, case: :lower),
       torrent: Base.encode64(torrent),
       peers: for({ip, port} <- peers, do: [:inet.ntoa(ip) |> to_string(), port])

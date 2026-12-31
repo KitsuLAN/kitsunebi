@@ -421,6 +421,8 @@ defmodule Kitsunebi.Mirror do
       result =
         case Map.fetch(manifests, hash) do
           {:ok, body} ->
+            Kitsunebi.Resources.take("write_bps", byte_size(body))
+
             with {:ok, up} <- Store.feed(Store.upload(ns, size), body),
                  {:ok, _} <- Store.finish(up, expect: hash),
                  do: :ok
@@ -495,7 +497,11 @@ defmodule Kitsunebi.Mirror do
       Enum.reduce_while(sources, {:error, :no_source}, fn source, _ ->
         up = Store.upload(ns, limit)
 
-        with {:ok, up} <- stream(source <> "/v1/public/" <> hex, up, &Store.feed(&2, &1)),
+        with {:ok, up} <-
+               stream(source <> "/v1/public/" <> hex, up, fn data, up ->
+                 Kitsunebi.Resources.take("write_bps", byte_size(data))
+                 Store.feed(up, data)
+               end),
              {:ok, _} <- Store.finish(up, expect: hash) do
           {:halt, :ok}
         else
@@ -567,6 +573,8 @@ defmodule Kitsunebi.Mirror do
   end
 
   defp feed(fun, data, acc) do
+    Kitsunebi.Resources.take("mirror_bps", byte_size(data))
+
     case fun.(data, acc) do
       {:ok, acc} -> {:cont, {:more, {:body, acc}}}
       error -> {:halt, error}

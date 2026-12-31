@@ -41,6 +41,7 @@ defmodule Kitsunebi.Collector do
   @impl true
   def handle_info(:collect, state) do
     grace = Application.get_env(:kitsunebi, :collect_grace, 86_400)
+    :ok = Kitsunebi.Lan.Relay.expire()
     collected = Kitsunebi.Store.collect(grace)
     released = Kitsunebi.Retention.run()
     compacted = Kitsunebi.Store.compact()

@@ -108,13 +108,29 @@ def connect(handle, peers):
             print("peer: не подключиться к раздающему:", type(error).__name__, flush=True)
 
 
+def rebalance(limits=None):
+    # The caller holds recalls_lock. Interactive recalls are unrestricted.
+    jobs = [job for job in recalls.values() if job.get("limits")]
+    if jobs:
+        down, up = limits or jobs[0]["limits"]
+        for job in jobs:
+            job["limits"] = (down, up)
+            job["handle"].set_download_limit(max(1, down // len(jobs)))
+            job["handle"].set_upload_limit(max(1, up // len(jobs)))
+
+
 def recall(body):
+    limits = (body.get("background_down", 0), body.get("background_up", 0))
+    if (not all(type(v) is int and 0 <= v <= 2_000_000_000 for v in limits)
+            or bool(limits[0]) != bool(limits[1])):
+        raise ValueError("background limits")
     hexhash = body["hash"]
     if not HEX.match(hexhash):
         raise ValueError("hash")
     swarm = body.get("swarm")
     with recalls_lock:
         job = recalls.get(hexhash)
+        was_limited = job and job.get("limits")
         if job is None or (swarm and swarm != job["swarm"]):
             if job and job["handle"].status().is_seeding:
                 return status(hexhash)
@@ -136,6 +152,15 @@ def recall(body):
             recalls[hexhash] = job
             if old:
                 retire(old)
+        # Repeated peer announcements do not change the allocation.
+        if limits[0] and job.get("limits") != limits:
+            job["limits"] = limits
+            rebalance(limits)
+        elif not limits[0] and was_limited:
+            job.pop("limits", None)
+            job["handle"].set_download_limit(0)
+            job["handle"].set_upload_limit(0)
+            rebalance()
         connect(job["handle"], body.get("peers", []))
         return status(hexhash)
 
@@ -161,6 +186,8 @@ def forget(hexhash):
         job = recalls.pop(hexhash, None)
         if job is not None:
             retire(job)
+            if job.get("limits"):
+                rebalance()
 
 
 def retire(job):

@@ -1,0 +1,6 @@
+{"profile":"off","run":1,"bytes":{},"p50_us":1931,"p95_us":6781,"reads_us":171571,"all_us":171588}
+{"profile":"cdn","run":2,"bytes":{"mirror_bps":2098148,"read_bps":2097152,"write_bps":4194612},"p50_us":1746,"p95_us":6972,"reads_us":162568,"all_us":1053673}
+{"profile":"cdn","run":3,"bytes":{"mirror_bps":2098148,"read_bps":2097152,"write_bps":4194612},"p50_us":1285,"p95_us":2708,"reads_us":100391,"all_us":1045008}
+{"profile":"off","run":4,"bytes":{},"p50_us":3239,"p95_us":11453,"reads_us":300577,"all_us":300588}
+{"profile":"off","run":5,"bytes":{},"p50_us":1960,"p95_us":13694,"reads_us":265972,"all_us":266336}
+{"profile":"cdn","run":6,"bytes":{"mirror_bps":2098150,"read_bps":2097152,"write_bps":4194613},"p50_us":1637,"p95_us":6166,"reads_us":151463,"all_us":1012245}

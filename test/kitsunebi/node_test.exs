@@ -621,4 +621,71 @@ defmodule Kitsunebi.NodeTest do
     Application.put_env(:kitsunebi, :admin_issuers, [])
     assert {:error, :forbidden} = Passport.verify_retention(token, ctx.issuer, ctx.ns, "main")
   end
+
+  test "resource policies require node settings and reject partial invalid writes", ctx do
+    path = "/v1/node/resources"
+    admin = node(ctx, "node:settings")
+    on_exit(fn -> Kitsunebi.Resources.configure(nil) end)
+    assert call(:get, path, nil).status == 401
+    assert call(:put, path, node(ctx, "node:stats"), ~s({"profile":"cdn"})).status == 403
+    assert call(:post, path <> "/reload", nil).status == 401
+    assert call(:put, path, admin, ~s({"profile":"cdn","read_bps":123456})).status == 200
+
+    for invalid <- [
+          ~s({"profile":"bad"}),
+          ~s({"profile":"off","read_bps":123456}),
+          ~s({"profile":"cdn","unknown":1}),
+          ~s({"profile":"cdn","target_ms":0}),
+          ~s({"profile":"cdn","mirror_bps":1.5}),
+          "false",
+          String.duplicate("x", 4097)
+        ] do
+      assert call(:put, path, admin, invalid).status == 400
+    end
+
+    assert body(call(:get, path, admin))["effective"]["read_bps"] == 123_456
+    assert body(call(:put, path, admin, "null"))["config"]["profile"] == "off"
+  end
+
+  @tag :tmp_dir
+  test "file reload is atomic and overrides API settings", ctx do
+    path = "/v1/node/resources"
+    admin = node(ctx, "node:settings")
+    file = Path.join(ctx.tmp_dir, "kitsunebi.conf")
+    Application.put_env(:kitsunebi, :resources_file, file)
+
+    on_exit(fn ->
+      Application.delete_env(:kitsunebi, :resources_file)
+      Kitsunebi.Resources.configure(nil)
+    end)
+
+    File.write!(file, "resources {profile cdn; mirror 512KiB/s; # hi\n hold 1m;}")
+    assert body(call(:post, path <> "/reload", admin))["effective"]["mirror_bps"] == 524_288
+    assert call(:put, path, admin, "null").status == 409
+
+    for invalid <- [
+          "resources {profile cdn}",
+          "resources { profile off; profile balanced; }",
+          "resources {profile cdn; floor 101%;}",
+          "resources {profile cdn; mirror 1MB/s;}",
+          "resources {profile cdn;} garbage",
+          "resources {profile cdn; typo 5;}",
+          "",
+          <<255>>,
+          String.duplicate(" ", 65537)
+        ] do
+      File.write!(file, invalid)
+      assert call(:post, path <> "/reload", admin).status == 400
+      assert body(call(:get, path, admin))["effective"]["mirror_bps"] == 524_288
+    end
+
+    File.write!(file, "server {listen = 5555;} resources {profile = archive;}")
+    assert body(call(:post, path <> "/reload", admin))["detail"] =~ "restart required"
+    assert body(call(:get, path, admin))["effective"]["mirror_bps"] == 524_288
+
+    File.cp!("examples/kitsunebi.conf", file)
+    assert body(call(:post, path <> "/reload", admin))["effective"]["mirror_bps"] == 4_194_304
+    Application.delete_env(:kitsunebi, :resources_file)
+    assert body(call(:put, path, admin, "null"))["config"]["profile"] == "off"
+  end
 end

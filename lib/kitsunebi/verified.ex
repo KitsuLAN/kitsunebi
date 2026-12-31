@@ -25,15 +25,21 @@ defmodule Kitsunebi.Verified do
   @doc """
   Ответ на запрос байтов `first..last` (включительно) файла `hash` размера `size` в неймспейсе
   `ns_key`: `{:ok, %{first, last, length, body}}` — границы округлённого диапазона (включительно),
-  длина ответа и поток его байтов; `{:error, :no_tree}` — у файла больше одной группы, а дерева нет.
+  длина ответа и поток iodata; `{:error, :no_tree}` — у файла больше одной группы, а дерева нет.
   """
   def encode(ns_key, hash, size, first, last) do
     last = min(last, first + @max_span - 1)
     {from, to, steps} = Native.tree_plan(size, first, last + 1)
     parents = for {:parent, at} <- steps, do: at
 
-    with {:ok, pairs} <- pairs(hash, parents) do
-      data = if to > from, do: Store.stream(ns_key, hash, from, to - 1), else: []
+    scope = Store.cache_scope(ns_key, from, to - 1, size)
+
+    with {:ok, pairs} <- pairs(hash, parents, scope) do
+      data =
+        if to > from,
+          do: Store.stream(ns_key, hash, from, to - 1, &Kitsunebi.Index.query/2, scope),
+          else: []
+
       body = Stream.concat([<<size::little-64>>], interleave(steps, pairs, data))
 
       length =
@@ -61,27 +67,43 @@ defmodule Kitsunebi.Verified do
     end
   end
 
-  # Группы диапазона идут подряд, поэтому данные читаются одним потоком: кусок хранилища — один раз
-  # (с его сверкой), а не на каждую группу заново. Пары дерева встают между группами по плану.
-  defp interleave(steps, pairs, data) do
+  if Mix.env() == :test do
+    defp interleave(steps, pairs, data) do
+      if Process.get(:verified_reference, false),
+        do: Kitsunebi.VerifiedReference.interleave(steps, pairs, data),
+        else: chunks(steps, pairs, data)
+    end
+  else
+    defp interleave(steps, pairs, data), do: chunks(steps, pairs, data)
+  end
+
+  # Один элемент iodata на проверенный кусок хранилища. Группа Bao может
+  # пересечь границу куска. В этом случае отправляем доступную часть сразу,
+  # а в плане оставляем только длину и смещение продолжения.
+  defp chunks(steps, pairs, data) do
     Stream.transform(
       data,
-      fn -> {steps, <<>>} end,
-      fn bytes, {steps, buffer} -> cut(steps, buffer <> bytes, pairs, []) end,
-      fn {steps, buffer} -> {parents(steps, pairs), {[], buffer}} end,
+      fn -> steps end,
+      fn bytes, todo -> cut(todo, bytes, pairs, []) end,
+      fn todo -> {parents(todo, pairs), []} end,
       fn _ -> :ok end
     )
   end
 
-  defp cut([{:parent, at} | steps], buffer, pairs, out),
-    do: cut(steps, buffer, pairs, [Map.fetch!(pairs, at) | out])
+  defp cut(steps, <<>>, _pairs, out), do: {[Enum.reverse(out)], steps}
 
-  defp cut([{:leaf, _start, len} | steps], buffer, pairs, out) when byte_size(buffer) >= len do
-    <<leaf::binary-size(^len), rest::binary>> = buffer
+  defp cut([{:parent, at} | steps], bytes, pairs, out),
+    do: cut(steps, bytes, pairs, [Map.fetch!(pairs, at) | out])
+
+  defp cut([{:leaf, _start, len} | steps], bytes, pairs, out) when byte_size(bytes) >= len do
+    <<leaf::binary-size(^len), rest::binary>> = bytes
     cut(steps, rest, pairs, [leaf | out])
   end
 
-  defp cut(steps, buffer, _pairs, out), do: {Enum.reverse(out), {steps, buffer}}
+  defp cut([{:leaf, start, len} | steps], bytes, _pairs, out) do
+    n = byte_size(bytes)
+    {[Enum.reverse([bytes | out])], [{:leaf, start + n, len - n} | steps]}
+  end
 
   # Данные кончились: остались только пары (у пустого диапазона — все). Группа без данных — ответ
   # обрывается, клиент спросит остаток снова.
@@ -91,16 +113,16 @@ defmodule Kitsunebi.Verified do
     |> Enum.map(fn {:parent, at} -> Map.fetch!(pairs, at) end)
   end
 
-  defp pairs(_hash, []), do: {:ok, %{}}
+  defp pairs(_hash, [], _), do: {:ok, %{}}
 
-  defp pairs(hash, offsets) do
+  defp pairs(hash, offsets, scope) do
     case Store.outboard(hash) do
       {:ok, size} when size > 0 ->
         {:ok,
          offsets
          |> Enum.sort()
          |> runs()
-         |> Enum.flat_map(fn {a, b} -> slice(hash, a, b) end)
+         |> Enum.flat_map(fn {a, b} -> slice(hash, a, b, scope) end)
          |> Map.new()}
 
       _ ->
@@ -118,8 +140,8 @@ defmodule Kitsunebi.Verified do
     Enum.reverse([current | runs])
   end
 
-  defp slice(hash, a, b) do
-    bytes = hash |> Store.outboard_stream(a, b + @pair - 1) |> Enum.join()
+  defp slice(hash, a, b, scope) do
+    bytes = hash |> Store.outboard_stream(a, b + @pair - 1, scope) |> Enum.join()
     for at <- a..b//@pair, do: {at, binary_part(bytes, at - a, @pair)}
   end
 end
