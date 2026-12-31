@@ -122,4 +122,64 @@ defmodule Kitsunebi.ConfigFileTest do
     assert Config.Reader.read!("config/runtime.exs", env: :test)[:kitsunebi][:disk_reserve_bytes] ==
              2_147_483_648
   end
+
+  test "bind selects the HTTP socket independently of the port", %{tmp_dir: dir} do
+    file = write(dir, ~s(server { bind "127.0.0.1"; listen 4211; }))
+
+    env = %{
+      "KITSUNEBI_CONFIG" => file,
+      "KITSUNEBI_BIND" => nil,
+      "BIND" => nil,
+      "KITSUNEBI_PORT" => nil
+    }
+
+    prev = Map.new(env, fn {k, _} -> {k, System.get_env(k)} end)
+    old = Application.get_all_env(:kitsunebi)
+
+    on_exit(fn ->
+      System.put_env(prev)
+
+      for key <- [:bind, :port] do
+        if Keyword.has_key?(old, key),
+          do: Application.put_env(:kitsunebi, key, old[key]),
+          else: Application.delete_env(:kitsunebi, key)
+      end
+    end)
+
+    System.put_env(env)
+    assert ConfigFile.bind!(%{}) == {0, 0, 0, 0}
+
+    for {vars, ip, family} <- [
+          {%{}, {127, 0, 0, 1}, :inet},
+          {%{"BIND" => "::1"}, {0, 0, 0, 0, 0, 0, 0, 1}, :inet6},
+          {%{"KITSUNEBI_BIND" => "127.0.0.1"}, {127, 0, 0, 1}, :inet}
+        ] do
+      System.put_env(vars)
+      cfg = Config.Reader.read!("config/runtime.exs", env: :test)[:kitsunebi]
+      assert cfg[:bind] == ip and cfg[:port] == 4211
+      Application.put_env(:kitsunebi, :bind, cfg[:bind])
+      Application.put_env(:kitsunebi, :port, 0)
+      [child] = Kitsunebi.Application.http()
+      pid = start_supervised!(child, id: family)
+      assert {:ok, {^ip, port}} = ThousandIsland.listener_info(pid)
+      assert {:ok, socket} = :gen_tcp.connect(ip, port, [family], 2000)
+      :gen_tcp.close(socket)
+      stop_supervised!(family)
+    end
+
+    System.delete_env("KITSUNEBI_BIND")
+    assert capture_io(fn -> ConfigFile.inspect_file!(file, true) end) =~ "overridden by BIND"
+    System.put_env("BIND", "localhost")
+
+    assert_raise ArgumentError, ~r/BIND/, fn ->
+      Config.Reader.read!("config/runtime.exs", env: :test)
+    end
+
+    assert_raise ArgumentError, ~r/BIND/, fn -> ConfigFile.check!(file) end
+
+    for bad <- ["localhost", "127.1", "127.0.0.1:8080", "[::1]", "999.1.1.1"] do
+      assert {:error, msg} = ConfigFile.read(write(dir, ~s(server { bind "#{bad}"; })))
+      assert msg =~ "invalid server.bind"
+    end
+  end
 end

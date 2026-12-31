@@ -4,6 +4,8 @@
 
 [Настройка нагрузки CDN и роя](docs/cdn-resources.md) · [Пример kitsunebi.conf](examples/kitsunebi.conf)
 
+[Испытания живучести CDN, LAN и распределённого хранения](bench/survival/README.md)
+
 [Объявление узла в локальной сети через DNS-SD](docs/lan.md)
 
 [KNW1 · публичные диапазоны по WebSocket](docs/wss.md)
@@ -176,6 +178,8 @@ Tor и bitcoind; узлу — тот же путь в `KITSUNEBI_PEER_TOKEN_FILE
 
 Подписантов можно брать и из файла (`KITSUNEBI_TRUSTED_ISSUERS_FILE`, по строке на подписанта): так
 его заполняет ядро KitsuLAN в Compose. Порт — `KITSUNEBI_PORT` (4200), данные — `KITSUNEBI_DATA_DIR`.
+По умолчанию HTTP слушает `0.0.0.0`. Для локального доступа задайте
+`KITSUNEBI_BIND=127.0.0.1` или `BIND=127.0.0.1` ([настройка адреса](docs/configuration.md#адрес-основного-http-сервера)).
 
 ## Полномочия узла (К3)
 

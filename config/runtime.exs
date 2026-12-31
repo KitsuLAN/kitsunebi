@@ -50,6 +50,7 @@ if get.("KITSUNEBI_CORS_ORIGINS"),
 
 if get.("KITSUNEBI_WSS") == "1", do: config(:kitsunebi, wss: true)
 
+config :kitsunebi, bind: Kitsunebi.ConfigFile.bind!(file_env)
 if port = get.("KITSUNEBI_PORT"), do: config(:kitsunebi, port: String.to_integer(port))
 if dir = get.("KITSUNEBI_TRAFFIC_DIR"), do: config(:kitsunebi, :traffic_dir, dir)
 if dir = get.("KITSUNEBI_DATA_DIR"), do: config(:kitsunebi, data_dir: dir)

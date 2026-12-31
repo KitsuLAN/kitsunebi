@@ -56,7 +56,8 @@ defmodule Kitsunebi.Application do
   end
 
   # Сервер HTTP; в тестах его нет — роутер зовут напрямую.
-  defp http do
+  @doc false
+  def http do
     case Application.get_env(:kitsunebi, :port) do
       nil ->
         []
@@ -65,6 +66,7 @@ defmodule Kitsunebi.Application do
         [
           {Bandit,
            plug: Kitsunebi.HTTP.Router,
+           ip: Application.fetch_env!(:kitsunebi, :bind),
            port: port,
            thousand_island_options: [read_timeout: 60_000],
            http_1_options: [max_header_count: 50, max_request_line_length: 8_192]}

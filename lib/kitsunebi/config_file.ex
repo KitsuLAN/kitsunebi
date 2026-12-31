@@ -27,6 +27,7 @@ defmodule Kitsunebi.ConfigFile do
   @schema %{
     "resources" => @fields,
     "server" => %{
+      "bind" => {"BIND", :ip},
       "listen" => {"PORT", :port},
       "wss" => {"WSS", :switch},
       "public_url" => {"PUBLIC_URL", :url}
@@ -88,6 +89,29 @@ defmodule Kitsunebi.ConfigFile do
     {:config, msg} -> {:error, msg}
   end
 
+  defp address(raw) do
+    case :inet.parse_strict_address(String.to_charlist(raw)) do
+      {:ok, ip} -> ip
+      _ -> nil
+    end
+  end
+
+  defp override("BIND") do
+    Enum.find(["KITSUNEBI_BIND", "BIND"], &System.get_env/1)
+  end
+
+  defp override(key) do
+    name = "KITSUNEBI_" <> key
+    if System.get_env(name), do: name
+  end
+
+  def bind!(env) do
+    name = override("BIND")
+    raw = if name, do: System.fetch_env!(name), else: Map.get(env, "KITSUNEBI_BIND", "0.0.0.0")
+    address(raw) || raise ArgumentError, "BIND requires an IPv4 or IPv6 address without a port"
+  end
+
+  defp parse_value(raw, :ip), do: if(address(raw), do: raw)
   defp parse_value(raw, :name), do: raw
 
   defp parse_value(raw, :switch),
@@ -197,6 +221,10 @@ defmodule Kitsunebi.ConfigFile do
   def cli_status do
     r = Kitsunebi.Resources.report()
     IO.puts("kitsunebi running")
+
+    if Application.get_env(:kitsunebi, :port),
+      do: IO.puts("HTTP bind: #{:inet.ntoa(Application.fetch_env!(:kitsunebi, :bind))}")
+
     IO.puts("HTTP port: #{Application.get_env(:kitsunebi, :port) || "off"}")
     IO.puts("chunk cache: #{Application.get_env(:kitsunebi, :chunk_cache_bytes, 0)} B")
     IO.puts("resources: #{r.config["profile"]} (#{r.source})")
@@ -218,14 +246,14 @@ defmodule Kitsunebi.ConfigFile do
 
         for {key, {raw, _}} <- Enum.sort(fields) do
           {env, _} = @schema[name][key]
-          overridden = name != "resources" and System.get_env("KITSUNEBI_" <> env) != nil
+          overridden = name != "resources" and override(env)
 
           display =
             if key in ["token_file", "peer_url", "follow", "public_url"],
               do: "<redacted>",
               else: raw
 
-          suffix = if overridden, do: " // overridden by KITSUNEBI_#{env}", else: ""
+          suffix = if overridden, do: " // overridden by #{overridden}", else: ""
           IO.puts("    #{key} = #{Jason.encode!(display)};#{suffix}")
         end
 
@@ -237,6 +265,7 @@ defmodule Kitsunebi.ConfigFile do
   end
 
   def validate_dependencies!(%{env: env}) do
+    bind!(env)
     get = fn name -> System.get_env("KITSUNEBI_" <> name) || env["KITSUNEBI_" <> name] end
 
     if get.("PEER_ENABLED") == "1" and get.("PEER_URL") in [nil, ""],
